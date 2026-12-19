@@ -84,9 +84,11 @@ func parseKey(row interface{ Scan(...any) error }) (apiKey, error) {
 }
 
 const keySQL = `SELECT id,name,prefix,models,revoked FROM api_keys `
+const listKeysSQL = keySQL + `ORDER BY rowid DESC`
+const activeKeySQL = keySQL + `WHERE hash=? AND revoked=0`
 
 func (s *server) keys(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.Query(keySQL + `ORDER BY rowid DESC`)
+	rows, err := s.db.Query(listKeysSQL)
 	if err != nil {
 		report(w, err)
 		return

@@ -48,7 +48,8 @@ class ReleaseTest(unittest.TestCase):
             manifest = json.loads(plan.read_bytes())['manifest']
             script = self.root/'install.sh'
             script.write_bytes(b'installer')
-            manifest.update(scriptUrl=cfg['BUCKET_PUBLIC_URL']+'/install.sh', scriptSha256=release.sha256_file(script))
+            digest = release.sha256_file(script)
+            manifest.update(scriptUrl=cfg['BUCKET_PUBLIC_URL']+f'/install/{digest}/install.sh', scriptSha256=digest)
             (self.root/'latest.json').write_text(json.dumps(manifest))
             dist = self.root/'web/dist/assets'
             dist.mkdir(parents=True)
@@ -64,7 +65,7 @@ class ReleaseTest(unittest.TestCase):
                 release.cmd_upyun(args)
                 self.assertEqual([call.args[:2] for call in api.call_args_list], [
                     ('GET','/example/mesh/web/assets/index-aBCDE_12.js'),
-                    ('PUT','/example/mesh/web/assets/index-aBCDE_12.js'),('GET','/example/mesh/install.sh')])
+                    ('PUT','/example/mesh/web/assets/index-aBCDE_12.js'),('GET',f'/example/mesh/install/{digest}/install.sh')])
                 self.assertEqual(read.call_count, 2)
                 self.assertFalse(set(secret) & set(os.environ))
             os.environ.update(secret)
@@ -83,12 +84,53 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(worker['build'],dict(center=False,worker=True))
         self.assertEqual(worker['manifest']['release'],'c0.3.0-rc.4-w0.3.0-rc.5')
         self.assertEqual(release.bump('v2.5.9'),'v2.5.10')
-        with self.assertRaises(SystemExit):
-            release.make_plan(first,HASHES)
+        self.assertIsNone(release.make_plan(first,HASHES))
         with self.assertRaises(SystemExit):
             release.make_plan(first,dict(HASHES,worker='new'),mode='center')
         with self.assertRaises(SystemExit):
             release.make_plan(first,dict(HASHES,center='new'),VERSION)
+
+    def test_channel_and_scope(self):
+        first = release.make_plan({}, HASHES)['manifest']
+        upgraded = release.make_plan(first, HASHES, mode='center', channel='stable')
+        self.assertEqual(upgraded['manifest']['release'], 'c0.3.0-w0.3.0-rc.4')
+        self.assertEqual(upgraded['manifest']['workerRelease'], VERSION)
+        stable = release.make_plan(first, HASHES, mode='all', channel='stable')['manifest']
+        self.assertEqual(stable['release'], 'c0.3.0-w0.3.0')
+        for channel, version in [('rc', 'v0.3.1-rc.1'), ('stable', 'v0.3.1')]:
+            plan = release.make_plan(stable, dict(HASHES, worker='changed'), channel=channel)
+            self.assertEqual(plan['manifest']['workerVersion'], version)
+            self.assertFalse(plan['build']['center'])
+        self.assertIsNone(release.make_plan(first, HASHES, channel='rc'))
+        for channel, target in [('stable', 'v1.0.0-rc.2'), ('rc', 'v1.0.0'), ('unknown', '')]:
+            with self.assertRaises(SystemExit):
+                release.make_plan(first, HASHES, mode='all', channel=channel, overrides={'center':target})
+        with self.assertRaises(SystemExit):
+            release.make_plan(first, HASHES, requested=VERSION)
+
+    @patch.dict(os.environ, {**CNB, 'CNB_EVENT':'web_trigger', 'CNB_BRANCH':'main',
+                             'RELEASE_NOTES':'First line\n* Markdown `$x`', 'RELEASE_CHANNEL':'rc'}, clear=True)
+    def test_manual_notes_and_skip(self):
+        release.cmd_preflight(self.opts)
+        plan = json.loads(self.env.with_suffix('.plan.json').read_bytes())
+        self.assertEqual(plan['notes'], os.environ['RELEASE_NOTES'])
+        self.assertNotIn('Markdown', self.env.read_text())
+        self.assertNotIn('notes', plan['manifest'])
+        (self.root/'latest.json').write_text(json.dumps({'version':COMPONENT,'inputs':HASHES}))
+        self.opts.remote = True
+        with patch.object(release, 'check_remote') as remote, self.assertRaises(SystemExit) as stop:
+            release.cmd_preflight(self.opts)
+        self.assertEqual(stop.exception.code, 78)
+        remote.assert_not_called()
+
+    @patch.object(release.time, 'sleep')
+    def test_storage_retry(self, sleep):
+        with patch.object(release, 'upyun_once', side_effect=[TimeoutError(), (503,b''), (200,b'ok')]):
+            self.assertEqual(release.upyun_request('GET','/sample','demo',b''), (200,b'ok'))
+        self.assertEqual(sleep.call_count, 2)
+        with patch.object(release, 'upyun_once', return_value=(403,b'')) as req:
+            self.assertEqual(release.upyun_request('GET','/sample','demo',b''), (403,b''))
+            req.assert_called_once()
 
     def test_config_modes(self):
         for settings in ({}, BUCKET, {**BUCKET, 'PUBLISH_WEB_ASSETS': '0'}):

@@ -34,7 +34,7 @@ func (s *server) infer(w http.ResponseWriter, r *http.Request) {
 		inferError(w, 401, "invalid_key", "请提供有效的客户端 API 密钥")
 		return
 	}
-	key, err := parseKey(s.db.QueryRow(keySQL+`WHERE hash=? AND revoked=0`, hashText(secret)))
+	key, err := parseKey(s.db.QueryRow(activeKeySQL, hashText(secret)))
 	if err != nil {
 		inferError(w, 401, "invalid_key", "密钥无效或已撤销")
 		return

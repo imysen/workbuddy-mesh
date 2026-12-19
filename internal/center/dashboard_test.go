@@ -42,6 +42,21 @@ func TestLogReportingAndLimits(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &logs) != nil || len(logs.Items) != 1 || logs.Items[0].ID != "inside" || logs.Items[0].KeyName != "Demo" || strings.Contains(body, "sensitivehash") {
 		t.Fatalf("unexpected log response: %s", body)
 	}
+	// The punctuation belongs to the model name, including its literal wildcard characters.
+	const special = "cn:O'Reilly_%?"
+	if _, err = db.Exec(`UPDATE executions SET model=? WHERE id='inside'`, special); err != nil {
+		t.Fatal(err)
+	}
+	q.Del("from")
+	q.Del("to")
+	q.Set("model", special)
+	q.Set("settlement", "confirmed")
+	w = httptest.NewRecorder()
+	s.executions(w, httptest.NewRequest("GET", "/?"+q.Encode(), nil))
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &logs) != nil || len(logs.Items) != 1 || logs.Items[0].Model != special {
+		t.Fatalf("model filter lost literal value: %s", w.Body)
+	}
+	q.Set("from", now.Format(time.RFC3339))
 	q.Set("to", q.Get("from"))
 	w = httptest.NewRecorder()
 	s.executions(w, httptest.NewRequest("GET", "/?"+q.Encode(), nil))

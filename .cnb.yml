@@ -3,19 +3,36 @@
 main:
   push:
     - runner: {cpus: 4}
-      docker: {image: 'golang:1.27.3-bookworm'}
+      docker: &build_env
+        image: 'golang:1.27.3-bookworm'
+        volumes:
+          - /go/pkg/mod:copy-on-write
+          - /root/.cache/go-build:copy-on-write
+          - /root/.local/share/pnpm/store:copy-on-write
       stages:
+        - name: 跳过仅回写发布清单的机器人提交
+          script: |
+            set -eu
+            if [ "${CNB_NEW_COMMITS_COUNT:-}" = 1 ] &&
+               [ "$(git log -1 --format=%ce)" = release-bot@cnb.cool ] &&
+               [ "$(git log -1 --format=%cn)" = cnb-release-bot ] &&
+               [ "$(git log -1 --format=%P)" = "${CNB_BEFORE_SHA:-unknown}" ] &&
+               git log -1 --format=%s | grep -Eq '^release: c[0-9.]+(-[a-z]+[.][0-9]+)?-w[0-9.]+(-[a-z]+[.][0-9]+)?$' &&
+               git diff --quiet "$CNB_BEFORE_SHA" HEAD -- . ':!latest.json' ':!install.sh'; then
+              echo '仅回写已验证的版本清单和安装脚本，跳过重复构建。'
+              exit 78
+            fi
         - &tools
           name: 准备工具链（Node.js / pnpm / Python）
           script: |
             set -eu
             export DEBIAN_FRONTEND=noninteractive
-            apt-get update -qq
-            apt-get install -y -qq --no-install-recommends curl ca-certificates git python3 jq xz-utils
+            apt-get -o Acquire::Retries=3 update -qq
+            apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends curl ca-certificates git python3 jq xz-utils
             if ! command -v node >/dev/null 2>&1; then
-              curl -fsSL https://deb.nodesource.com/setup_24.x -o /tmp/mesh-node-setup.sh
+              curl --retry 3 --connect-timeout 15 -fsSL https://deb.nodesource.com/setup_24.x -o /tmp/mesh-node-setup.sh
               bash /tmp/mesh-node-setup.sh
-              apt-get install -y -qq nodejs
+              apt-get -o Acquire::Retries=3 install -y -qq nodejs
             fi
             corepack enable
             corepack prepare pnpm@10.33.0 --activate
@@ -27,7 +44,7 @@ main:
             python3 -B scripts/test-cnb-release.py
             go vet ./...
             go test -count=1 ./...
-            pnpm --dir web install --frozen-lockfile
+            pnpm --dir web install --frozen-lockfile --prefer-offline
             pnpm --dir web test
             pnpm --dir web build
 
@@ -35,7 +52,7 @@ main:
     - &publish
       runner: {cpus: 4}
       lock: {key: mesh-release, wait: true}
-      docker: {image: 'golang:1.27.3-bookworm'}
+      docker: *build_env
       services: [docker]
       env:
         MESH_STORAGE: upyun
@@ -47,10 +64,10 @@ main:
         - name: 校验源码标签、同仓 Release 和可选桶配置
           script: |
             set -eu
-            python3 scripts/cnb-release.py preflight --remote --env-file .cnb-release.env
+            python3 scripts/cnb-release.py preflight --remote --env-file .cnb-release.env || exit $?
             docker buildx version
             if [ -n "${S3_BUCKET:-}" ] && ! command -v aws >/dev/null 2>&1; then
-              apt-get install -y -qq --no-install-recommends awscli
+              apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends awscli
             fi
 
         - name: 编译产物并准备多架构构建上下文

@@ -1,0 +1,45 @@
+branch:
+  - reg: "^main$"
+    buttons:
+      - name: 发布新版本
+        description: 发布 Mesh 制品与版本清单，不部署服务器。无代码变化时转正请选择具体组件或全部。
+        isDefault: true
+        event: web_trigger
+        permissions:
+          roles: [owner]
+        inputs:
+          RELEASE_MODE:
+            name: 发布范围
+            type: select
+            required: true
+            default: auto
+            options:
+              - {name: 自动检测变更, value: auto}
+              - {name: 仅中控, value: center}
+              - {name: 仅 Worker, value: worker}
+              - {name: 全部发布, value: all}
+          RELEASE_CHANNEL:
+            name: 发布类型
+            type: select
+            required: true
+            default: rc
+            options:
+              - {name: 测试版 RC, value: rc}
+              - {name: 正式版 Stable, value: stable}
+          CENTER_VERSION:
+            name: 中控版本号
+            placeholder: 留空自动计算
+            description: 留空自动计算，示例 v0.3.0-rc.6 或 v0.3.0
+            type: input
+            required: false
+          WORKER_VERSION:
+            name: Worker 版本号
+            placeholder: 留空自动计算
+            description: 留空自动计算，未变化的组件保留原版本
+            type: input
+            required: false
+          RELEASE_NOTES:
+            name: 更新说明
+            description: 公开显示在 Release 页面，支持 Markdown，请勿填写凭据
+            type: textarea
+            required: false

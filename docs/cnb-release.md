@@ -2,6 +2,22 @@
 
 CNB 在一个公开代码仓内保留源码、Release、版本清单和 Docker 制品。又拍云上传凭证由独立 CNB 密钥仓管理。NAS 只读版本清单，不负责上传。
 
+## 从网页发版
+
+在 CNB 仓库 **代码 → main → 发布新版本** 打开表单，仅 `owner` 可使用此按钮。确认后生成公开制品、同步 CDN 和清单，不会部署到 NAS 或节点。
+
+| 场景 | 发布范围 | 发布类型 | 版本号 |
+|---|---|---|---|
+| 日常测试 | 自动检测变更 | 测试版 RC | 留空，只有变化的组件递增 |
+| 中控单独转正 | 仅中控 | 正式版 Stable | 留空，Worker 保留原版本 |
+| 两端 RC 同时转正 | 全部发布 | 正式版 Stable | 留空，例如两端 `v0.3.0-rc.5` 变为 `v0.3.0` |
+| 指定下一版 | 自动检测变更 | 与填写的版本一致 | 例如中控 `v0.4.0-rc.1`，Worker 留空 |
+
+- 自动检测没有变化且未指定新版时，流水线成功结束，不创建 Tag、不上传。仅中控、仅 Worker 和全部发布会强制更新所选组件，已是正式版的组件再次发正式版将递增补丁号。不能漏发有实际变更的组件。
+- `RELEASE_CHANNEL`：网页默认 `rc`，从正式版开始下一补丁的 `-rc.1`，已有 RC 则编号加一。`stable` 将预发布版转正。两端任一仍属预发布时，组合 Release 仍标为预发布。仅已构建的正式组件推进镜像 `latest`。
+- `RELEASE_NOTES`：可选的公开 Markdown 正文，最多 10000 字符。不要粘贴令牌、账号或生产日志。组合标签推送继续按标签发版。
+- 普通推送使用 Go 和 pnpm 缓存；仅机器人单次回写已校验清单及安装脚本时跳过重复检查，无法识别时照常检查。又拍云遇到临时错误最多尝试 3 次，不重试权限拒绝或创建 Release 的请求。
+
 ## 一、建立仓库
 
 1. 建立公开仓 `your-org/workbuddy-mesh`，主分支 `main`。解压单仓源码包，在含 `.cnb.yml` 的根目录提交源码，不导入整份本地工作目录。确保发布用户可更新 main、发布 Release 和两个公开镜像，保护版本标签的创建权限。
@@ -12,7 +28,7 @@ CNB 在一个公开代码仓内保留源码、Release、版本清单和 Docker �
 
 只有 `upload-upyun` 任务通过 `imports` 读取密钥仓的 `mesh-upyun.yml`。在 CNB 密钥仓网页填写 `UPYUN_BUCKET`、`UPYUN_OPERATOR` 和 `UPYUN_SIGNING_KEY`（又拍云 REST 约定的操作员密码 MD5 小写十六进制，等同于上传凭据，禁止公开）。用 `allow_slugs` 限定本仓、`allow_events` 限定发布事件，`allow_branches` 限定发布来源。禁止向其他仓库、PR 或常规 push 开放。不要在手动构建表单中填写凭据。
 
-流水线公开参数为 `MESH_STORAGE=upyun`、`BUCKET_PUBLIC_URL=https://<CDN 域名>/mesh` 和 `PUBLISH_WEB_ASSETS=1`。操作员需要读取和写入对象的权限。仅上传哈希资源和安装脚本，遇到同名不同内容时中止（安装脚本只允许升级上一版已知的内容）。发布前从 CDN 匿名回读校验，静态文件必须允许跨域 GET 并返回正确 MIME。CDN 缓存期限还需在服务商侧核对。
+流水线公开参数为 `MESH_STORAGE=upyun`、`BUCKET_PUBLIC_URL=https://<CDN 域名>/mesh` 和 `PUBLISH_WEB_ASSETS=1`。操作员需要读取和写入对象的权限。仅上传哈希资源和安装脚本，遇到同名不同内容时中止。发布前从 CDN 匿名回读校验，静态文件必须允许跨域 GET 并返回正确 MIME。CDN 缓存期限还需在服务商侧核对。
 
 如需关闭桶，请移除发布流水线的上述三个变量及整个又拍云上传阶段。改用 S3 时在此基础上按 [桶变量模板](cnb-secret.example.yml) 将 S3 变量通过密钥仓注入预检和 CNB 发布阶段。
 
@@ -24,14 +40,14 @@ CNB 在一个公开代码仓内保留源码、Release、版本清单和 Docker �
 | `docker.cnb.cool/<组织>/workbuddy-mesh/` | center（linux/amd64）和 worker（linux/amd64、linux/arm64），清单保存镜像摘要。 |
 | CNB 公开 Release | `install.sh`、`mesh-worker-linux-amd64.tar.gz`、`mesh-worker-linux-arm64.tar.gz`、`SHA256SUMS`、`latest.json` 和兼容旧格式的 `release.json`。 |
 | 公开源码仓 main | `latest.json`（中控的版本源）和 `install.sh`。 |
-| 存储桶（可选） | `mesh/install.sh` 不缓存；`PUBLISH_WEB_ASSETS=1` 时另有 `mesh/web/assets/` 下的哈希资源，缓存一年 immutable。没有清单、二进制、镜像、HTML、固定图标、API、密钥或含私钥的一次性入网脚本。 |
+| 存储桶（可选） | 又拍云使用 `mesh/install/<SHA-256>/install.sh`，保留旧脚本供历史清单使用；S3 仍用 `mesh/install.sh` 不缓存；`PUBLISH_WEB_ASSETS=1` 时另有 `mesh/web/assets/` 下的哈希资源，缓存一年 immutable。没有清单、二进制、镜像、HTML、固定图标、API、密钥或含私钥的一次性入网脚本。 |
 
-上传地址与下载地址要指向同一前缀。例如 `s3://example/mesh/install.sh` 对应 `https://cdn.example.org/mesh/install.sh`。允许匿名 HTTPS 读取对应对象，静态资源 CORS 放行管理站来源 GET/HEAD；关闭 CDN 对文件内容的自动改写和脚本强缓存。首次发布后确认浏览器跨域能加载，再在 **NAS** 设置 `MESH_ASSET_CDN=https://cdn.example.org/mesh/web`（不带 `/assets`）。中控镜像内仍有前端，可用 `/?local=1` 回退。NAS 还需 `MESH_PUBLIC_ORIGIN`、`MESH_CENTER_IMAGE`，见 [预构建部署](../deploy/compose.center.cnb.yml) 和 [运维说明](mesh-operations.md)。
+上传地址与下载地址要指向同一前缀。例如 `s3://example/mesh/install.sh` 对应 `https://cdn.example.org/mesh/install.sh`。允许匿名 HTTPS 读取对应对象，静态资源 CORS 放行管理站来源 GET/HEAD；关闭 CDN 对文件内容的自动改写，固定路径脚本不得强缓存。首次发布后确认浏览器跨域能加载，再在 **NAS** 设置 `MESH_ASSET_CDN=https://cdn.example.org/mesh/web`（不带 `/assets`）。中控镜像内仍有前端，可用 `/?local=1` 回退。NAS 还需 `MESH_PUBLIC_ORIGIN`、`MESH_CENTER_IMAGE`，见 [预构建部署](../deploy/compose.center.cnb.yml) 和 [运维说明](mesh-operations.md)。
 
 ## 三、两个组件如何对应
 
-- `RELEASE_MODE` 默认为 `auto`。流水线按 Linux 目标解析实际 Go 依赖、嵌入文件、工具链、部署文件和前端构建结果。首次两端默认 `v0.3.0-rc.4`。后续稳定版递增补丁，预发布版递增末尾编号。没有变化时停止。`center`、`worker`、`all` 可强制构建指定组件；不可跳过实际有变化的另一端。
-- 手动指定 `CENTER_VERSION`、`WORKER_VERSION`（如 `v1.0.0`），或以 `VERSION` 传完整组合标签。完整标签优先。升级到正式版时显式指定。改变打包配方或编译选项时强制重建对应组件。
+- `RELEASE_MODE` 默认为 `auto`。流水线按 Linux 目标解析实际 Go 依赖、嵌入文件、工具链、部署文件和前端构建结果。首次两端默认 `v0.3.0-rc.4`。未指定渠道时，后续稳定版递增补丁，预发布版递增末尾编号。无变化自动跳过。`center`、`worker`、`all` 可强制构建指定组件；不可跳过实际有变化的另一端。
+- 手动指定 `CENTER_VERSION`、`WORKER_VERSION`（如 `v1.0.0`），或以 `VERSION` 传完整组合标签。完整标签优先。网页转正可直接选择正式版。改变打包配方或编译选项时强制重建对应组件。
 - `latest.json` schema 2 中，`release` 是历史组合主键，`centerVersion` 和 `workerVersion` 是组件版本。兼容字段 `version` 恒等于 `workerVersion`。`workerRelease` 指向实际提供二进制文件的同仓标签。只发中控时不会再次附带 Worker 压缩包；原始 Release 及镜像摘要必须保留。只发 Worker 时复用中控镜像。安装器属于 Worker 构建输入。桶内前端仅在首次启用、公共地址或构建产物变化时同步，保留旧资源。
 - 中控运行策略取自 `internal/center/compat.go`：当前最低 Worker 为 `v0.2.2`，协议集合为 `[1]`。新 Worker 通过 `X-Mesh-Protocol` 上报，旧心跳未带该头按 1 处理。`minimumWorkerVersion`、`supportedProtocols` 和 `workerProtocol` 记录发布时的搭配；激活清单不覆盖运行中的策略。旧版单版本清单仍按协议 1 读取。首次从旧版迁移先升级中控，再同步新清单。早于本次改造的中控仍有原来的版本上限。
 - 例：`c1.0.0-w1.0.0` → `c1.0.1-w1.0.0` → `c1.0.1-w1.0.1`。前两组共享一个 Worker；回退到第二组并不会使协议兼容的 `v1.0.1` 节点失效。

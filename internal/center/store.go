@@ -121,6 +121,8 @@ type node struct {
 }
 
 const nodeSQL = `SELECT id,name,ip,enabled,coalesce(pin,''),version,protocol,arch,seen,uptime,ssh_user,ssh_port,ssh_key,ssh_enabled,EXISTS(SELECT 1 FROM managed_peers WHERE node=nodes.id),(SELECT offset_ms FROM clock_alerts WHERE node=nodes.id) FROM nodes `
+const nodeByIDSQL = nodeSQL + `WHERE id=?`
+const listNodesSQL = nodeSQL + `ORDER BY rowid`
 
 func (s *server) scan(row interface{ Scan(...any) error }) (node, error) {
 	var n node
@@ -160,7 +162,7 @@ func (s *server) scan(row interface{ Scan(...any) error }) (node, error) {
 	return n, nil
 }
 func (s *server) getNode(id string) (node, error) {
-	return s.scan(s.db.QueryRow(nodeSQL+`WHERE id=?`, id))
+	return s.scan(s.db.QueryRow(nodeByIDSQL, id))
 }
 func (s *server) nodes(w http.ResponseWriter, r *http.Request) {
 	active, err := s.loadStoredRelease("")
@@ -168,7 +170,7 @@ func (s *server) nodes(w http.ResponseWriter, r *http.Request) {
 		dbError(w, err)
 		return
 	}
-	rows, err := s.db.Query(nodeSQL + `ORDER BY rowid`)
+	rows, err := s.db.Query(listNodesSQL)
 	if err != nil {
 		dbError(w, err)
 		return

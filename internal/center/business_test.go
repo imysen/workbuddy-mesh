@@ -265,7 +265,7 @@ func TestClockSkewStopsLeasesUntilResync(t *testing.T) {
 		if rec.Code != 200 || p.Decode(rec.Body.Bytes(), &resp) != nil || resp.IsEnabled != (delta == 0) {
 			t.Fatalf("session offset %v: %s", delta, rec.Body.String())
 		}
-		n, err := s.scan(s.db.QueryRow(nodeSQL + " WHERE id='west'"))
+		n, err := s.getNode("west")
 		if err != nil || (n.State == "clock_skew") != (delta != 0) {
 			t.Fatal(err, n.State)
 		}

@@ -83,6 +83,26 @@ def bump(version):
     return f'v{major}.{minor}.{patch+1}'
 
 
+def next_version(old, channel):
+    if not old:
+        return 'v0.3.0' if channel == 'stable' else 'v0.3.0-rc.4'
+    if channel == 'inherit':
+        return bump(old)
+    base, _, pre = old.partition('-')
+    if channel == 'stable':
+        return base if pre else bump(old)
+    if pre.startswith('rc.'):
+        return bump(old)
+    return (base if pre else bump(old)) + '-rc.1'
+
+
+def release_notes():
+    notes = os.getenv('RELEASE_NOTES', '').strip() if os.environ['CNB_EVENT'] == 'web_trigger' else ''
+    if len(notes) > 10000:
+        raise SystemExit('Release notes exceed 10000 characters')
+    return notes
+
+
 def pair(center, worker):
     return f'c{center[1:]}-w{worker[1:]}'
 
@@ -149,7 +169,9 @@ def inputs():
     return hashes
 
 
-def make_plan(previous, hashes, requested='', mode='auto', overrides=None):
+def make_plan(previous, hashes, requested='', mode='auto', overrides=None, channel='inherit'):
+    if channel not in ('inherit', 'rc', 'stable'):
+        raise SystemExit('Invalid RELEASE_CHANNEL')
     if mode not in ('auto','center','worker','all'):
         raise SystemExit('Invalid RELEASE_MODE')
     before = previous.get('inputs', {})
@@ -161,8 +183,11 @@ def make_plan(previous, hashes, requested='', mode='auto', overrides=None):
         if changed and mode not in ('auto','all',role):
             raise SystemExit('Cannot omit changed component: '+role)
         rebuild = changed or mode in ('all',role)
-        target = explicit.get(role) or (bump(old) if old and rebuild else old or 'v0.3.0-rc.4')
+        target = (explicit.get(role) or '').strip() or (next_version(old, channel) if rebuild or not old else old)
         order(target)
+        if target != old and not requested and channel != 'inherit':
+            if (channel == 'rc' and '-rc.' not in target) or (channel == 'stable' and '-' in target):
+                raise SystemExit('Version does not match release channel: '+role)
         if old and target!=old and mode not in ('auto','all',role):
             raise SystemExit('Version changed for excluded component: '+role)
         if old and (rebuild or target!=old) and order(target)<=order(old):
@@ -170,7 +195,9 @@ def make_plan(previous, hashes, requested='', mode='auto', overrides=None):
         versions[role+'Version'] = target
         build[role] = target!=old
     if not any(build.values()):
-        raise SystemExit('No component changes; use RELEASE_MODE to force a new version')
+        if requested:
+            raise SystemExit('Combination already published')
+        return None
     key = pair(versions['centerVersion'],versions['workerVersion'])
     plan = dict(schemaVersion=2, release=key, **versions, **compatibility(), inputs=hashes,
                 workerRelease=key if build['worker'] else previous['workerRelease'])
@@ -234,8 +261,14 @@ def cmd_preflight(args):
         validate_pair(previous,repo)
         if previous.get('inputs',{}).get('installer')!=previous['scriptSha256']:
             raise SystemExit('Incorrect installer fingerprint')
+    notes = release_notes()
     plan = make_plan(previous, inputs(), requested, os.getenv('RELEASE_MODE','auto'),
-                     {role:os.getenv(role.upper()+'_VERSION') for role in ('center','worker')})
+                     {role:os.getenv(role.upper()+'_VERSION') for role in ('center','worker')},
+                     os.getenv('RELEASE_CHANNEL', 'inherit'))
+    if plan is None:
+        print('No component changes. Skipping publication; select a component or all to force a release.')
+        raise SystemExit(78)  # CNB: successful stop before staging, credentials or uploads.
+    plan['notes'] = notes
     m = plan['manifest']
     version = m['release']
     if args.remote:
@@ -287,7 +320,33 @@ ASSET_MIME = {'js':'text/javascript', 'css':'text/css', 'woff2':'font/woff2',
               'svg':'image/svg+xml', 'png':'image/png', 'webp':'image/webp'}
 
 
+def installer_path(digest):
+    if not SHA256_RE.fullmatch(digest):
+        raise SystemExit('Invalid installer SHA-256')
+    return f'install/{digest}/install.sh'
+
+
+def installer_url(config, base, digest):
+    if config and config[0] == 'upyun':
+        return config[2] + '/' + installer_path(digest)
+    return (config[2] if config else base).rstrip('/') + '/install.sh'
+
+
 def upyun_request(method, uri, operator, signing_key, data=None, mime=None):
+    # PUTs target immutable, content-addressed objects and always replay identical bytes.
+    for delay in (0, 2, 5):
+        if delay:
+            time.sleep(delay)
+        try:
+            status, body = upyun_once(method, uri, operator, signing_key, data, mime)
+        except (OSError, http.client.HTTPException):
+            continue
+        if status not in (408, 429, 500, 502, 503, 504):
+            return status, body
+    raise SystemExit('UPYUN transient failure after 3 attempts')
+
+
+def upyun_once(method, uri, operator, signing_key, data=None, mime=None):
     # Use a fixed TLS origin, never follow redirects or include credentials in errors.
     date = email.utils.formatdate(usegmt=True)
     fields = [method, uri, date]
@@ -296,8 +355,7 @@ def upyun_request(method, uri, operator, signing_key, data=None, mime=None):
         md5 = hashlib.md5(data).hexdigest()
         fields.append(md5)
         headers.update({'Content-MD5': md5, 'Content-Type': mime,
-                        'Cache-Control': 'no-cache, no-store' if uri.endswith('/install.sh')
-                                         else 'public, max-age=31536000, immutable'})
+                        'Cache-Control': 'public, max-age=31536000, immutable'})
     signature = base64.b64encode(hmac.digest(signing_key, '&'.join(fields).encode(), 'sha1')).decode()
     headers['Authorization'] = f'UPYUN {operator}:{signature}'
     conn = http.client.HTTPSConnection('v0.api.upyun.com', timeout=45)
@@ -305,8 +363,6 @@ def upyun_request(method, uri, operator, signing_key, data=None, mime=None):
         conn.request(method, uri, body=data, headers=headers)
         res = conn.getresponse()
         return res.status, res.read(32 * 1024 * 1024) if method == 'GET' and res.status == 200 else b''
-    except (OSError, http.client.HTTPException):
-        raise SystemExit('UPYUN transport failed') from None
     finally:
         conn.close()
 
@@ -347,7 +403,7 @@ def cmd_upyun(args):
     pub = Path(args.publish_dir)
     current = json.loads((pub/'latest.json').read_bytes())
     previous = load_plan(current['release'])['previous']
-    if current['scriptUrl'] != public + '/install.sh' or current.get('assetBase') != (public if web else ''):
+    if current['scriptUrl'] != installer_url(config, '', current['scriptSha256']) or current.get('assetBase') != (public if web else ''):
         raise SystemExit('Unexpected bucket target')
     files = []
     if web and (previous.get('assetBase') != public or previous.get('inputs',{}).get('web') != current['inputs']['web']):
@@ -366,7 +422,7 @@ def cmd_upyun(args):
     if script.is_symlink() or sha256_file(script) != current['scriptSha256']:
         raise SystemExit('Invalid installer')
     if previous.get('scriptUrl') != current['scriptUrl'] or previous.get('scriptSha256') != current['scriptSha256']:
-        files.append(('install.sh', script, 'text/plain; charset=utf-8'))
+        files.append((installer_path(current['scriptSha256']), script, 'text/plain; charset=utf-8'))
     for rel,path,mime in files:
         uri = f'/{bucket}/mesh/{rel}'
         data = path.read_bytes()
@@ -374,10 +430,8 @@ def cmd_upyun(args):
         if status not in (200, 404):
             raise SystemExit(f'UPYUN read failed: HTTP {status}')
         if status == 200 and old != data:
-            if not (rel == 'install.sh' and previous.get('scriptUrl') == current['scriptUrl']
-                    and hashlib.sha256(old).hexdigest() == previous.get('scriptSha256')):
-                raise SystemExit('Refusing to replace a different object: ' + rel)
-        if status == 404 or old != data:
+            raise SystemExit('Refusing to replace a different object: ' + rel)
+        if status == 404:
             status, _ = upyun_request('PUT', uri, operator, key.encode(), data, mime)
             if status not in (200, 201, 204):
                 raise SystemExit(f'UPYUN upload failed: HTTP {status}')
@@ -566,7 +620,7 @@ def cmd_manifest(args):
     manifest = {
         **(m if 'release' in m else {}), 'version': m['workerVersion'],
         'publishedAt': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-        'scriptUrl': (os.getenv('BUCKET_PUBLIC_URL') or script_base).rstrip('/') + '/install.sh',
+        'scriptUrl': installer_url(bucket_config(), script_base, legacy['script']),
         'scriptSha256': legacy['script'], 'binary':binary,
         'docker': {k:v for k,v in [('workerImage',args.worker_image.strip()),('centerImage',args.center_image.strip())] if v},
     }
@@ -665,7 +719,7 @@ def cmd_publish_cnb(args):
     manifest = json.loads((pub / 'latest.json').read_bytes())
     base = f'https://cnb.cool/{repo}/-/releases/download/{version}'
     config = bucket_config()
-    if manifest.get('release',manifest['version']) != version or manifest['scriptUrl'] != (config[2] if config else base) + '/install.sh':
+    if manifest.get('release',manifest['version']) != version or manifest['scriptUrl'] != installer_url(config, base, manifest['scriptSha256']):
         raise SystemExit('Release settings changed after build')
     # Keep credentials out of command arguments, exceptions and the cloned .git/config.
     auth = base64.b64encode(('cnb:' + token).encode()).decode()
@@ -700,7 +754,7 @@ def cmd_publish_cnb(args):
         commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, cwd=ROOT).strip()
         rel = cnb_api('POST', f'/{repo}/-/releases', token, {
             'tag_name': version, 'target_commitish': commit, 'name': f'WorkBuddy Mesh {version}',
-            'body': f'Automated CNB release for {version}.',
+            'body': plan.get('notes') or f'Automated CNB release for {version}.',
             'draft': False, 'prerelease': any('-' in v for v in (manifest.get('centerVersion',''), manifest['version'])),
         })
         release_id = rel['id']

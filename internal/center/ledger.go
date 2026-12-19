@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 	p "workbuddymesh/internal/protocol"
 )
@@ -52,20 +53,26 @@ func (s *server) executions(w http.ResponseWriter, r *http.Request) {
 		report(w, invalid("查询参数无效"))
 		return
 	}
-	sqlText := `SELECT e.rowid,e.key_id,coalesce(k.name,''),coalesce(k.prefix,''),e.id,e.request,e.node,e.epoch,e.account,e.owner,e.model,e.created,e.deadline,e.state,e.released,e.settlement,e.receipt,e.evidence,e.credits,e.supplemented,e.conflict FROM executions e LEFT JOIN api_keys k ON k.id=e.key_id WHERE 1=1`
+	// Only fixed predicates enter the SQL. Keep optional clauses separate so SQLite
+	// can use log_key, log_model and log_time for selective queries.
+	const selectLogs = `SELECT e.rowid,e.key_id,coalesce(k.name,''),coalesce(k.prefix,''),e.id,e.request,e.node,e.epoch,e.account,e.owner,e.model,e.created,e.deadline,e.state,e.released,e.settlement,e.receipt,e.evidence,e.credits,e.supplemented,e.conflict FROM executions e LEFT JOIN api_keys k ON k.id=e.key_id WHERE 1=1`
+	clauses := []string{selectLogs}
 	args := []any{}
-	for key, col := range map[string]string{"settlement": "e.settlement", "requestId": "e.request", "keyId": "e.key_id", "model": "e.model", "nodeId": "e.node"} {
-		if v := q.Get(key); v != "" {
-			sqlText += " AND " + col + "=?"
+	for _, f := range []struct{ key, predicate string }{
+		{"settlement", "AND e.settlement=?"}, {"requestId", "AND e.request=?"},
+		{"keyId", "AND e.key_id=?"}, {"model", "AND e.model=?"}, {"nodeId", "AND e.node=?"},
+	} {
+		if v := q.Get(f.key); v != "" {
+			clauses = append(clauses, f.predicate)
 			args = append(args, v)
 		}
 	}
 	if v := q.Get("accountRef"); v != "" {
-		sqlText += ` AND (e.account=? OR json_extract(e.receipt,'$.actualAccountRef')=?)`
+		clauses = append(clauses, `AND (e.account=? OR json_extract(e.receipt,'$.actualAccountRef')=?)`)
 		args = append(args, v, v)
 	}
 	var start time.Time
-	for _, x := range []struct{ name, op string }{{"from", ">="}, {"to", "<"}} {
+	for _, x := range []struct{ name, predicate string }{{"from", "AND e.created>=?"}, {"to", "AND e.created<?"}} {
 		if v := q.Get(x.name); v != "" {
 			t, err := time.Parse(time.RFC3339, v)
 			if err != nil || (!start.IsZero() && !t.After(start)) {
@@ -73,15 +80,16 @@ func (s *server) executions(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			start = t
-			sqlText += " AND e.created" + x.op + "?"
+			clauses = append(clauses, x.predicate)
 			args = append(args, t.UnixMilli())
 		}
 	}
 	if cursor > 0 {
-		sqlText += " AND e.rowid<?"
+		clauses = append(clauses, "AND e.rowid<?")
 		args = append(args, cursor)
 	}
-	rows, err := s.db.QueryContext(r.Context(), sqlText+" ORDER BY e.rowid DESC LIMIT ?", append(args, limit+1)...)
+	clauses = append(clauses, "ORDER BY e.rowid DESC LIMIT ?")
+	rows, err := s.db.QueryContext(r.Context(), strings.Join(clauses, " "), append(args, limit+1)...)
 	if err != nil {
 		report(w, err)
 		return
@@ -282,15 +290,17 @@ func (s *server) maintain() error {
 	// Group exact decimal amounts as text. Both statements use the same ordered
 	// batch inside the same write transaction, so retries cannot count rows twice.
 	const batch = `SELECT rowid FROM executions WHERE created<? AND released IS NOT NULL AND conflict=0 AND settlement!='pending' AND evidence IS NULL ORDER BY created,rowid LIMIT 500`
-	if _, err = tx.Exec(`INSERT INTO archived_usage(bucket,requests,inputs,outputs)
+	const archiveSQL = `INSERT INTO archived_usage(bucket,requests,inputs,outputs)
  SELECT CASE WHEN settlement='confirmed' THEN credits ELSE '' END,count(*),sum(input_tokens),sum(output_tokens)
- FROM executions WHERE rowid IN (`+batch+`) GROUP BY 1
+ FROM executions WHERE rowid IN (` + batch + `) GROUP BY 1
  ON CONFLICT(bucket) DO UPDATE SET requests=requests+excluded.requests,
  inputs=CASE WHEN inputs IS NOT NULL OR excluded.inputs IS NOT NULL THEN coalesce(inputs,0)+coalesce(excluded.inputs,0) END,
- outputs=CASE WHEN outputs IS NOT NULL OR excluded.outputs IS NOT NULL THEN coalesce(outputs,0)+coalesce(excluded.outputs,0) END`, cutoff.UnixMilli()); err != nil {
+ outputs=CASE WHEN outputs IS NOT NULL OR excluded.outputs IS NOT NULL THEN coalesce(outputs,0)+coalesce(excluded.outputs,0) END`
+	const deleteBatchSQL = `DELETE FROM executions WHERE rowid IN (` + batch + `)`
+	if _, err = tx.Exec(archiveSQL, cutoff.UnixMilli()); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`DELETE FROM executions WHERE rowid IN (`+batch+`)`, cutoff.UnixMilli()); err != nil {
+	if _, err = tx.Exec(deleteBatchSQL, cutoff.UnixMilli()); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(`DELETE FROM audit WHERE id IN (SELECT id FROM audit WHERE time<? ORDER BY time LIMIT 500)`, cutoff.Unix()); err != nil {
