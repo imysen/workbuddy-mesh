@@ -67,7 +67,8 @@ main:
             REGISTRY=docker.cnb.cool
             printf '%s' "$TOKEN" | docker login "$REGISTRY" -u cnb --password-stdin
 
-            docker buildx create --name mesh-builder --use >/dev/null 2>&1 || docker buildx use mesh-builder
+            # CNB provides a multi-platform builder. Nested BuildKit containers cannot mount sysfs.
+            docker buildx inspect --bootstrap
 
             CENTER_REPO="${REGISTRY}/${TARGET_REPO}/center"
             WORKER_REPO="${REGISTRY}/${TARGET_REPO}/worker"
