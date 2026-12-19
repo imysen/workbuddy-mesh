@@ -1,0 +1,32 @@
+[Unit]
+Description=WorkBuddy Mesh Worker
+Wants=network-online.target
+After=network-online.target wg-quick@wg0.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=30s
+DynamicUser=yes
+StateDirectory=mesh-worker
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/bin/mesh-worker --config /etc/mesh-worker/worker.json
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=15s
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,374 @@
+/* 移动端（≤760px）适配层（移植自 jin66god/workbuddy2api-panel mobile.css） */
+
+.nav-btn,
+.nav-veil {
+  display: none;
+}
+
+@media (max-width: 960px), (orientation: portrait) {
+  html[data-theme='dark'],
+  html[data-theme='dark'] body {
+    color-scheme: only dark;
+  }
+
+  html[data-theme='light'],
+  html[data-theme='light'] body {
+    color-scheme: only light;
+  }
+
+  html,
+  body {
+    height: 100%;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  .shell {
+    grid-template-columns: 1fr;
+  }
+
+  .nav {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 70;
+    width: 244px;
+    max-width: 84vw;
+    height: 100%;
+    flex-direction: column;
+    align-items: stretch;
+    overflow-x: hidden;
+    overflow-y: auto;
+    visibility: hidden;
+    transform: translateX(-100%);
+    transition: transform 0.22s ease;
+    border-right: 1px solid var(--line);
+  }
+
+  .nav.open {
+    visibility: visible;
+    transform: translateX(0);
+  }
+
+  .nav ul {
+    display: block;
+    padding: 10px 8px;
+  }
+
+  .nav .sig {
+    border-top: 1px solid var(--line-soft);
+  }
+
+  .nav-btn {
+    display: inline-flex;
+    align-items: center;
+    padding: 6px 8px;
+  }
+
+  .nav-veil {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 65;
+    background: rgba(6, 8, 13, 0.55);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.22s ease;
+  }
+
+  .nav-veil.on {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .topbar {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    padding: 8px 10px;
+  }
+
+  .topbar h2 {
+    font-size: 15px;
+  }
+
+  .topbar .sep,
+  .topbar .meta {
+    display: none;
+  }
+
+  .topbar button {
+    padding: 5px 9px;
+    font-size: 12.5px;
+    border-radius: 8px;
+  }
+
+  .view {
+    padding: 10px 10px 40px;
+  }
+
+  .stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    border-radius: 12px;
+    margin-bottom: 12px;
+  }
+
+  .stat {
+    padding: 9px 11px;
+  }
+
+  .stat .v {
+    font-size: 17px;
+  }
+
+  .box {
+    border-radius: 12px;
+    margin-bottom: 12px;
+  }
+
+  .box > header {
+    gap: 6px 8px;
+    padding: 9px 11px;
+  }
+
+  .box > header h3 {
+    font-size: 12.5px;
+    white-space: normal;
+  }
+
+  .box > header .note {
+    white-space: normal;
+  }
+
+  .box .pad {
+    padding: 11px;
+  }
+
+  .fbar {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+
+  .fbar > input,
+  .fbar > select {
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+
+  .fbar > input[type='search'],
+  .fbar > input.search-input {
+    min-width: 0;
+    flex: 1 1 160px;
+  }
+
+  .tbl-wrap {
+    overflow: visible;
+  }
+
+  .acc,
+  .acc.md,
+  .acc.req {
+    display: block;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .acc thead {
+    display: none;
+  }
+
+  .acc tbody {
+    display: block;
+  }
+
+  .acc tr {
+    display: grid;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    grid-auto-rows: min-content;
+    align-items: center;
+    gap: 5px 8px;
+    padding: 9px 11px;
+    margin: 8px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+  }
+
+  .acc tbody tr:hover,
+  .acc.zebra tbody tr,
+  .acc.zebra tbody tr:nth-child(even) {
+    background: var(--surface-2);
+  }
+
+  .acc .mark {
+    display: none;
+  }
+
+  .acc td {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    font-size: 12px;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+    grid-column: span 6;
+  }
+
+  .acc td::before {
+    content: attr(data-l);
+    flex: none;
+    color: var(--ink-3);
+    font-size: 10.5px;
+    margin-right: 5px;
+    white-space: nowrap;
+  }
+
+  .acc td:not([data-l])::before,
+  .acc td.who::before {
+    content: none;
+  }
+
+  .acc td.who,
+  .acc td.wide,
+  .acc td[colspan] {
+    grid-column: 1 / -1;
+    max-width: none;
+  }
+
+  .acc td.c-acts {
+    grid-column: 1 / -1;
+    width: auto;
+    justify-content: flex-end;
+    padding-top: 4px;
+    border-top: 1px solid var(--line-soft);
+  }
+
+  .acc .acts {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .acc .acts button,
+  .acc .acts a.btn {
+    flex: 1 1 auto;
+  }
+
+  .who .nm,
+  .who .id {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .exp-row {
+    flex-wrap: wrap;
+    gap: 4px 8px;
+  }
+
+  .exp-nm {
+    min-width: 0;
+    max-width: none;
+  }
+
+  .exp-main {
+    flex: 1 1 100%;
+  }
+
+  .veil {
+    padding: 10px;
+  }
+
+  .dlg {
+    max-height: 92vh;
+  }
+
+  .dlg header {
+    padding: 12px 14px 10px;
+  }
+
+  .dlg .body {
+    padding: 12px 14px;
+  }
+
+  .dlg footer {
+    padding: 10px 14px;
+    flex-wrap: wrap;
+  }
+
+  .savebar {
+    padding: 11px 12px;
+    flex-wrap: wrap;
+  }
+
+  #toasts {
+    left: 12px;
+    right: 12px;
+    bottom: 12px;
+    align-items: stretch;
+  }
+
+  .tst {
+    max-width: 100%;
+  }
+}
+
+.nav-group {
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--ink-3);
+  padding: 13px 12px 6px;
+}
+.nav {
+  overflow-y: auto;
+}
+.nav .dismiss {
+  margin: 10px 12px 0;
+  align-self: flex-end;
+}
+.log-time {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+.log-ref code {
+  display: block;
+  max-width: 18em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.log-ref {
+  white-space: normal;
+}
+@media (max-width: 960px), (orientation: portrait) {
+  .nav a,
+  .nav .dismiss,
+  .nav-btn,
+  .fbar button {
+    min-height: 42px;
+  }
+  .log-time,
+  .log-time input {
+    flex: 1;
+    min-width: 0;
+    width: 100%;
+  }
+  .log-time {
+    flex-basis: 100%;
+  }
+  .acc.req td {
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  .acc.req .log-ref code {
+    max-width: 56vw;
+  }
+  .box header {
+    flex-wrap: wrap;
+  }
+  .shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

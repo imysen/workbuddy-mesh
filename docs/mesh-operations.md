@@ -1,0 +1,59 @@
+# WorkBuddy Mesh · v0.3.0-rc.4 运维说明
+
+默认仍可手工登记已有 WireGuard 节点。自动接入仅针对新机器，不迁移已有节点，也不接管现有 wg0。先升级中控，再装 Worker；直接用开发版运行时版本为 dev，正式环境请使用发布脚本注入的版本。
+
+## 中控宿主机：启用自动接入
+
+要求 Linux、systemd、Python 3.8+、iproute2、wireguard-tools。中控 wg0 地址为 10.77.61.1，保留现有监听端口和 `/30`，helper 从 10.77.61.6–254 分配独立 `/32` 路由，跳过占用的 peer、路由及登记地址。wg0.conf 需由 wg-quick 持久化，不支持 SaveConfig=true。先在隔离环境运行 `unshare -Urn python3 -B scripts/test-wg-helper.py`。上线前备份 wg0.conf 和中控数据目录（含身份、受管 SSH 密钥与 SQLite）；备份按私钥管理。
+
+在中控宿主机 deploy 目录，以管理员身份安装：
+
+```sh
+getent group mesh-wg >/dev/null || groupadd --system mesh-wg
+install -Dm755 mesh-wg-helper.py /usr/local/libexec/mesh-wg-helper.py
+install -m644 mesh-wg-helper.socket mesh-wg-helper.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now mesh-wg-helper.socket
+getent group mesh-wg
+```
+
+`.env` 中设置 `MESH_WG_GID`（上面输出的第三列）、`MESH_WG_ENDPOINT`（DDNS 主机名:UDP 端口，例如 `vpn.example.org:45182`）、`MESH_RELEASE_REPO`（同一公开仓，可使用构建时内置的默认值）。在原中控 Compose 后叠加 `-f compose.center.wg.yml`，例如 `docker compose -f compose.center.cnb.yml -f compose.center.wg.yml config --quiet` 预检后采用相同参数启动。两套编排都需要可读的系统 CA 文件，非 Debian 系可指定 `MESH_CA_FILE`。已有数据库设置优先于环境变量，需检查允许网段和清单地址。若重建 socket，需要重建中控容器以重新绑定。宿主机 helper 服务环境的 `MESH_WG_CENTER_CIDR` 设为中控隧道地址及前缀（默认 `10.77.61.1/24`，私网 IPv4 /16 至 /29）。与中控内网地址保持一致，地址池取该范围和后台允许网段的交集，排除前六个地址、中控地址和广播地址。调整网段前先处理将被排除的受管节点。中控容器不获取 NET_ADMIN，只有宿主机 helper 管理 wg0；故障查看 `journalctl -u mesh-wg-helper`。失败回滚时保留 `wg0.conf.bak-mesh-*`，出现持久化与运行态不一致时先人工比对，不覆盖原配置。
+
+## 接入和回收
+
+1. 调度配置 → 同步并激活 CNB 版本。唯一新清单源是公开仓 main 的 `latest.json`，推荐版本按组合标签记录。实际运行的中控仅检查 Worker 不低于最低版本且协议受支持。切换组合不改变兼容策略，也不会主动重装或降级。
+2. 节点管理 → 添加节点 → 新宿主机。下载一次性脚本和可选的 wg0.conf；脚本已包含配置。文件包含私钥，安全传至目标宿主机并限制访问，使用后妥善清理。关闭后无法再次获取；丢失时停用、解绑、重新创建。仅受管节点在中控数据卷 ssh-managed 中生成独立私钥，手工节点继续用原只读 SSH 密钥目录。
+3. 在目标宿主机执行 `sudo sh ./mesh-enroll.sh`，root 可直接使用 `sh`。需要 systemd、sshd、curl，缺少 WireGuard 时 Debian/Ubuntu 可通过 apt 安装；其他系统预装。脚本只允许新的或内容相同的 wg0，默认关闭 WireGuard 固定保活；域名端点由引导脚本安装宿主机 DDNS 检查定时器。选择二进制或 Docker Compose v2。禁止 root 公钥登录时会停止，不更改 sshd 或 sudoers。已接入的普通 SSH 用户能否 sudo 取决于宿主机已有授权，非交互升级需 `sudo -n`。
+4. 点击“验证宿主机并绑定”，复验中控密码。仅自动节点首次允许经已核对的 WG peer 和独立密钥登录 root:22，读取公开证书指纹并固定双指纹。此后 SSH 终端和远程升级均验证主机指纹。Worker 本身无宿主机 root 权限。安装失败可重跑同一脚本。
+5. 新版安装命令落地可信中控证书和地址，`sudo mesh-worker-ctl upgrade` 使用本机 Worker 身份通过双向 TLS 取中控激活清单，需 Python 3 或 jq。中控不可达则停止；旧安装先从中控执行一次新版升级。固定入口脚本地址更新时若与目标版本 SHA 不符，使用同一 CNB Release 下的不可变脚本并再次校验。
+6. 清理账号归属并排空请求，停用后解绑，按提示在节点本机删除本节点的授权行、先停用 `mesh-wg-ddns.timer` 并停止对应 service（若已安装），再停止专用 wg0。保留状态目录，按需另行清理。解绑会删除中控侧的受管 peer 和受管 SSH 密钥；已有手工 peer 不受影响。若回收失败，先核对配置和 helper 日志。
+
+## DDNS 换址恢复（RC.2 起）
+
+- 域名指向中控的公网入口。节点已有应用心跳（正常间隔 15 秒，失败退避至最多 60 秒）和租约流量；不额外发 WireGuard 空包，也不定时 ping。固定 IP 不安装定时器。仅下载 wg0.conf 不会安装定时器，需要使用完整引导脚本。
+- `mesh-wg-ddns.timer` 每约 30 秒只读本机 wg0 指定 peer 的接收计数。自最后观测到收包增长起至少 60 秒无新增接收字节，才通过系统 getent 重解析域名。现有地址仍在结果里、解析失败或节点身份不符时不改动。地址变化时仅更新该 peer 的运行时 Endpoint；磁盘保留域名，不重启 wg0。新的业务流量触发建联，最终以中控收到心跳为准。完全空闲也可能触发 DNS 查询，不等于一定断线。实际恢复受 DNS 缓存、采样周期和心跳重试影响。
+- 在宿主机用 `systemctl status mesh-wg-ddns.timer`、`journalctl -u mesh-wg-ddns.service`、`wg show wg0 endpoints` 与 `wg show wg0 latest-handshakes` 检查。首次启动 wg0 仍需要 DNS 可用。手工节点与旧安装不会自动迁移，单独升级 Worker 也不会安装此宿主机定时器。
+
+## 前端公共 CDN
+
+- 在 CNB 配置 `S3_ENDPOINT`、`S3_BUCKET`、`S3_PREFIX=mesh` 和上传凭证。`BUCKET_PUBLIC_URL=https://static.example.org/mesh` 指向固定 install.sh 的父目录；不使用桶时去掉整组桶配置，安装脚本直接用 CNB。参见 [CNB 密钥模板](cnb-secret.example.yml)。`PUBLISH_WEB_ASSETS=1` 额外发布到 `mesh/web/assets/`。无凭证时可仅预演：
+
+```sh
+pnpm --dir web build
+python3 scripts/publish-assets.py --endpoint https://storage.example.org --destination s3://example/mesh/web/assets
+```
+
+- 独立上传时追加 `--upload`。只允许带构建哈希的 JS、CSS、字体与图片；不改 ACL，不删除旧分包。将该目录设为公开只读，允许管理站来源跨域 GET/HEAD，正确返回 JS/CSS MIME 类型。先确认文件可读，再配置中控 `MESH_ASSET_CDN=https://static.example.org/mesh/web`，不要加 `/assets`。只信任专用域名，写权限等同发布控制台代码权限。
+- HTML、会话、图标、API、WebSocket 继续走源站。静态资源一年 immutable。故障时访问 `/?local=1` 强制本地加载；清空环境变量并重建容器可永久恢复本地模式。
+
+## 数据口径
+
+总览采样保留八天。小时与六小时桶分别对应 24 小时和 7 天。余额是可核实且可调度范围内的余额，消耗按请求时间统计有凭证的积分，排除归属冲突。限流依据具体请求回执和冷却到期时间，不能断言某模型在所有账号都被限制。查询的截至分钟包含该分钟，API 按 RFC3339 起点包含、终点不包含。首次接入前不补造余额历史。模型刷新只处理启用、租约有效、就绪且不在忙碌或冷却的账号，不强行刷新登录令牌。
+
+## 国内模型目录（RC.3）
+
+启用自动接入时先更新宿主机 WireGuard helper，确认支持只读 scope 查询；再升级中控，最后逐台升级 Worker。旧 Worker 缺少凭证到期时间，仍可用原有快照调度，但不会成为新版目录查询候选。新 Worker 不应连接旧版严格校验快照的中控。
+
+- 模型页共用中控内存目录；正常读取缓存 5 分钟，单路降级、失败或受限缓存 60 秒。手动刷新可绕过普通缓存，30 秒内重复点击复用结果，明确受限不提前再试。中控每 30 分钟按需检查一次。没有任何页面访问时不会每 5 分钟查询。上游失败保留最近一次有效结果，冷启动无缓存时展示在线账号快照。
+- 候选按访问凭证剩余时间从长到短排序，跳过即将过期（45 秒以内）、忙碌、失联和不可调度账号。每轮最多选 1 个，出错沿用缓存或快照，不改查其他账号。每个 Worker 只对指定账号并行访问 /v3/config 和 /console/enterprises/personal/models，补充 CLI 目录并剔除非对话模型。返回明确账号限制时立即停止。模型页显示目录来源、更新时间和降级情况。
+- 目录查询不查积分。就绪且空闲的账号自上次成功观测起满 12 小时再维护余额；调用后合并更新。超过 10 分钟的余额只作参考，没有可用候选时按需核实一个候选并重做调度校验；首次登录、重新授权或访问凭证轮换仍会独立核实该账号模型。目录用于展示，/v1/models 和实际调度继续依据密钥和各账号的有效快照。这里只支持国内 WorkBuddy 扫码，没有新增其他登录入口。

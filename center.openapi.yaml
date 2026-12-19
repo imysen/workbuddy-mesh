@@ -1,0 +1,1126 @@
+openapi: 3.1.0
+info:
+  title: WorkBuddy Mesh · NAS 中控接口
+  version: 0.2.0
+  description: |
+    国内版单实例中控；账号接入仅提供扫码。
+    管理 Web 经 HTTPS 同源访问 /api/v1；响应禁止缓存（Cache-Control: no-store）。
+    管理写操作必须同时提交与中控配置完全匹配的 Origin 和会话绑定的 X-CSRF-Token；读请求若有 Origin 也必须匹配。
+    匿名会话有效期 10 分钟；登录后轮换 Cookie 和 CSRF 值，管理员会话有效期 8 小时。本机 HTTP 调试改用 meshLocalAdmin Cookie。
+    带请求体的管理接口只接受 application/json，限制 16 KiB，拒绝未知字段或额外 JSON 值。
+    /internal/v1 仅监听 WireGuard 私网，双向 TLS 区分每个 Worker。管理员 Cookie、节点证书和推理密钥不能互换。
+    管理与上报接口禁止提交上游凭据、原始账号标识及推理正文；跨节点使用中控分配的不透明账号引用。
+    时间为 RFC 3339；积分使用非负十进制字符串，null 表示未知。客户端推理入口见 inference.openapi.yaml。
+security: [{adminSession: []}]
+paths:
+  /api/v1/session:
+    get:
+      summary: 初始化匿名会话或恢复已有会话，获取 CSRF 值
+      operationId: getSession
+      x-status: implemented
+      security: []
+      responses:
+        '200': {$ref: '#/components/responses/Session'}
+        '401': {$ref: '#/components/responses/Unauthorized', description: 无有效会话且会话数量已达上限}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      summary: 管理员登录并轮换会话
+      operationId: login
+      x-status: implemented
+      security: [{sessionCookie: [], csrf: []}]
+      parameters: [{$ref: '#/components/parameters/Origin'}]
+      requestBody: {$ref: '#/components/requestBodies/AdminPassword'}
+      responses:
+        '200': {$ref: '#/components/responses/Session'}
+        '400': {$ref: '#/components/responses/InvalidBody'}
+        '401': {$ref: '#/components/responses/Unauthorized', description: 缺少有效会话或匿名登录口令错误（invalid_password）}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '429': {$ref: '#/components/responses/PasswordLimit'}
+        '500': {$ref: '#/components/responses/Storage'}
+        '503': {$ref: '#/components/responses/NotInitialized'}
+    delete:
+      summary: 注销当前会话并清除 Cookie
+      operationId: logout
+      x-status: implemented
+      security: [{adminSession: [], csrf: []}]
+      parameters: [{$ref: '#/components/parameters/Origin'}]
+      responses:
+        '204':
+          description: 已注销，并撤销该会话的终端票据和连接。
+          headers:
+            Set-Cookie: {description: 清除当前会话 Cookie, schema: {type: string}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /api/v1/trend:
+    get:
+      operationId: readCreditTrend
+      x-status: implemented
+      parameters:
+        - {in: query, name: range, schema: {type: string, enum: [24h, 7d]}}
+      responses:
+        '200': {description: 'points 为时间桶 at、balance、unknown、cost；limits 为冷却期内的 model、nodeId、accountRef、until。'}
+  /api/v1/models/catalog:
+    get:
+      operationId: readDomesticCatalog
+      x-status: implemented
+      security: [{adminSession: []}]
+      responses:
+        '200': {description: '国内模型目录，返回 models、source、updatedAt、attempts、partial、cached、stopped。正常缓存 5 分钟，降级缓存 60 秒。'}
+  /api/v1/models/refresh:
+    post:
+      operationId: refreshModels
+      x-status: implemented
+      security: [{adminSession: [], csrf: []}]
+      responses:
+        '200': {description: '同 models/catalog。强制查询最多选择一个账号，30 秒内复用手动结果。失败回退旧目录或实时账号快照。'}
+  /api/v1/overview:
+    get:
+      summary: 读取汇总与未知额度账号数，排除过期、失联和停用的资源
+      operationId: getOverview
+      x-status: implemented
+      responses:
+        '200':
+          description: 已知积分只汇总当前可核实的批次
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [asOf, onlineNodes, readyAccounts, unknownBalances, knownCredits, pendingCount, requestCount, models, inputTokens, outputTokens, confirmedCredits]
+                properties:
+                  asOf: {$ref: '#/components/schemas/Time'}
+                  onlineNodes: {$ref: '#/components/schemas/Count'}
+                  readyAccounts: {$ref: '#/components/schemas/Count'}
+                  unknownBalances: {$ref: '#/components/schemas/Count'}
+                  knownCredits: {$ref: '#/components/schemas/Credits'}
+                  pendingCount: {$ref: '#/components/schemas/Count'}
+                  requestCount: {$ref: '#/components/schemas/Count'}
+                  models: {type: array, items: {type: string}, uniqueItems: true}
+                  inputTokens: {type: [integer, 'null'], minimum: 0}
+                  outputTokens: {type: [integer, 'null'], minimum: 0}
+                  confirmedCredits: {$ref: '#/components/schemas/Credits'}
+  /api/v1/nodes:
+    get:
+      summary: 按登记顺序列出所有节点的管理配置与最近心跳
+      operationId: listNodes
+      x-status: implemented
+      responses:
+        '200':
+          description: 尚未登记节点时返回空数组。
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/Node'}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/Storage'}
+    post:
+      summary: 登记节点，等待安装和独立确认节点证书
+      description: 初始为已启用、待确认。登记时不接收证书、SSH 密钥或上游凭据。
+      operationId: registerNode
+      x-status: implemented
+      security: [{adminSession: [], csrf: []}]
+      parameters: [{$ref: '#/components/parameters/Origin'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [nodeId, name]
+              anyOf:
+                - required: [wireGuardIp]
+                - required: [auto]
+                  properties: {auto: {const: true}}
+              properties:
+                nodeId: {$ref: '#/components/schemas/NodeId'}
+                name: {type: string, minLength: 1, maxLength: 80, description: 去除首尾空白后为 1 至 80 个字符}
+                auto: {type: boolean, default: false}
+                wireGuardIp: {type: string, format: ipv4, description: 必须在已配置的 WireGuard 私网内，不能使用中控自身地址}
+      responses:
+        '201': {$ref: '#/components/responses/Node', description: 登记成功，状态为 pending}
+        '400': {$ref: '#/components/responses/InvalidBody', description: 请求格式错误、标识或名称无效（invalid_node）、地址不允许（invalid_ip）}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Error', description: 节点 ID 或地址已登记（duplicate）}
+        '500': {$ref: '#/components/responses/Storage'}
+  /api/v1/nodes/{nodeId}:
+    parameters: [{$ref: '#/components/parameters/NodeId'}, {$ref: '#/components/parameters/Origin'}]
+    patch:
+      summary: 启用或停用节点，独立保留 SSH 开关和心跳记录
+      operationId: setNodeEnabled
+      x-status: implemented
+      security: [{adminSession: [], csrf: []}]
+      requestBody: {$ref: '#/components/requestBodies/Enablement'}
+      responses:
+        '200': {$ref: '#/components/responses/Node'}
+        '400': {$ref: '#/components/responses/InvalidBody', description: 请求格式错误或缺少有效的 isEnabled（invalid_state）}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/Storage'}
+    delete:
+      summary: 删除已停用的节点并撤销其终端票据和连接
+      operationId: deleteNode
+      x-status: implemented
+      security: [{adminSession: [], csrf: []}]
+      responses:
+        '204': {description: 已删除中控登记}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Error', description: 节点仍启用（enabled），须先停用}
+        '500': {$ref: '#/components/responses/Storage'}
+  /api/v1/nodes/{nodeId}/install:
+    parameters: [{$ref: '#/components/parameters/NodeId'}]
+    get:
+      summary: 生成节点配置和供管理员在目标机器上运行的安装命令
+      description: 此请求不执行安装。发布地址或校验清单不可用时仍返回配置及说明，releaseReady 为 false，command 为空。
+      operationId: getNodeInstall
+      x-status: implemented
+      responses:
+        '200':
+          description: 安装信息
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/InstallInfo'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Error', description: 登记地址已不在允许范围内（invalid_ip）}
+        '500': {$ref: '#/components/responses/Storage'}
+  /api/v1/nodes/{nodeId}/retire:
+    post:
+      summary: 失去身份时废弃已停用且租约结束的节点，不擦除离线磁盘
+      operationId: retireNode
+      x-status: implemented
+      parameters: [{$ref: '#/components/parameters/NodeId'}]
+      security: [{adminSession: [], csrf: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [password, confirm, certificateSha256]
+              properties:
+                password: {type: string, writeOnly: true}
+                confirm: {type: string, description: 手动输入完整节点 ID}
+                certificateSha256: {type: string, pattern: '^[a-f0-9]{64}$'}
+      responses:
+        '204': {description: 已解除信任和归属，保留账单}
+        '409': {description: 状态变化或尚有租约、执行或升级任务}
+  /api/v1/nodes/{nodeId}/pair:
+    parameters: [{$ref: '#/components/parameters/NodeId'}, {$ref: '#/components/parameters/Origin'}]
+    post:
+      operationId: pairManagedHost
+      x-status: implemented
+      security: [{adminSession: [], csrf: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [password], properties: {password: {type: string, writeOnly: true}}}
+      responses:
+        '200': {description: 首次固定 SSH 和 Worker 证书指纹}
+        '409': {description: 非自动节点、已固定指纹或连接失败}
+  /api/v1/nodes/{nodeId}/confirm:
+    parameters: [{$ref: '#/components/parameters/NodeId'}, {$ref: '#/components/parameters/Origin'}]
+    post:
+      summary: 确认目标节点自行生成的 TLS 证书指纹
+      description: 同值重复确认成功；不可覆盖已固定的其他指纹，也不可用中控自身证书。
+      operationId: confirmNodeCertificate
+      x-status: implemented
+      security: [{adminSession: [], csrf: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [certificateSha256]
+              properties:
+                certificateSha256: {type: string, pattern: '^[a-fA-F0-9]{64}$', description: 证书 DER 的 SHA-256；去除首尾空白并转为小写存储}
+      responses:
+        '200': {$ref: '#/components/responses/Node'}
+        '400': {$ref: '#/components/responses/InvalidBody', description: 请求格式错误或指纹无效（invalid_pin）}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Error', description: 指纹已登记到其他节点（duplicate）或本节点已确认不同指纹（pinned）}
+        '500': {$ref: '#/components/responses/Storage'}
+  /api/v1/nodes/{nodeId}/ssh:
+    parameters: [{$ref: '#/components/parameters/NodeId'}, {$ref: '#/components/parameters/Origin'}]
+    put:
+      summary: 二次验证管理员口令并保存节点的 SSH 设置
+      description: SSH 独立于 Worker 开关。中控只从本机挂载目录读取专用私钥。保存后撤销该节点的未用票据和已打开的终端。
+      operationId: configureNodeSsh
+      x-status: implemented
+      security: [{adminSession: [], csrf: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [user, port, hostKeySha256, enabled, password]
+              properties:
+                user: {$ref: '#/components/schemas/SshUser'}
+                port: {$ref: '#/components/schemas/SshPort'}
+                hostKeySha256: {$ref: '#/components/schemas/SshHostKey'}
+                enabled: {type: boolean}
+                password: {$ref: '#/components/schemas/AdminPassword'}
+              if: {properties: {enabled: {const: true}}}
+              then: {properties: {hostKeySha256: {minLength: 1}}}
+      responses:
+        '200': {$ref: '#/components/responses/Node'}
+        '400': {$ref: '#/components/responses/InvalidBody', description: 请求格式、节点 ID（invalid_node）或 SSH 配置（invalid_ssh）无效}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '429': {$ref: '#/components/responses/PasswordLimit'}
+        '500': {$ref: '#/components/responses/Storage'}
+        '503': {$ref: '#/components/responses/NotInitialized'}
+  /api/v1/nodes/{nodeId}/terminal:
+    parameters: [{$ref: '#/components/parameters/NodeId'}, {$ref: '#/components/parameters/Origin'}]
+    post:
+      summary: 二次验证管理员口令并签发一次性 SSH 终端票据
+      operationId: issueTerminalTicket
+      x-status: implemented
+      security: [{adminSession: [], csrf: []}]
+      requestBody: {$ref: '#/components/requestBodies/AdminPassword'}
+      responses:
+        '200':
+          description: 票据绑定当前会话和节点，30 秒内仅可使用一次。禁止写入 URL 或日志。
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [ticket]
+                properties:
+                  ticket: {type: string, pattern: '^[A-Za-z0-9_-]{43}$', description: 32 字节随机值的无填充 Base64URL 编码}
+        '400': {$ref: '#/components/responses/InvalidBody', description: 请求格式或节点 ID（invalid_node）无效}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/SshDisabled'}
+        '429': {$ref: '#/components/responses/PasswordLimit', description: 口令校验忙（busy）、验证失败过多（rate_limit）或待用票据已达 32 个（tickets）}
+        '500': {$ref: '#/components/responses/Storage'}
+        '503': {$ref: '#/components/responses/NotInitialized'}
+    get:
+      summary: 携带管理员会话及终端票据升级为 WebSocket
+      operationId: connectTerminal
+      x-status: implemented
+      description: |
+        请求路径不能附带查询参数。必须携带管理员 Cookie、精确匹配的 Origin 和两个子协议。服务端只返回 mesh.ssh.v1。
+        票据通过校验后即消耗，后续失败需重新申请。HTTP 101 只表示升级成功，须等服务端文本消息 {"type":"ready"} 再写入。
+        服务端错误使用文本消息 {"type":"error","message":"..."}。双向终端字节流使用二进制消息，客户端每条最多 64 KiB。
+        客户端文本消息仅可发送 {"type":"resize","cols":80,"rows":24}，宽高分别为 1 至 1000 的整数，消息最多 256 字节。
+        15 分钟无输入、会话过期、注销、删除节点或重新配置 SSH 时关闭连接。
+      parameters:
+        - in: header
+          name: Sec-WebSocket-Protocol
+          required: true
+          description: 仅提交 mesh.ssh.v1 和 ticket.<一次性票据>，用逗号分隔。禁止记录该请求头。
+          schema: {type: string}
+      responses:
+        '101':
+          description: 切换至 WebSocket，等待 SSH 就绪。
+          headers:
+            Sec-WebSocket-Protocol:
+              required: true
+              schema: {type: string, const: mesh.ssh.v1}
+        '400':
+          description: 底层 WebSocket 握手请求无效。
+          content:
+            text/plain:
+              schema: {type: string}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          description: 来源或升级协议错误（origin、protocol）、票据无效或已过期（ticket），底层握手也可能返回纯文本。
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+            text/plain:
+              schema: {type: string}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/SshDisabled'}
+        '429': {$ref: '#/components/responses/Error', description: 终端并发达到每节点 2 个或全局 8 个的上限（busy）}
+        '500': {$ref: '#/components/responses/Storage'}
+  /api/v1/audit:
+    get:
+      summary: 查询最近 200 条管理审计，最新在前
+      operationId: listAuditEvents
+      x-status: implemented
+      responses:
+        '200':
+          description: 只返回操作元数据，不包含终端内容或凭据。
+          content:
+            application/json:
+              schema: {type: array, maxItems: 200, items: {$ref: '#/components/schemas/AuditEvent'}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/Storage'}
+  /api/v1/nodes/{nodeId}/authorizations:
+    parameters: [{$ref: '#/components/parameters/NodeId'}]
+    post:
+      summary: 由指定节点发起扫码登录，只有节点可接收和续期上游凭据
+      operationId: startAuthorization
+      x-status: implemented
+      security: [{adminSession: [], csrf: []}]
+      requestBody:
+        description: 新授权省略；重新授权时，中控根据现有归属验证节点并补上 ownerEpoch。
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                accountRef: {$ref: '#/components/schemas/Id'}
+      responses:
+        '202': {$ref: '#/components/responses/Authorization'}
+        '409': {$ref: '#/components/responses/Error'}
+  /api/v1/authorizations/{authorizationId}:
+    get:
+      summary: 轮询当前管理员发起的授权，过期后作废
+      operationId: readAuthorizationForAdmin
+      x-status: implemented
+      parameters:
+        - {in: path, name: authorizationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      responses:
+        '200': {$ref: '#/components/responses/Authorization'}
+        '404': {$ref: '#/components/responses/Error'}
+    delete:
+      summary: 取消当前管理员发起、尚未确认的扫码任务
+      operationId: cancelAuthorizationForAdmin
+      x-status: implemented
+      security: [{adminSession: [], csrf: []}]
+      parameters:
+        - {in: path, name: authorizationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      responses:
+        '204': {description: 中控已拒绝后续认领，并尝试通知原节点}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+  /api/v1/accounts:
+    get:
+      summary: 查询账号归属、健康及各批次积分
+      operationId: listAccounts
+      x-status: implemented
+      parameters:
+        - {in: query, name: nodeId, schema: {$ref: '#/components/schemas/Id'}}
+      responses:
+        '200':
+          description: 管理开关独立于 Worker 的上报状态
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [nodeId, label, isEnabled, generatedAt, account, availability, availableCredits, nextExpiry]
+                  properties:
+                    nodeId: {$ref: '#/components/schemas/Id'}
+                    label: {type: string, maxLength: 48}
+                    isEnabled: {type: boolean}
+                    generatedAt: {$ref: '#/components/schemas/Time'}
+                    account: {$ref: '#/components/schemas/Account'}
+                    availability: {type: string, enum: [ready, busy, queued, session_dead, auth_pending, auth_review, revoked, renew_rejected, gateway_error, upstream_error, removing, clock_skew, network_error, version_low, protocol_incompatible, version_invalid, expired, refresh_unknown, exhausted, restricted, disabled, unavailable, offline, stale, lease_expired, unknown_quota, draining, no_model]}
+                    availableCredits: {$ref: '#/components/schemas/Credits'}
+                    nextExpiry: {type: [string, 'null'], format: date-time}
+  /api/v1/accounts/{accountRef}:
+    delete:
+      summary: 停用并排空后，请求原节点清除凭据；节点确认后解除绑定
+      operationId: removeAccount
+      x-status: implemented
+      parameters: [{$ref: '#/components/parameters/AccountRef'}]
+      security: [{adminSession: [], csrf: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [password, ownerEpoch]
+              properties:
+                password: {type: string, writeOnly: true}
+                ownerEpoch: {$ref: '#/components/schemas/Positive'}
+      responses:
+        '204': {description: 已解除绑定，保留账单}
+        '409': {description: 尚未排空、归属已变化或节点未确认；核实后重试}
+    patch:
+      summary: 切换账号调度开关；禁止以启用操作清除授权失效或平台限制
+      operationId: setAccountEnabled
+      x-status: implemented
+      parameters: [{$ref: '#/components/parameters/AccountRef'}]
+      security: [{adminSession: [], csrf: []}]
+      requestBody: {$ref: '#/components/requestBodies/Enablement'}
+      responses:
+        '204': {description: 中控开关已更新，不覆盖所属节点的凭据}
+        '404': {$ref: '#/components/responses/Error'}
+  /api/v1/accounts/{accountRef}/label:
+    put:
+      summary: 设置仅在中控展示的账号备注，空字符串表示清除
+      operationId: setAccountLabel
+      parameters: [{$ref: '#/components/parameters/AccountRef'}]
+      security: [{adminSession: [], csrf: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [label]
+              additionalProperties: false
+              properties:
+                label: {type: string, maxLength: 48}
+      responses:
+        '204': {description: 已保存备注}
+        '400': {$ref: '#/components/responses/InvalidBody'}
+        '404': {$ref: '#/components/responses/Error'}
+  /api/v1/accounts/{accountRef}/packages:
+    get:
+      summary: 查询单账号分包余额和到期时间
+      operationId: getAccountPackages
+      x-status: implemented
+      parameters: [{$ref: '#/components/parameters/AccountRef'}]
+      responses:
+        '200':
+          description: 快照中的分包，不触发上游刷新
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Packages'}
+        '404': {$ref: '#/components/responses/Error'}
+  /api/v1/policy:
+    get:
+      summary: 查询中控调度策略及版本
+      operationId: getPolicy
+      x-status: implemented
+      responses:
+        '200': {$ref: '#/components/responses/Policy'}
+    put:
+      summary: 按读取到的版本原子更新策略，版本不匹配时需重读
+      operationId: updatePolicy
+      x-status: implemented
+      security: [{adminSession: [], csrf: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Policy'}
+      responses:
+        '200': {$ref: '#/components/responses/Policy'}
+        '409': {$ref: '#/components/responses/Error'}
+  /api/v1/executions:
+    get:
+      summary: 调用记录；settlement=pending 即待核对清单
+      operationId: listExecutions
+      x-status: implemented
+      parameters:
+        - {in: query, name: from, schema: {type: string, format: date-time}, description: 含起点}
+        - {in: query, name: to, schema: {type: string, format: date-time}, description: 不含终点}
+        - {in: query, name: keyId, schema: {type: string}}
+        - {in: query, name: accountRef, schema: {type: string}, description: 派发或实际账号}
+        - {in: query, name: model, schema: {type: string}}
+        - {in: query, name: nodeId, schema: {type: string}}
+        - {in: query, name: settlement, schema: {type: string, enum: [pending, confirmed, no_charge]}}
+        - {in: query, name: requestId, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: query, name: cursor, schema: {type: string}}
+        - {in: query, name: limit, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+      responses:
+        '200':
+          description: 按派单时间倒序，缺失回执的执行也必须可查
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor]
+                properties:
+                  nextCursor: {type: [string, 'null']}
+                  items: {type: array, items: {$ref: '#/components/schemas/Execution'}}
+  /api/v1/executions/{executionId}/settlement:
+    put:
+      summary: 依据可核实的逐笔凭证为待核对执行补录费用
+      operationId: settleExecution
+      x-status: implemented
+      description: |
+        仅限有终态回执、实际归属一致且费用未知的执行。不接受余额差额推算。补录与原回执分开保存。
+        每条执行只允许一条补录，重复相同凭证与金额无副作用；内容冲突或已有确切计费信息时拒绝。
+        保存管理员审计与服务器时间；凭证只传不可识别个人身份的内部引用，不上传上游账单原文。
+      parameters:
+        - {in: path, name: executionId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      security: [{adminSession: [], csrf: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SettlementEvidence'}
+      responses:
+        '204': {description: 已入账或同一凭证重传}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+  /api/v1/keys:
+    get:
+      summary: 查看推理客户端密钥摘要，永不回显完整密钥
+      operationId: listKeys
+      x-status: implemented
+      responses:
+        '200':
+          description: 密钥摘要
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/Key'}}
+    post:
+      summary: 签发推理专用密钥，明文仅返回一次
+      operationId: createKey
+      x-status: implemented
+      security: [{adminSession: [], csrf: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, models]
+              properties:
+                name: {type: string, minLength: 1, maxLength: 80}
+                models: {$ref: '#/components/schemas/Models', minItems: 1}
+      responses:
+        '201':
+          description: 服务端仅保存密钥摘要
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [key, secret]
+                properties:
+                  key: {$ref: '#/components/schemas/Key'}
+                  secret: {type: string, readOnly: true}
+  /api/v1/keys/{keyId}:
+    delete:
+      summary: 立即撤销推理密钥并保留历史记录
+      operationId: revokeKey
+      x-status: implemented
+      parameters:
+        - {in: path, name: keyId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      security: [{adminSession: [], csrf: []}]
+      responses:
+        '204': {description: 已撤销}
+  /internal/v1/release:
+    get:
+      operationId: activeWorkerRelease
+      x-status: implemented
+      security: [{workerIdentity: []}]
+      responses:
+        '200': {description: 中控激活且不超过自身版本的 Worker 安装清单}
+        '409': {description: 无合适版本}
+  /internal/v1/heartbeats:
+    post:
+      summary: Worker 使用已确认的客户端证书上报运行状态
+      operationId: publishHeartbeat
+      x-status: implemented
+      security: [{workerIdentity: []}]
+      description: |
+        Worker 启动后立即上报，正常间隔 15 秒，失败时退避至最多 60 秒。中控按接收时间记录最近心跳。
+        握手时核验节点登记，写入时再核对证书指纹、节点 ID 和登记地址。停用后仍记录心跳，状态保持 disabled。
+        心跳不包含账号、额度或授权状态，也不能代替业务快照。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: './worker.openapi.yaml#/components/schemas/WorkerHealth'}
+      responses:
+        '204': {description: 心跳已记录}
+        '400':
+          description: JSON 解码失败时返回 invalid_body；版本、架构或运行秒数无效时响应正文为空。
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '403': {description: 证书与请求或当前登记不匹配，正文为空。TLS 握手失败时没有 HTTP 响应。}
+        '500': {$ref: '#/components/responses/Storage'}
+  /internal/v1/node-sessions:
+    post:
+      summary: 已登记节点启动时登记进程代次，取得中控认可的 epoch
+      operationId: openNodeSession
+      parameters:
+        - {in: header, name: X-Mesh-Time, required: false, schema: {type: string, format: date-time}}
+      x-status: implemented
+      description: |
+        校验证书绑定的 nodeId。Worker 持有本地状态目录的排他锁，每次进程启动生成唯一 bootId。
+        新 bootId 通过 expectedEpoch 比较并原子递增节点 epoch，首次为 0；同一活动 bootId 重试返回原代次。
+        旧 bootId、过时代次均不能重新夺取当前会话。节点重启须持久化启动意图，若上次响应丢失先恢复原登记结果。
+        旧代次不得续租、发布快照或承接新执行；新代次须重新续租并发布全量快照。历史回执按原派单核对。
+      security: [{workerIdentity: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [nodeId, bootId, expectedEpoch]
+              properties:
+                nodeId: {$ref: '#/components/schemas/Id'}
+                bootId: {$ref: '#/components/schemas/Id'}
+                expectedEpoch: {$ref: '#/components/schemas/Count'}
+      responses:
+        '200':
+          description: 应答落盘后才能续租，每个启动代次从 sequence 1 开始上报状态
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [nodeId, epoch, isEnabled]
+                properties:
+                  nodeId: {$ref: '#/components/schemas/Id'}
+                  epoch: {$ref: '#/components/schemas/Positive'}
+                  isEnabled: {type: boolean}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+  /internal/v1/identity-key:
+    post:
+      operationId: getIdentityKey
+      summary: 通过已确认的节点证书及当前进程代次领取集群去重密钥
+      description: 只供 Worker 内存中的身份摘要计算使用，不得记录、持久化或转发给管理 Web。
+      x-status: implemented
+      security: [{workerIdentity: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [nodeId, epoch]
+              properties:
+                nodeId: {$ref: '#/components/schemas/Id'}
+                epoch: {$ref: '#/components/schemas/Positive'}
+      responses:
+        '200':
+          description: 仅限当前已启用的受信节点，禁止缓存
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [key]
+                properties:
+                  key: {type: string, pattern: '^[0-9a-f]{64}$'}
+        '403': {$ref: '#/components/responses/Error'}
+  /internal/v1/ownership:
+    post:
+      summary: 所属 Worker 原子确认账号归属或续租
+      operationId: acquireOwnership
+      x-status: implemented
+      description: |
+        首次授权在本节点暂存，未获租约前不刷新、不调用。每个身份只能由一个节点持有。
+        identityTag 是集群内稳定的带密钥摘要，输入为上游区服及稳定用户标识，绝非 Token 或邮箱；只用于私网去重。
+        所有分支必须验证节点证书、启用状态与当前 epoch；停用节点不签发新租约。租约失效停止新调用与刷新，不自动转移归属。
+        首次登记传 authorizationId，须关联有效任务；纯续租传 accountRef 和 ownerEpoch；原节点重新授权同时传三者。
+        重新授权须在同一事务核对任务、身份摘要、节点、账号归属代次；只可替换该身份的凭据，冲突保留原凭据。
+        旧进程租约未到期且没有安全交还时，新进程不能取得同一账号的重叠租约；节点侧按时钟容差提前停止刷新。
+        同一任务重复确认只返回原结果；身份或归属不符返回 409。跨节点改绑不在首版提供，租约过期不解除归属。
+      security: [{workerIdentity: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [nodeId, epoch, identityTag]
+              properties:
+                nodeId: {$ref: '#/components/schemas/Id'}
+                epoch: {$ref: '#/components/schemas/Positive'}
+                identityTag: {type: string, pattern: '^[a-f0-9]{64}$'}
+                authorizationId: {$ref: '#/components/schemas/Id'}
+                accountRef: {$ref: '#/components/schemas/Id'}
+                ownerEpoch: {$ref: '#/components/schemas/Positive'}
+              oneOf:
+                - required: [authorizationId]
+                  not: {anyOf: [{required: [accountRef]}, {required: [ownerEpoch]}]}
+                - required: [accountRef, ownerEpoch]
+                  not: {required: [authorizationId]}
+                - required: [authorizationId, accountRef, ownerEpoch]
+      responses:
+        '200':
+          description: 唯一归属已持久化，重试相同授权不得产生新归属
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [nodeId, epoch, accountRef, ownerEpoch, leaseUntil]
+                properties:
+                  nodeId: {$ref: '#/components/schemas/Id'}
+                  accountRef: {$ref: '#/components/schemas/Id'}
+                  ownerEpoch: {$ref: '#/components/schemas/Positive'}
+                  epoch: {$ref: '#/components/schemas/Positive'}
+                  leaseUntil: {$ref: '#/components/schemas/Time'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+  /internal/v1/snapshots:
+    post:
+      summary: Worker 上报节点及其账号全量快照
+      description: |
+        mTLS 身份必须匹配 nodeId。epoch 为中控认可的节点代次，与账号 ownerEpoch 分离。每代 sequence 严格递增。
+        相同代次和序号内容相同返回 204；内容冲突、旧代次、乱序或账号归属不符返回 409。拒绝过期及未来时间异常的快照。
+        全量替换仅影响当前节点的观察值，缺失账号不可派单；快照不能自动恢复被停用的账号或节点。
+        重传不得更新心跳时间。quotaObservedAt 不能晚于 generatedAt，同一归属下旧观测不得改写新余额。
+      operationId: publishSnapshot
+      x-status: implemented
+      security: [{workerIdentity: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Snapshot'}
+      responses:
+        '204': {description: 快照已持久化或同内容重传}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+  /internal/v1/receipts:
+    post:
+      summary: Worker 提交单次执行回执
+      description: |
+        以 executionId 幂等，和原派单的 requestId、证书节点、原 epoch、账号引用与 ownerEpoch 核对。完全相同的回执重传仍返回 204。
+        不一致的回执留审计并转待核对，不重复结算。实际账号不符立即暂停该节点。查询与补传严格复用同一份不可变终态回执。
+        没有回执、执行结果未知、已发送但扣费未知或者实际账号不匹配，均不得以零入账或自动重发请求。
+      operationId: publishReceipt
+      x-status: implemented
+      security: [{workerIdentity: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Receipt'}
+      responses:
+        '204': {description: 已持久化或相同回执已处理，不代表费用已核实}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: __Host-meshAdmin
+      description: 登录前匿名会话，仅用于登录防伪校验
+    adminSession:
+      type: apiKey
+      in: cookie
+      name: __Host-meshAdmin
+      description: 必须为已认证管理员会话，匿名会话不满足此条件
+    csrf:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+      description: 必须与当前会话及允许的 Origin 一致
+    workerIdentity:
+      type: mutualTLS
+      description: TLS 1.3 双向认证，要求单张有效的 Ed25519 客户端叶证书。DER 的 SHA-256、CN 和唯一 IP SAN 必须匹配登记的指纹、节点 ID 和允许的私网地址。
+  parameters:
+    Origin:
+      in: header
+      name: Origin
+      required: true
+      description: 浏览器来源必须与中控配置完全一致，包括协议和端口。
+      schema: {type: string, format: uri}
+    NodeId: {in: path, name: nodeId, required: true, schema: {$ref: '#/components/schemas/NodeId'}}
+    AccountRef: {in: path, name: accountRef, required: true, schema: {$ref: '#/components/schemas/Id'}}
+  requestBodies:
+    AdminPassword:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [password]
+            properties:
+              password: {$ref: '#/components/schemas/AdminPassword'}
+    Enablement:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [isEnabled]
+            properties:
+              isEnabled: {type: boolean}
+  responses:
+    Session:
+      description: 返回当前会话状态；首次访问或轮换时设置新 Cookie
+      headers:
+        Set-Cookie:
+          description: __Host-meshAdmin；Secure；HttpOnly；SameSite=Strict；Path=/；无 Domain
+          schema: {type: string}
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [isAuthenticated, csrfToken]
+            properties:
+              isAuthenticated: {type: boolean}
+              csrfToken: {type: string, minLength: 1}
+    Policy:
+      description: 中控策略及当前版本
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Policy'}
+    Authorization:
+      description: 返回限时用户验证地址和交互码，均不写日志；终态清除交互信息
+      content:
+        application/json:
+          schema: {$ref: './worker.openapi.yaml#/components/schemas/AuthorizationProgress'}
+    Node:
+      description: 更新后的节点信息
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Node'}
+    Error:
+      description: 脱敏错误，不返回上游原文
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    InvalidBody:
+      $ref: '#/components/responses/Error'
+      description: 请求类型、格式或字段无效，或超过大小上限（invalid_body）
+    Unauthorized:
+      $ref: '#/components/responses/Error'
+      description: 会话缺失、过期或未登录（unauthorized）
+    Forbidden:
+      $ref: '#/components/responses/Error'
+      description: 来源不符（origin）、会话校验失败（csrf）或已登录时口令不正确（invalid_password，不注销会话）
+    NotFound:
+      $ref: '#/components/responses/Error'
+      description: 节点不存在（not_found）
+    SshDisabled:
+      $ref: '#/components/responses/Error'
+      description: 节点地址已不允许、SSH 未启用或专用密钥文件不可用（ssh_disabled）
+    PasswordLimit:
+      description: 口令校验忙（busy）或 1 分钟内已失败 6 次（rate_limit）。登录和 SSH 二次验证共享限制。
+      headers:
+        Retry-After:
+          description: 仅 rate_limit 时返回，单位为秒。
+          schema: {type: integer, const: 60}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Storage:
+      $ref: '#/components/responses/Error'
+      description: 数据库操作失败（storage）
+    NotInitialized:
+      $ref: '#/components/responses/Error'
+      description: 尚未初始化管理员（not_initialized）
+  schemas:
+    Error:
+      type: object
+      additionalProperties: false
+      required: [errorCode, message]
+      properties:
+        errorCode: {$ref: '#/components/schemas/Id'}
+        message: {type: string, description: 可展示的脱敏说明}
+    AdminPassword:
+      type: string
+      format: password
+      writeOnly: true
+      minLength: 1
+      description: 中控管理员口令，最多 72 字节。不是目标节点的 SSH 密码。
+    NodeId:
+      $ref: './worker.openapi.yaml#/components/schemas/NodeId'
+    Id: {type: string, pattern: '^[a-zA-Z0-9_-]{1,128}$'}
+    Time: {type: string, format: date-time}
+    Positive: {type: integer, minimum: 1}
+    Count: {type: integer, minimum: 0}
+    Credits:
+      type: [string, 'null']
+      pattern: '^(0|[1-9][0-9]*)(\.[0-9]+)?$'
+      examples: ['0', '25.750', null]
+    Models:
+      type: array
+      uniqueItems: true
+      items: {type: string, minLength: 1, maxLength: 160}
+    SshUser: {type: string, pattern: '^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$'}
+    SshPort: {type: integer, minimum: 1, maximum: 65535}
+    SshHostKey:
+      type: string
+      pattern: '^(SHA256:[A-Za-z0-9+/]{43})?$'
+      description: SSH 主机公钥 SHA-256 指纹，使用无填充的标准 Base64。仅禁用时允许空串。
+    Node:
+      type: object
+      additionalProperties: false
+      required: [nodeId, name, wireGuardIp, isEnabled, state, certificateSha256, version, arch, lastSeenAt, uptimeSeconds, ssh]
+      properties:
+        nodeId: {$ref: '#/components/schemas/NodeId'}
+        name: {type: string, minLength: 1, maxLength: 80}
+        managed: {type: boolean}
+        bootstrap: {type: string, description: 仅自动登记时返回一次，含私钥}
+        wgConfig: {type: string, description: 仅自动登记时返回一次，含私钥}
+        wireGuardIp: {type: string, format: ipv4}
+        isEnabled: {type: boolean}
+        state:
+          type: string
+          enum: [pending, online, offline, disabled, version_low, protocol_incompatible, version_invalid, clock_skew]
+          description: |
+            优先显示停用 disabled；未确认指纹为 pending。已确认但从未上报、心跳超过 50 秒、
+            接收时间超前超过 1 秒或地址已不允许时为 offline；节点时差超过 5 秒时暂停调度，标为 clock_skew。
+        clockOffsetMs: {type: integer, description: 发生时差告警时节点相对中控的毫秒偏差}
+        certificateSha256: {type: string, pattern: '^([a-f0-9]{64})?$', description: 未确认时为空串}
+        version: {type: string, description: 首次心跳前为空串}
+        protocol: {type: integer, minimum: 1}
+        targetVersion: {type: string}
+        targetRelease: {type: string}
+        versionIssue: {type: string, enum: [version_low, protocol_incompatible, version_invalid]}
+        updateState: {type: string, enum: [current, available, ahead, incompatible, unknown]}
+        arch: {type: string, description: 首次心跳前为空串}
+        lastSeenAt: {type: [string, 'null'], format: date-time, description: 中控最近一次接收心跳的 UTC 时间，尚未收到时为 null}
+        uptimeSeconds: {type: integer, format: int64, minimum: 0, description: 最近上报的进程运行秒数，未上报时为 0}
+        ssh:
+          type: object
+          additionalProperties: false
+          required: [user, port, hostKeySha256, enabled, keyAvailable]
+          properties:
+            user: {$ref: '#/components/schemas/SshUser'}
+            port: {$ref: '#/components/schemas/SshPort'}
+            hostKeySha256: {$ref: '#/components/schemas/SshHostKey'}
+            enabled: {type: boolean, description: SSH 独立开关}
+            keyAvailable: {type: boolean, description: 中控挂载目录存在该节点的非空普通密钥文件，不代表 SSH 一定可用}
+    InstallInfo:
+      type: object
+      additionalProperties: false
+      required: [command, config, releaseReady, detail]
+      properties:
+        command: {type: string, description: 在目标节点手工运行的安装命令}
+        config:
+          type: string
+          contentMediaType: application/json
+          description: Worker 配置的 JSON 文本；前端应按字符串接收，可保存为配置文件。
+          contentSchema:
+            type: object
+            additionalProperties: false
+            required: [nodeId, listen, centerUrl, centerCertificateSha256, stateDir]
+            properties:
+              nodeId: {$ref: '#/components/schemas/NodeId'}
+              listen: {type: string, description: 节点私网地址和监听端口}
+              centerUrl: {type: string, format: uri}
+              centerCertificateSha256: {type: string, pattern: '^[a-f0-9]{64}$'}
+              stateDir: {type: string}
+        releaseReady: {type: boolean, description: 是否已配好发布地址与校验清单}
+        detail: {type: string}
+      if: {properties: {releaseReady: {const: false}}}
+      then: {properties: {command: {const: ''}}}
+      else: {properties: {command: {minLength: 1}}}
+    AuditEvent:
+      type: object
+      additionalProperties: false
+      required: [time, action, nodeId, result]
+      properties:
+        time: {$ref: '#/components/schemas/Time'}
+        action: {type: string}
+        nodeId: {type: string, description: 登录或注销等非节点操作为空串}
+        result: {type: string, enum: [success, failure]}
+    Snapshot:
+      type: object
+      additionalProperties: false
+      required: [nodeId, epoch, sequence, generatedAt, state, models, capacity, inFlight, accounts]
+      properties:
+        nodeId: {$ref: '#/components/schemas/Id'}
+        epoch: {$ref: '#/components/schemas/Positive'}
+        sequence: {$ref: '#/components/schemas/Positive'}
+        generatedAt: {$ref: '#/components/schemas/Time'}
+        state: {type: string, enum: [ready, degraded, draining]}
+        models: {$ref: '#/components/schemas/Models'}
+        capacity: {$ref: '#/components/schemas/Count', description: 节点最大并发数}
+        inFlight: {$ref: '#/components/schemas/Count'}
+        accounts: {type: array, items: {$ref: '#/components/schemas/Account'}}
+    Account:
+      type: object
+      additionalProperties: false
+      required: [accountRef, ownerEpoch, state, models, capacity, inFlight, quotaObservedAt, packages]
+      properties:
+        accountRef: {$ref: '#/components/schemas/Id'}
+        ownerEpoch: {$ref: '#/components/schemas/Positive', description: 中控授予该账号唯一归属的代次}
+        state: {type: string, enum: [ready, busy, queued, session_dead, auth_pending, auth_review, revoked, renew_rejected, gateway_error, upstream_error, network_error, expired, refresh_unknown, exhausted, restricted, disabled, unavailable]}
+        models: {$ref: '#/components/schemas/Models'}
+        capacity: {$ref: '#/components/schemas/Count'}
+        inFlight: {$ref: '#/components/schemas/Count'}
+        reviewAt: {type: string, format: date-time, description: 单次复核的最早时间}
+        modelLimits: {type: object, additionalProperties: {type: string, format: date-time}}
+        credentialExpiresAt: {type: string, format: date-time, description: 仅用于模型查询排序的访问凭证到期时间，不含令牌}
+        quotaObservedAt: {type: [string, 'null'], format: date-time, description: 最近一次真实额度观测时间；心跳及读取缓存不改变它}
+        packages: {$ref: '#/components/schemas/Packages'}
+      allOf:
+        - if: {properties: {packages: {type: 'null'}}}
+          then: {properties: {quotaObservedAt: {type: 'null'}}}
+          else: {properties: {quotaObservedAt: {type: string, format: date-time}}}
+    Packages:
+      type: [array, 'null']
+      description: null 表示暂无快照，空数组表示已确认无分包。未知到期时间不得推算为即将到期。
+      items:
+        type: object
+        additionalProperties: false
+        required: [packageRef, remainingCredits, expiresAt]
+        properties:
+          packageRef: {$ref: '#/components/schemas/Id'}
+          remainingCredits: {$ref: '#/components/schemas/Credits'}
+          expiresAt: {type: [string, 'null'], format: date-time}
+    Policy:
+      type: object
+      additionalProperties: false
+      required: [version, strategy, stickySeconds, snapshotTtlSeconds, quotaTtlSeconds]
+      properties:
+        version: {$ref: '#/components/schemas/Positive'}
+        strategy: {type: string, enum: [earliest_expiry, least_busy], description: 仅在已授权且可用的资源中选择；同到期时间优先临期余额较多者}
+        stickySeconds: {$ref: '#/components/schemas/Count'}
+        snapshotTtlSeconds: {$ref: '#/components/schemas/Positive', description: 节点快照的最大年龄}
+        quotaTtlSeconds: {$ref: '#/components/schemas/Positive', description: 每个账号自 quotaObservedAt 起的余额有效期}
+    Key:
+      type: object
+      additionalProperties: false
+      required: [keyId, name, prefix, models, isRevoked]
+      properties:
+        keyId: {$ref: '#/components/schemas/Id'}
+        name: {type: string}
+        prefix: {type: string, maxLength: 12}
+        models: {$ref: '#/components/schemas/Models'}
+        isRevoked: {type: boolean}
+    SettlementEvidence:
+      type: object
+      additionalProperties: false
+      required: [evidenceRef, credits]
+      properties:
+        evidenceRef: {$ref: '#/components/schemas/Id'}
+        credits: {$ref: '#/components/schemas/Credits', type: string}
+    Execution:
+      type: object
+      required: [executionId, requestId, nodeId, epoch, accountRef, ownerEpoch, model, createdAt, deadline, state, slotReleasedAt, settlement, receipt, conflict]
+      properties:
+        keyId: {type: string}
+        keyName: {type: string}
+        keyPrefix: {type: string}
+        executionId: {$ref: '#/components/schemas/Id'}
+        requestId: {$ref: '#/components/schemas/Id'}
+        nodeId: {$ref: '#/components/schemas/Id'}
+        accountRef: {$ref: '#/components/schemas/Id'}
+        ownerEpoch: {$ref: '#/components/schemas/Positive'}
+        model: {type: string}
+        epoch: {$ref: '#/components/schemas/Positive'}
+        createdAt: {$ref: '#/components/schemas/Time'}
+        deadline: {$ref: '#/components/schemas/Time'}
+        state: {type: string, enum: [reserved, dispatched, running, finished, unknown]}
+        slotReleasedAt: {type: [string, 'null'], format: date-time, description: 名额只能释放一次，和费用确认分开处理}
+        conflict: {type: boolean, description: 回执冲突时阻止计费补录}
+        supplement: {$ref: '#/components/schemas/SettlementEvidence'}
+        supplementedAt: {$ref: '#/components/schemas/Time'}
+        settlement: {type: string, enum: [pending, confirmed, no_charge]}
+        receipt: {oneOf: [{$ref: '#/components/schemas/Receipt'}, {type: 'null'}]}
+    Receipt:
+      $ref: './worker.openapi.yaml#/components/schemas/ExecutionReceipt'

@@ -1,0 +1,104 @@
+package worker
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+	p "workbuddymesh/internal/protocol"
+)
+
+type wbReply struct{ status, code int }
+
+func (b wbReply) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: b.status, Header: http.Header{"Content-Type": {"application/json; charset=utf-8"}}, Body: io.NopCloser(strings.NewReader(fmt.Sprintf(`{"code":%d}`, b.code)))}, nil
+}
+func TestWBEnvelopeError(t *testing.T) {
+	in := p.ExecutionRequest{Operation: p.ChatCompletions, Payload: []byte(`{"model":"demo","messages":[{"role":"user","content":"hello"}]}`)}
+	for _, tc := range []struct {
+		status, code int
+		want         string
+	}{{200, 12153, "sessionDead"}, {200, 11212, "authorizationExpired"}, {200, 12005, "accountRestricted"}, {403, 12005, "accountRestricted"}, {429, 0, "upstreamQueued"}, {402, 0, "quotaExhausted"}, {200, 11217, "upstreamError"}} {
+		w := workBuddy{&http.Client{Transport: wbReply{tc.status, tc.code}}}
+		if r, f := w.Execute(context.Background(), credential{}, in); r != nil || f.code != tc.want {
+			t.Errorf("%d/%d classified as %s", tc.status, tc.code, f.code)
+		}
+	}
+	for _, code := range []int{11217, 12151} {
+		w := workBuddy{&http.Client{Transport: wbReply{200, code}}}
+		if c, f := w.Poll(context.Background(), []byte("local")); c != nil || f.code != "" {
+			t.Errorf("waiting for scan: %v", f)
+		}
+		if _, f := w.Models(context.Background(), credential{}); f.code == "waitingForScan" {
+			t.Fatal("catalog treated as pending QR login")
+		}
+	}
+}
+
+type catalogFixture struct {
+	config, personal, billing atomic.Int32
+	deny, complete            bool
+}
+
+func (x *catalogFixture) RoundTrip(req *http.Request) (*http.Response, error) {
+	var data string
+	switch req.URL.Path {
+	case "/v3/config":
+		x.config.Add(1)
+		data = `{"models":[{"id":"m"},{"id":"disabled","disabled":true},{"id":"image","tags":["text-to-image"]}]}`
+	case "/console/enterprises/personal/models":
+		x.personal.Add(1)
+		if x.complete {
+			data = `{"models":[{"id":"cli-model"}],"agents":[{"name":"cli","models":["cli-model"]}]}`
+			break
+		}
+		if x.deny {
+			return wbReply{200, 12005}.RoundTrip(req)
+		}
+		return wbReply{500, 1}.RoundTrip(req)
+	case "/v2/billing/meter/get-user-resource":
+		x.billing.Add(1)
+		data = `{"Response":{"Data":{"Accounts":[{"CapacityRemain":42}],"TotalCount":1}}}`
+	default:
+		return nil, fmt.Errorf("unexpected request %s", req.URL.Path)
+	}
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"code":0,"data":` + data + `}`))}, nil
+}
+func TestCatalogSeparatedFromBilling(t *testing.T) {
+	e, _, _ := workerFixture(t)
+	x := new(catalogFixture)
+	e.adapter = workBuddy{&http.Client{Transport: x}}
+	a := e.state.Accounts["A"]
+	expires := time.Now().Add(time.Hour)
+	a.Secret.ExpiresAt = &expires
+	e.maintain(t.Context(), "A")
+	if x.billing.Load() != 0 {
+		t.Fatal("fresh idle account polled")
+	}
+	old := time.Now().Add(-12 * time.Hour)
+	a.Observed = &old
+	e.maintain(t.Context(), "A")
+	if x.config.Load() != 0 || x.personal.Load() != 0 || x.billing.Load() != 1 || a.State != "ready" {
+		t.Fatal("balance polling performed directory lookup or failed")
+	}
+	observed := a.Observed
+	req := p.CatalogRequest{Epoch: 1, AccountRef: "A", OwnerEpoch: 1}
+	out, f := e.queryModels(t.Context(), req)
+	if f.code != "" || !out.Partial || !slices.Equal(out.Models, []string{"m"}) || x.billing.Load() != 1 || observed != a.Observed {
+		t.Fatal("partial catalog should not affect billing", out, f)
+	}
+	req.OwnerEpoch = 2
+	if _, f = e.queryModels(t.Context(), req); f.code == "" || x.config.Load() != 1 {
+		t.Fatal("stale ownership sent request")
+	}
+	req.OwnerEpoch = 1
+	x.deny = true
+	if _, f = e.queryModels(t.Context(), req); f.code != "accountRestricted" || a.State != "restricted" {
+		t.Fatal("account restriction hidden by partial success")
+	}
+}

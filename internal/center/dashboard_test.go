@@ -1,0 +1,180 @@
+package center
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"net"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestLogReportingAndLimits(t *testing.T) {
+	db, err := openDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := newServer(Config{}, db, "")
+	now := time.Now().UTC().Truncate(time.Minute)
+	ms := now.UnixMilli()
+	if _, err = db.Exec(`INSERT INTO api_keys VALUES('k','Demo','wb_x','sensitivehash','[]',0)`); err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []string{"old", "inside", "end"} {
+		at := ms + int64(i-1)*60000
+		rec := jsonText(map[string]any{"actualAccountRef": "used", "finishedAt": time.Now().UTC().Add(time.Duration(i-1) * 2 * time.Minute), "errorCode": "upstreamQueued", "retryAfterSeconds": 60})
+		_, err = db.Exec(`INSERT INTO executions(id,request,key_id,node,epoch,account,owner,model,created,deadline,state,settlement,credits,receipt,sticky_hash,sticky_ttl) VALUES(?,?,'k','west',1,'assigned',1,'cn:model',?,?,'finished','confirmed','1.23',?,'',0)`, id, id, at, at+5000, rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	q := url.Values{"from": {now.Format(time.RFC3339)}, "to": {now.Add(time.Minute).Format(time.RFC3339)}, "model": {"cn:model"}, "nodeId": {"west"}, "accountRef": {"used"}, "keyId": {"k"}}
+	w := httptest.NewRecorder()
+	s.executions(w, httptest.NewRequest("GET", "/?"+q.Encode(), nil))
+	body := w.Body.String()
+	var logs struct{ Items []execution }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &logs) != nil || len(logs.Items) != 1 || logs.Items[0].ID != "inside" || logs.Items[0].KeyName != "Demo" || strings.Contains(body, "sensitivehash") {
+		t.Fatalf("unexpected log response: %s", body)
+	}
+	q.Set("to", q.Get("from"))
+	w = httptest.NewRecorder()
+	s.executions(w, httptest.NewRequest("GET", "/?"+q.Encode(), nil))
+	if w.Code < 400 {
+		t.Error("accepted empty time window")
+	}
+	w = httptest.NewRecorder()
+	s.trend(w, httptest.NewRequest("GET", "/", nil))
+	var chart struct {
+		Points []any
+		Limits []any
+	}
+	if json.Unmarshal(w.Body.Bytes(), &chart) != nil || len(chart.Points) != 24 || len(chart.Limits) != 1 {
+		t.Fatal("incorrect trend or active limits", w.Code)
+	}
+}
+func TestReleaseCompatibilityAndCDN(t *testing.T) {
+	old := Version
+	defer func() { Version = old }()
+	Version = "v1.9.1"
+	for _, tc := range []struct {
+		v    string
+		p    int
+		want string
+	}{
+		{minimumWorkerVersion, 1, ""}, {"v1.10.0", 1, ""}, {"v0.2.1", 1, "version_low"}, {"dev", 1, "version_invalid"}, {"v1.10.0", 99, "protocol_incompatible"},
+	} {
+		if got := workerIssue(tc.v, tc.p); got != tc.want {
+			t.Errorf("%+v: %s", tc, got)
+		}
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(`<script src="./assets/index-deadbeef.js"></script><link href="./assets/favicon-32x32.png">`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := openDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := newServer(Config{WebDir: dir, CDN: "https://static.example/mesh", Workers: []netip.Prefix{netip.MustParsePrefix("10.77.61.0/24")}}, db, "")
+	h := s.web()
+	for _, path := range []string{"/", "/?local=1"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if strings.Contains(w.Body.String(), "https://static.example/mesh/assets/") != (path == "/") || !strings.Contains(w.Body.String(), `"./assets/favicon`) || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal("CDN rewrite", w.Body.String())
+		}
+	}
+	if _, err = db.Exec(`INSERT INTO nodes(id,name,ip,version,pin,seen) VALUES('w','test','10.77.61.8','v1.10.0','p',?)`, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"online", "protocol_incompatible", "disabled"} {
+		n, err := s.getNode("w")
+		if err != nil || n.State != want {
+			t.Fatalf("got %v want %s err %v", n.State, want, err)
+		}
+		if want == "online" {
+			db.Exec(`UPDATE nodes SET protocol=99`)
+		} else {
+			db.Exec(`UPDATE nodes SET enabled=0`)
+		}
+	}
+}
+func TestManagedEnrollmentLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "wg.sock")
+	listener, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Skipf("unix socket unavailable: %v", err)
+	}
+	defer listener.Close()
+	actions := make(chan string, 5)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			var req map[string]string
+			json.NewDecoder(conn).Decode(&req)
+			actions <- req["action"]
+			if req["action"] == "scope" {
+				json.NewEncoder(conn).Encode(map[string]string{"center": "10.77.61.1/24"})
+				conn.Close()
+				continue
+			}
+			json.NewEncoder(conn).Encode(map[string]string{"publicKey": base64.StdEncoding.EncodeToString([]byte(strings.Repeat("A", 32)))})
+			conn.Close()
+		}
+	}()
+	cfg := Config{DataDir: dir, Origin: "https://mesh.test", InternalURL: "https://10.77.61.1:18781", Workers: []netip.Prefix{netip.MustParsePrefix("10.77.61.0/24")}, WorkerPort: 18782, WGSocket: sock, WGEndpoint: "edge.example:45182"}
+	db, err := openDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := newServer(cfg, db, strings.Repeat("b", 64))
+	pass := token()
+	if err = InitAdmin(dir, []byte(pass)); err != nil {
+		t.Fatal(err)
+	}
+	m := ReleaseManifest{Version: "v1.0.0", ScriptURL: "https://cdn.example/install.sh", ScriptSHA256: strings.Repeat("a", 64), Docker: &DockerRelease{WorkerImage: "docker.cnb.cool/foo/bar@sha256:" + strings.Repeat("a", 64)}}
+	if _, err = db.Exec(`INSERT INTO releases VALUES(?,1,'',?,0)`, m.Version, jsonText(m)); err != nil {
+		t.Fatal(err)
+	}
+	b := browser{t: t, h: s.web(), origin: cfg.Origin}
+	var ss session
+	b.call("GET", "/session", "", 200, &ss)
+	b.csrf = ss.CSRF
+	b.call("POST", "/session", `{"password":"`+pass+`"}`, 200, &ss)
+	b.csrf = ss.CSRF
+	var out struct{ Bootstrap, WGConfig, WireGuardIP string }
+	b.call("POST", "/nodes", `{"auto":true,"nodeId":"test","name":"test"}`, 201, &out)
+	if out.WireGuardIP != "10.77.61.6" || strings.Contains(out.WGConfig, "PersistentKeepalive") || !strings.Contains(out.WGConfig, "Endpoint = edge.example:45182") || !strings.Contains(out.Bootstrap, "mesh-wg-ddns.timer") || !strings.Contains(out.Bootstrap, "host='edge.example'") || !strings.Contains(out.Bootstrap, `from="10.77.61.1"`) || strings.Contains(out.Bootstrap, "{{") {
+		t.Fatal("invalid enrollment payload")
+	}
+	if strings.Contains(b.call("GET", "/nodes", "", 200, nil).Body.String(), "PrivateKey") {
+		t.Fatal("private configuration persisted")
+	}
+	b.call("PATCH", "/nodes/test", `{"isEnabled":false}`, 200, nil)
+	b.call("DELETE", "/nodes/test", "", 204, nil)
+	for _, want := range []string{"scope", "preview", "add", "remove"} {
+		select {
+		case a := <-actions:
+			if a != want {
+				t.Fatal(a)
+			}
+		default:
+			t.Fatal("missing helper call")
+		}
+	}
+	if _, err = os.Stat(filepath.Join(dir, "ssh-managed", "test")); !os.IsNotExist(err) {
+		t.Fatal("managed key retained")
+	}
+}

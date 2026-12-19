@@ -1,0 +1,7 @@
+**
+!Dockerfile.worker
+!mesh-worker
+!licenses/
+!licenses/**
+!LICENSE-*
+!THIRD_PARTY_NOTICES.md

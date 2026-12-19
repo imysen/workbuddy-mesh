@@ -1,0 +1,426 @@
+package protocol
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"strings"
+	"time"
+)
+
+type fields = map[string]any
+
+// ChatPayload translates only the subset checked by ValidateRequest. The
+// domestic provider streams Chat chunks even for a non-streaming caller.
+func ChatPayload(op string, payload []byte) ([]byte, error) {
+	if _, err := ValidateRequest(op, payload); err != nil {
+		return nil, err
+	}
+	var req fields
+	d := json.NewDecoder(bytes.NewReader(payload))
+	d.UseNumber()
+	if err := d.Decode(&req); err != nil {
+		return nil, err
+	}
+	req["stream"] = true
+	if op == Responses {
+		if v, ok := req["max_output_tokens"]; ok {
+			req["max_tokens"] = v
+			delete(req, "max_output_tokens")
+		}
+		var messages []fields
+		switch items := req["input"].(type) {
+		case string:
+			messages = []fields{{"role": "user", "content": items}}
+		case []any:
+			for _, raw := range items {
+				v := raw.(fields)
+				switch v["type"] {
+				case "function_call":
+					call := fields{"type": "function", "id": v["call_id"], "function": fields{"name": v["name"], "arguments": v["arguments"]}}
+					if n := len(messages); n > 0 && messages[n-1]["tool_calls"] != nil {
+						messages[n-1]["tool_calls"] = append(messages[n-1]["tool_calls"].([]fields), call)
+					} else {
+						messages = append(messages, fields{"role": "assistant", "content": nil, "tool_calls": []fields{call}})
+					}
+				case "function_call_output":
+					messages = append(messages, fields{"role": "tool", "content": v["output"], "tool_call_id": v["call_id"]})
+				default:
+					delete(v, "type")
+					if parts, ok := v["content"].([]any); ok {
+						for _, part := range parts {
+							part.(fields)["type"] = "text"
+						}
+					}
+					messages = append(messages, v)
+				}
+			}
+		}
+		if tools, ok := req["tools"].([]any); ok {
+			for i, v := range tools {
+				fn := v.(fields)
+				delete(fn, "type")
+				tools[i] = fields{"type": "function", "function": fn}
+			}
+		}
+		req["messages"] = messages
+		delete(req, "input")
+		delete(req, "background")
+		delete(req, "store")
+	}
+	return json.Marshal(req)
+}
+
+type functionCall struct {
+	ID       string `json:"id,omitempty"`
+	Type     string `json:"type,omitempty"`
+	Function struct {
+		Name      string `json:"name,omitempty"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+type fragment struct {
+	Index int `json:"index"`
+	functionCall
+}
+type chatDelta struct {
+	Content   string     `json:"content,omitempty"`
+	Role      string     `json:"role,omitempty"`
+	Calls     []fragment `json:"tool_calls,omitempty"`
+	Reasoning string     `json:"reasoning_content,omitempty"`
+}
+type chatChoice struct {
+	Index   int        `json:"index"`
+	Finish  string     `json:"finish_reason"`
+	Delta   chatDelta  `json:"delta"`
+	Message *chatDelta `json:"message,omitempty"`
+}
+type gathered struct {
+	id, model, finish string
+	created           int64
+	text, reasoning   strings.Builder
+	calls             []functionCall
+	size              int
+	seen              bool
+}
+
+func (g *gathered) absorb(frame []byte) ([]chatChoice, error) {
+	frame = bytes.TrimPrefix(frame, []byte{0xef, 0xbb, 0xbf})
+	var data []byte
+	for line := range bytes.SplitSeq(bytes.ReplaceAll(frame, []byte("\r"), []byte("\n")), []byte("\n")) {
+		if x, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			data = append(data, x...)
+			data = append(data, '\n')
+		}
+	}
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || string(data) == "[DONE]" {
+		return nil, nil
+	}
+	var body struct{ Choices []chatChoice }
+	if json.Unmarshal(data, &body) != nil {
+		return nil, ErrInvalidResponse
+	}
+	for i := range body.Choices {
+		v := &body.Choices[i]
+		// Some providers include a final full message after the deltas. Only
+		// copy parts we haven't already received to avoid duplicate content.
+		if v.Message != nil {
+			if v.Delta.Content == "" && g.text.Len() == 0 {
+				v.Delta.Content = v.Message.Content
+			}
+			if v.Delta.Reasoning == "" && g.reasoning.Len() == 0 {
+				v.Delta.Reasoning = v.Message.Reasoning
+			}
+			if len(v.Delta.Calls) == 0 && len(g.calls) == 0 {
+				v.Delta.Calls = v.Message.Calls
+				for j := range v.Delta.Calls {
+					v.Delta.Calls[j].Index = j
+				}
+			}
+			if v.Delta.Role == "" {
+				v.Delta.Role = v.Message.Role
+			}
+			v.Message = nil
+		}
+		if v.Index != 0 {
+			return nil, ErrInvalidResponse
+		}
+		g.seen = true
+		if v.Finish != "" {
+			g.finish = v.Finish
+		}
+		g.text.WriteString(v.Delta.Content)
+		g.reasoning.WriteString(v.Delta.Reasoning)
+		g.size += len(v.Delta.Content) + len(v.Delta.Reasoning)
+		for _, f := range v.Delta.Calls {
+			if f.Index < 0 || f.Index > len(g.calls) || f.Index >= 128 {
+				return nil, ErrInvalidResponse
+			}
+			if f.Index == len(g.calls) {
+				g.calls = append(g.calls, functionCall{Type: "function"})
+			}
+			dst := &g.calls[f.Index]
+			if f.ID != "" {
+				dst.ID = f.ID
+			}
+			if f.Function.Name != "" {
+				if dst.Function.Name != f.Function.Name {
+					dst.Function.Name += f.Function.Name
+				}
+			}
+			dst.Function.Arguments += f.Function.Arguments
+			g.size += len(f.Function.Arguments) + len(f.Function.Name) + len(f.ID)
+		}
+		if g.size > MaxResponseBytes {
+			return nil, ErrTooLarge
+		}
+	}
+	return body.Choices, nil
+}
+func (g *gathered) result(op string, u *Usage) fields {
+	result := fields{"id": g.id, "model": g.model}
+	if op == ChatCompletions {
+		msg := fields{"role": "assistant", "content": g.text.String()}
+		if len(g.calls) > 0 {
+			msg["tool_calls"] = g.calls
+			if g.text.Len() == 0 {
+				msg["content"] = nil
+			}
+		}
+		if g.reasoning.Len() > 0 {
+			msg["reasoning_content"] = g.reasoning.String()
+		}
+		result["object"] = "chat.completion"
+		result["created"] = g.created
+		result["choices"] = []fields{{"index": 0, "finish_reason": g.finish, "message": msg}}
+	} else {
+		result["object"] = "response"
+		result["created_at"] = g.created
+		result["status"] = "completed"
+		result["error"] = nil
+		output := []fields{}
+		if g.text.Len() != 0 || len(g.calls) == 0 {
+			output = append(output, fields{"id": "msg_" + g.id, "type": "message", "role": "assistant", "status": "completed", "content": []fields{{"type": "output_text", "text": g.text.String(), "annotations": []any{}}}})
+		}
+		for i, c := range g.calls {
+			output = append(output, fields{"id": fmt.Sprintf("fc_%s_%d", g.id, i), "type": "function_call", "status": "completed", "call_id": c.ID, "name": c.Function.Name, "arguments": c.Function.Arguments})
+		}
+		result["output"] = output
+	}
+	if u != nil {
+		usage := fields{}
+		if op == ChatCompletions {
+			usage["prompt_tokens"] = u.InputTokens
+			usage["completion_tokens"] = u.OutputTokens
+		} else {
+			usage["input_tokens"] = u.InputTokens
+			usage["output_tokens"] = u.OutputTokens
+		}
+		if u.InputTokens != nil && u.OutputTokens != nil {
+			usage["total_tokens"] = *u.InputTokens + *u.OutputTokens
+		}
+		if u.Credits != nil {
+			usage["credits"] = *u.Credits
+		}
+		result["usage"] = usage
+	}
+	return result
+}
+func (g *gathered) complete() error {
+	if !g.seen || g.finish == "" || (g.text.Len() == 0 && g.reasoning.Len() == 0 && len(g.calls) == 0) {
+		return ErrIncomplete
+	}
+	for _, c := range g.calls {
+		if c.ID == "" || c.Function.Name == "" || !json.Valid([]byte(c.Function.Arguments)) {
+			return ErrIncomplete
+		}
+	}
+	return nil
+}
+
+type eventWriter struct {
+	w       io.Writer
+	counter int
+	err     error
+}
+
+func (e *eventWriter) emit(kind string, v fields) {
+	if e.err != nil {
+		return
+	}
+	v["type"] = kind
+	v["sequence_number"] = e.counter
+	e.counter++
+	b, err := json.Marshal(v)
+	if err != nil {
+		e.err = err
+		return
+	}
+	if len(b)+len(kind)+16 > MaxEventBytes {
+		e.err = ErrTooLarge
+		return
+	}
+	_, e.err = fmt.Fprintf(e.w, "event: %s\ndata: %s\n\n", kind, b)
+}
+func (g *gathered) stream(ctx context.Context, in io.Reader, out io.Writer) error {
+	e := eventWriter{w: out}
+	started := false
+	msgID := "msg_" + g.id
+	begin := func() {
+		if started {
+			return
+		}
+		started = true
+		e.emit("response.output_item.added", fields{"output_index": 0, "item": fields{"id": msgID, "type": "message", "role": "assistant", "status": "in_progress", "content": []any{}}})
+		e.emit("response.content_part.added", fields{"item_id": msgID, "output_index": 0, "content_index": 0, "part": fields{"type": "output_text", "text": "", "annotations": []any{}}})
+	}
+	u, err := RelaySSE(ChatCompletions, in, func(frame []byte) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		deltas, err := g.absorb(frame)
+		if err != nil {
+			return err
+		}
+		if e.counter == 0 && g.seen {
+			e.emit("response.created", fields{"response": fields{"object": "response", "id": g.id, "model": g.model, "created_at": g.created, "status": "in_progress", "output": []any{}}})
+		}
+		for _, d := range deltas {
+			if d.Delta.Content != "" {
+				begin()
+				e.emit("response.output_text.delta", fields{"item_id": msgID, "output_index": 0, "content_index": 0, "delta": d.Delta.Content})
+			}
+		}
+		return e.err
+	})
+	if err != nil {
+		return err
+	}
+	if err = g.complete(); err != nil {
+		return err
+	}
+	if g.finish != "stop" && g.finish != "tool_calls" {
+		return ErrIncomplete
+	}
+	response := g.result(Responses, u)
+	for index, item := range response["output"].([]fields) {
+		if item["type"] == "message" {
+			begin()
+			e.emit("response.output_text.done", fields{"item_id": msgID, "output_index": index, "content_index": 0, "text": g.text.String()})
+			e.emit("response.content_part.done", fields{"item_id": msgID, "output_index": index, "content_index": 0, "part": item["content"].([]fields)[0]})
+		} else {
+			e.emit("response.output_item.added", fields{"output_index": index, "item": fields{"id": item["id"], "type": "function_call", "call_id": item["call_id"], "name": item["name"], "arguments": "", "status": "in_progress"}})
+			e.emit("response.function_call_arguments.delta", fields{"output_index": index, "item_id": item["id"], "delta": item["arguments"]})
+			e.emit("response.function_call_arguments.done", fields{"output_index": index, "item_id": item["id"], "arguments": item["arguments"], "name": item["name"]})
+		}
+		e.emit("response.output_item.done", fields{"output_index": index, "item": item})
+	}
+	e.emit("response.completed", fields{"response": response})
+	return e.err
+}
+
+// Translate only recognized Chat fields. Withhold the final marker until
+// both the protocol terminator and the matching final choice are confirmed.
+func (g *gathered) chatStream(ctx context.Context, in io.Reader, out io.Writer) error {
+	emit := func(choices []fields, usage any) error {
+		chunk := fields{"object": "chat.completion.chunk", "id": g.id, "created": g.created, "model": g.model, "choices": choices}
+		if usage != nil {
+			chunk["usage"] = usage
+		}
+		b, err := json.Marshal(chunk)
+		if err != nil {
+			return err
+		}
+		if len(b)+8 > MaxEventBytes {
+			return ErrTooLarge
+		}
+		_, err = fmt.Fprintf(out, "data: %s\n\n", b)
+		return err
+	}
+	usage, err := RelaySSE(ChatCompletions, in, func(frame []byte) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		ds, err := g.absorb(frame)
+		if err != nil {
+			return err
+		}
+		for _, d := range ds {
+			var finish any
+			if d.Finish != "" {
+				finish = d.Finish
+			}
+			if err := emit([]fields{{"index": d.Index, "delta": d.Delta, "finish_reason": finish}}, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if err = g.complete(); err != nil {
+		return err
+	}
+	if usage != nil {
+		if err = emit([]fields{}, g.result(ChatCompletions, usage)["usage"]); err != nil {
+			return err
+		}
+	}
+	_, err = io.WriteString(out, "data: [DONE]\n\n")
+	return err
+}
+
+func ConvertChat(ctx context.Context, res *http.Response, in ExecutionRequest) (*http.Response, error) {
+	meta, err := ValidateRequest(in.Operation, in.Payload)
+	if err != nil {
+		return nil, err
+	}
+	typ, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
+	if typ != "text/event-stream" {
+		return nil, ErrInvalidResponse
+	}
+	g := gathered{id: "resp_" + in.ExecutionID, model: meta.Model, created: time.Now().Unix()}
+	reply := &http.Response{StatusCode: 200, Header: make(http.Header), ContentLength: -1}
+	if meta.Stream {
+		rd, wr := io.Pipe()
+		reply.Body = rd
+		reply.Header.Set("Content-Type", "text/event-stream")
+		send := g.stream
+		if in.Operation == ChatCompletions {
+			g.id = "chatcmpl_" + in.ExecutionID
+			send = g.chatStream
+		}
+		go func() { defer res.Body.Close(); _ = wr.CloseWithError(send(ctx, res.Body, wr)) }()
+		return reply, nil
+	}
+	defer res.Body.Close()
+	u, err := RelaySSE(ChatCompletions, res.Body, func(frame []byte) error { _, err := g.absorb(frame); return err })
+	if err != nil {
+		return nil, err
+	}
+	if err = g.complete(); err != nil {
+		return nil, err
+	}
+	if in.Operation == Responses && g.finish != "stop" && g.finish != "tool_calls" {
+		return nil, ErrIncomplete
+	}
+	if in.Operation == ChatCompletions {
+		g.id = "chatcmpl_" + in.ExecutionID
+	}
+	b, err := json.Marshal(g.result(in.Operation, u))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > MaxResponseBytes {
+		return nil, ErrTooLarge
+	}
+	reply.Header.Set("Content-Type", "application/json")
+	reply.Body = io.NopCloser(bytes.NewReader(b))
+	return reply, nil
+}

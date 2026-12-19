@@ -1,0 +1,175 @@
+"""Exercise the CNB release boundary without credentials, a network or a Docker daemon."""
+import argparse
+import json
+import importlib.util
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location('release', Path(__file__).with_name('cnb-release.py'))
+release = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(release)
+
+REPO = 'sample/mesh'
+COMMIT = '1' * 40
+COMPONENT = 'v0.3.0-rc.4'
+VERSION = release.pair(COMPONENT, COMPONENT)
+HASHES = dict(center='a',worker='b',web='c',installer='d')
+CNB = dict(CNB_EVENT='tag_push', CNB_BRANCH=VERSION, CNB_REPO_SLUG_LOWERCASE=REPO,
+           CNB_TOKEN='test-placeholder')
+BUCKET = dict(S3_ENDPOINT='https://s3.example.org', S3_BUCKET='example',
+              AWS_ACCESS_KEY_ID='test-id', AWS_SECRET_ACCESS_KEY='test-secret',
+              BUCKET_PUBLIC_URL='https://cdn.example.org/mesh', PUBLISH_WEB_ASSETS='1')
+
+
+class ReleaseTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.env = self.root / 'release.env'
+        for name,value in [('inputs',lambda:HASHES), ('ROOT',self.root)]:
+            stub=patch.object(release,name,value)
+            stub.start()
+            self.addCleanup(stub.stop)
+        policy=patch.object(release,'compatibility',return_value=dict(minimumWorkerVersion='v0.3.0-rc.1',supportedProtocols=[1],workerProtocol=1))
+        policy.start()
+        self.addCleanup(policy.stop)
+        self.opts = argparse.Namespace(remote=False, env_file=self.env)
+
+    def test_independent_versions(self):
+        first = release.make_plan({},HASHES)['manifest']
+        self.assertEqual(first['release'],VERSION)
+        center = release.make_plan(first,dict(HASHES,center='new'))
+        self.assertEqual(center['build'],dict(center=True,worker=False))
+        self.assertEqual(center['manifest']['workerRelease'],VERSION)
+        self.assertEqual(center['manifest']['release'],'c0.3.0-rc.5-w0.3.0-rc.4')
+        worker = release.make_plan(first,dict(HASHES,worker='new'))
+        self.assertEqual(worker['build'],dict(center=False,worker=True))
+        self.assertEqual(worker['manifest']['release'],'c0.3.0-rc.4-w0.3.0-rc.5')
+        self.assertEqual(release.bump('v2.5.9'),'v2.5.10')
+        with self.assertRaises(SystemExit):
+            release.make_plan(first,HASHES)
+        with self.assertRaises(SystemExit):
+            release.make_plan(first,dict(HASHES,worker='new'),mode='center')
+        with self.assertRaises(SystemExit):
+            release.make_plan(first,dict(HASHES,center='new'),VERSION)
+
+    def test_config_modes(self):
+        for settings in ({}, BUCKET, {**BUCKET, 'PUBLISH_WEB_ASSETS': '0'}):
+            with patch.dict(os.environ, {**CNB, **settings, 'VERSION': 'v9.9.9'}, clear=True):
+                release.cmd_preflight(self.opts)
+                text = self.env.read_text()
+                self.assertIn(VERSION, text)
+                self.assertNotIn('test-', text)
+                self.assertEqual('https://cdn.example.org/mesh' in text, bool(settings))
+        for override in ({'CNB_REPO_SLUG_LOWERCASE': ''}, {'CNB_TOKEN': ''}, {'S3_ADDRESSING_STYLE': 'bad'}, {'CNB_BRANCH': 'v1;echo'},
+                         {'S3_BUCKET': 'example'}, {'PUBLISH_WEB_ASSETS': '1'}, {**BUCKET, 'S3_PREFIX': '../bad'}):
+            with patch.dict(os.environ, {**CNB, **override}, clear=True), self.assertRaises(SystemExit):
+                release.cmd_preflight(self.opts)
+
+    @patch.dict(os.environ, CNB, clear=True)
+    def test_single_repo_uses_source_tag(self):
+        missing = release.urllib.error.HTTPError('https://api.cnb.cool/test', 404, 'missing', {}, None)
+        self.opts.remote = True
+        main = COMMIT + '\trefs/heads/main\n'
+        tag = 'refs/tags/' + VERSION
+        for line in (COMMIT + '\t' + tag, '2' * 40 + '\t' + tag + '\n' + COMMIT + '\t' + tag + '^{}'):
+            with patch.object(release.subprocess, 'check_output', side_effect=[main + line, COMMIT]), \
+                    patch.object(release, 'cnb_api', side_effect=missing):
+                release.cmd_preflight(self.opts)
+        with patch.object(release.subprocess, 'check_output', side_effect=[main + line, COMMIT]), \
+                patch.object(release, 'cnb_api', return_value={'id': 'existing'}), self.assertRaises(SystemExit):
+            release.cmd_preflight(self.opts)
+        os.environ.update(CNB_EVENT='web_trigger', CNB_BRANCH='main', VERSION=VERSION)
+        with patch.object(release.subprocess, 'check_output', side_effect=[main, COMMIT]), \
+                patch.object(release, 'cnb_api', side_effect=missing):
+            release.cmd_preflight(self.opts)
+        with patch.object(release.subprocess, 'check_output', side_effect=[main + line, COMMIT]), self.assertRaises(SystemExit):
+            release.cmd_preflight(self.opts)
+
+    @patch.dict(os.environ, {**CNB, **BUCKET}, clear=True)
+    def test_s3_profile_applies_to_both_uploads(self):
+        def capture(cmd, **kw):
+            env = kw['env']
+            self.assertNotIn('CNB_TOKEN', env)
+            profiles.append(Path(env['AWS_CONFIG_FILE']).read_text())
+        for mode in ('path', 'virtual', 'auto'):
+            os.environ['S3_ADDRESSING_STYLE'] = mode
+            profiles = []
+            with patch.object(release.subprocess, 'run', capture), patch.object(release, 'verify_public'):
+                release.publish_bucket(self.root)
+            self.assertEqual(len(profiles), 2)
+            self.assertEqual(profiles[0], profiles[1])
+            self.assertIn('addressing_style = ' + mode, profiles[0])
+
+    @patch.object(release.subprocess, 'check_output', return_value=COMMIT)
+    @patch.dict(os.environ, {**CNB, **BUCKET}, clear=True)
+    def test_download_failure_does_not_advance_main(self, _rev_parse):
+        pub = self.root / 'publish'
+        bucket = self.root / 'bucket'
+        bucket.mkdir()
+        for name in ('install.sh', 'mesh-worker-linux-amd64.tar.gz', 'mesh-worker-linux-arm64.tar.gz'):
+            (bucket / name).write_bytes(name.encode())
+        base = f'https://cnb.cool/{REPO}/-/releases/download/{VERSION}'
+        release.cmd_preflight(self.opts)
+        os.environ.update(RELEASE_PLAN=str(self.env.with_suffix('.plan.json')),TARGET_REPO=REPO)
+        image = f'docker.cnb.cool/{REPO}/worker:{COMPONENT}@sha256:' + 'a' * 64
+        opts = argparse.Namespace(stage=self.root, version=VERSION, script_base=base, out=pub,
+                                  worker_image=image, center_image=image.replace('/worker:', '/center:'),
+                                  manifest=pub/'latest.json', check_files=True, repo=REPO, publish_dir=pub)
+        release.cmd_manifest(opts)
+        release.cmd_verify(opts)
+        def git_and_aws(cmd, **kwargs):
+            if cmd[:2] == ['git','clone']:
+                Path(cmd[-1]).mkdir()
+            self.assertNotIn(CNB['CNB_TOKEN'], ' '.join(cmd))
+            calls.append(cmd)
+            return argparse.Namespace(returncode=1)
+        def check(url, path):
+            if url == failure:
+                raise SystemExit('Public object unavailable')
+        meta = dict(id='mock', upload_url='https://storage.example.org/test', verify_url='https://api.cnb.cool/test')
+        for failure in (base + '/install.sh', BUCKET['BUCKET_PUBLIC_URL'] + '/install.sh', None):
+            calls = []
+            with patch.object(release.subprocess, 'run', git_and_aws), patch.object(release, 'cnb_api', return_value=meta) as api, \
+                    patch.object(release.urllib.request, 'urlopen'), patch.object(release, 'verify_public', check):
+                if failure:
+                    with self.assertRaises(SystemExit):
+                        release.cmd_publish_cnb(opts)
+                    self.assertFalse(any('HEAD:main' in c for c in calls))
+                else:
+                    release.cmd_publish_cnb(opts)
+                    self.assertFalse(any(c[:2] == ['git','tag'] for c in calls))
+                    self.assertEqual(api.call_args_list[0].args[-1]['target_commitish'], COMMIT)
+                    self.assertIn('HEAD:main', calls[-1])
+                    self.assertIn('s3://example/mesh/install.sh', calls[-2])
+                    self.assertIn('s3://example/mesh/web/assets', calls[-3])
+        first = json.loads(opts.manifest.read_bytes())
+        plan = release.make_plan(first,dict(HASHES,center='new'))
+        Path(os.environ['RELEASE_PLAN']).write_text(json.dumps(plan))
+        second = self.root/'center-only'
+        new = argparse.Namespace(**vars(opts))
+        new.version=plan['manifest']['release']
+        new.center_image=opts.center_image.replace(COMPONENT,'v0.3.0-rc.5')
+        new.out=second
+        new.manifest=second/'latest.json'
+        new.script_base=base.replace(VERSION,new.version)
+        release.cmd_manifest(new)
+        release.cmd_verify(new)
+        result=json.loads(new.manifest.read_bytes())
+        self.assertFalse(list(second.glob('*.tar.gz')))
+        self.assertEqual(first['binary'],result['binary'])
+        self.assertEqual(first['docker']['workerImage'],result['docker']['workerImage'])
+        with patch.object(release.subprocess,'run') as upload:
+            release.publish_bucket(second,first)
+            upload.assert_not_called()
+        (pub / 'install.sh').write_bytes(b'changed')
+        with self.assertRaises(SystemExit):
+            release.cmd_verify(opts)
+
+
+if __name__ == '__main__':
+    unittest.main()

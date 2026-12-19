@@ -1,0 +1,12 @@
+**
+!Dockerfile
+!empty/
+!empty/.keep
+!mesh-center
+!web/
+!web/**
+!release.json
+!licenses/
+!licenses/**
+!LICENSE-*
+!THIRD_PARTY_NOTICES.md

@@ -1,0 +1,770 @@
+import {lazy, Suspense, useState} from 'react';
+import {center, type MeshNode} from '@/api/center';
+import {duration, formatTime, hashParam} from '@/utils';
+import {CopyText, Fields, Notice, pushToast, Sheet, useAction, useResource} from '@/components/shared';
+
+const Shell = lazy(() => import('@/components/Terminal'));
+
+const updates = {
+  current: ['ok', '已是推荐版'], available: ['warn', '可更新'], ahead: ['health node', '高于推荐版 · 兼容'],
+  incompatible: ['health bad', '需检查版本或协议'], unknown: ['mute', '等待上报'],
+} as const;
+
+const states = {
+  clock_skew: '时间异常',
+  online: '在线',
+  version_low: '版本过低', protocol_incompatible: '协议不兼容', version_invalid: '版本无效',
+  pending: '待接入',
+  offline: '离线',
+  disabled: '已停用',
+} as const;
+
+type DialogState = {type: 'add'} | {type: 'install' | 'ssh' | 'manage' | 'terminal'; node: MeshNode};
+
+interface NodeDialogProps {
+  node: MeshNode;
+  close: () => void;
+  refresh: () => Promise<void>;
+}
+
+function nodeRowClass(state: MeshNode['state']) {
+  if (state === 'online') return '';
+  if (state === 'pending') return 'cool';
+  if (state === 'offline') return 'off';
+  return 'mute';
+}
+
+function nodeTagClass(state: MeshNode['state']) {
+  if (state === 'online') return 'tag ok';
+  if (state === 'pending') return 'tag warn';
+  if (state === 'offline' || ['version_low','protocol_incompatible','version_invalid'].includes(state) || state === 'clock_skew') return 'tag health node';
+  return 'tag mute';
+}
+
+export default function Nodes() {
+  const s = useResource(center.nodes);
+  const nodes = s.data ?? [];
+  const [status, filter] = useState('');
+  const [q, type] = useState('');
+  const [d, show] = useState<DialogState | undefined>(hashParam('add') === '1' ? {type: 'add'} : undefined);
+
+  function close() {
+    show(undefined);
+    if (hashParam('add')) history.replaceState(null, '', '#nodes');
+  }
+
+  const add = () => show({type: 'add'});
+  const filtered = nodes.filter(
+    (n) =>
+      (!status || n.state === status) &&
+      [n.name, n.nodeId, n.wireGuardIp].some((x) => x.toLowerCase().includes(q.trim().toLowerCase())),
+  );
+  const props = d && d.type !== 'add' ? {node: d.node, close, refresh: s.refresh} : null;
+
+  return (
+    <div>
+      <Notice {...s} loading={!s.data && s.loading} />
+
+      {s.data && (
+        <>
+          <div className="stats s5">
+            <div className="stat">
+              <div className="v">{nodes.length}</div>
+              <div className="k">节点总数</div>
+            </div>
+            <div className="stat good">
+              <div className="v">{nodes.filter((n) => n.state === 'online').length}</div>
+              <div className="k">在线</div>
+            </div>
+            <div className="stat warn">
+              <div className="v">{nodes.filter((n) => n.state === 'pending').length}</div>
+              <div className="k">待接入</div>
+            </div>
+            <div className="stat bad">
+              <div className="v">{nodes.filter((n) => n.state === 'offline').length}</div>
+              <div className="k">离线</div>
+            </div>
+            <div className="stat">
+              <div className="v">{nodes.filter((n) => n.state === 'disabled').length}</div>
+              <div className="k">已停用</div>
+            </div>
+          </div>
+
+          <div className="box">
+            <header>
+              <h3>
+                节点列表
+                <span className="hint">WireGuard 边缘 Worker 接入、配对与 SSH 终端</span>
+              </h3>
+              <span className="grow" />
+              <span className="note">共 {filtered.length} 台</span>
+              <button type="button" className="xs primary" onClick={add}>
+                添加节点
+              </button>
+            </header>
+
+            <div className="fbar">
+              <input
+                type="search"
+                aria-label="搜索节点"
+                value={q}
+                onChange={(e) => type(e.target.value)}
+                placeholder="搜索名称 / 标识 / WireGuard IP"
+              />
+              <span className="chips">
+                {Object.entries({'': '全部', ...states}).map(([id, name]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    className={status === id ? 'xs chip on' : 'xs chip'}
+                    aria-pressed={status === id}
+                    onClick={() => filter(id)}
+                  >
+                    {name}
+                    <span className="cnt">{nodes.filter((n) => !id || id === n.state).length}</span>
+                  </button>
+                ))}
+              </span>
+            </div>
+
+            {filtered.length ? (
+              <div className="tbl-wrap">
+                <table className="acc">
+                  <thead>
+                    <tr>
+                      <th className="mark" aria-hidden="true" />
+                      <th>节点</th>
+                      <th>Worker 状态</th>
+                      <th>版本 / 架构</th>
+                      <th>最近上报</th>
+                      <th>SSH</th>
+                      <th className="c-acts">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filtered.map((n) => {
+                      const ssh = !n.ssh.enabled
+                        ? '未启用'
+                        : !n.ssh.keyAvailable
+                          ? '缺少密钥'
+                          : !n.ssh.hostKeySha256
+                            ? '缺少指纹'
+                            : '已配置';
+                      return (
+                        <tr key={n.nodeId} className={nodeRowClass(n.state)}>
+                          <td className="mark">
+                            <i />
+                          </td>
+                          <td className="who">
+                            <a
+                              href={`#accounts?node=${encodeURIComponent(n.nodeId)}`}
+                              style={{textDecoration: 'none', display: 'block'}}
+                            >
+                              <div className="nm">{n.name}</div>
+                              <div className="id">
+                                {n.nodeId} · {n.wireGuardIp}
+                              </div>
+                            </a>
+                          </td>
+                          <td data-l="状态">
+                            <span className={nodeTagClass(n.state)}>{states[n.state]}</span>
+                          </td>
+                          <td className="num" data-l="版本">
+                            {[n.version, n.arch, n.lastSeenAt && n.protocol && `P${n.protocol}`].filter(Boolean).join(' / ') || '—'}
+                            {n.updateState && <div><span className={'tag ' + updates[n.updateState][0]}>
+                              {updates[n.updateState][1]}{n.updateState === 'available' && ` → ${n.targetVersion}`}
+                            </span></div>}
+                          </td>
+                          <td data-l="上报">
+                            <div className="num" style={{fontSize: 12.5}}>
+                              {n.lastSeenAt ? formatTime(n.lastSeenAt) : '尚未上报'}
+                            </div>
+                            {n.uptimeSeconds > 0 && (
+                              <div className="hint" style={{marginTop: 2}}>
+                                运行 {duration(n.uptimeSeconds)}
+                              </div>
+                            )}
+                          </td>
+                          <td data-l="SSH">
+                            <button
+                              type="button"
+                              className="xs ghost"
+                              onClick={() => show({type: 'ssh', node: n})}
+                            >
+                              {ssh}
+                            </button>
+                          </td>
+                          <td className="c-acts">
+                            <div className="acts">
+                              <button
+                                type="button"
+                                className="xs"
+                                onClick={() => show({type: 'install', node: n})}
+                              >
+                                安装
+                              </button>
+                              <button
+                                type="button"
+                                className="xs"
+                                disabled={ssh !== '已配置'}
+                                onClick={() => show({type: 'terminal', node: n})}
+                              >
+                                终端
+                              </button>
+                              <button
+                                type="button"
+                                className="xs"
+                                aria-label={`管理 ${n.name}`}
+                                onClick={() => show({type: 'manage', node: n})}
+                              >
+                                管理
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            ) : nodes.length ? (
+              <div className="empty">
+                <div className="big">没有匹配的节点</div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    filter('');
+                    type('');
+                  }}
+                >
+                  清除筛选
+                </button>
+              </div>
+            ) : (
+              <div className="empty">
+                <div className="big">暂无节点</div>
+                <div className="sub">登记设备的 WireGuard 地址后即可安装 Worker 或配置 SSH。</div>
+                <button type="button" className="primary" onClick={add}>
+                  添加节点
+                </button>
+              </div>
+            )}
+          </div>
+        </>
+      )}
+
+      {d?.type === 'add' && (
+        <Create
+          close={close}
+          saved={(node) => {
+            show({type: 'install', node});
+            filter('');
+            type('');
+            void s.refresh();
+          }}
+        />
+      )}
+      {props && d?.type === 'install' && <Install {...props} />}
+      {props && d?.type === 'manage' && <Manage {...props} />}
+      {props && d?.type === 'ssh' && <SSH {...props} />}
+      {props && d?.type === 'terminal' && (
+        <Suspense fallback={<Notice loading />}>
+          <Shell node={props.node} close={close} />
+        </Suspense>
+      )}
+    </div>
+  );
+}
+
+function Create({close, saved}: {close: () => void; saved: (n: MeshNode) => void}) {
+  const a = useAction();
+  const [name, set] = useState('');
+  const [id, edit] = useState<string>();
+  const [ip, address] = useState('');
+  const [auto, toggle] = useState(false);
+  const [suffix] = useState(() => crypto.getRandomValues(new Uint32Array(1))[0]!.toString(36).slice(-5));
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^[^a-z]+/, '')
+    .replace(/-+$/, '')
+    .slice(0, 32);
+  const nodeId = id ?? `${slug || 'worker'}-${suffix}`;
+
+  return (
+    <Sheet
+      title="添加节点"
+      description="登记设备后，在节点安装 Worker 并核对证书指纹。"
+      close={close}
+      busy={a.busy}
+      size="sm"
+    >
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void a.run(async () => {
+            const created = await center.createNode({
+              name: name.trim(),
+              wireGuardIp: auto ? '' : ip.trim(),
+              auto,
+              nodeId,
+            });
+            pushToast('节点已登记', 'ok');
+            saved(created);
+          });
+        }}
+      >
+        <label className="fld">
+          <span className="lb">节点名称</span>
+          <input
+            required
+            maxLength={80}
+            value={name}
+            placeholder="例如：北京节点"
+            onChange={(e) => set(e.target.value)}
+          />
+        </label>
+        <label className="fld">
+          <span className="lb">接入方式</span>
+          <select value={auto ? 'auto' : 'manual'} onChange={(e) => toggle(e.target.value === 'auto')}>
+            <option value="manual">已有 WireGuard · 手工登记</option>
+            <option value="auto">新宿主机 · 自动分配 WireGuard 与 SSH</option>
+          </select>
+        </label>
+        {auto ? (
+          <p className="hint">
+            需要宿主机 helper 和已同步版本。将分配独立 /32，首次引导需在节点以 root 执行。
+          </p>
+        ) : (
+          <label className="fld">
+            <span className="lb">WireGuard 地址</span>
+            <input
+              required
+              autoComplete="off"
+              value={ip}
+              onChange={(e) => address(e.target.value)}
+              placeholder="例如：10.77.61.2"
+            />
+          </label>
+        )}
+        <label className="fld">
+          <span className="lb">节点标识</span>
+          <input
+            required
+            value={nodeId}
+            pattern="^[a-z][a-z0-9\\-]{0,39}$"
+            maxLength={40}
+            onChange={(e) => edit(e.target.value)}
+          />
+          <span className="hint">小写字母开头，可含数字和短横线，登记后不可修改。</span>
+        </label>
+        <Notice error={a.error} />
+        <div className="acts" style={{justifyContent: 'flex-end', marginTop: 14}}>
+          <button type="button" disabled={a.busy} onClick={close}>
+            取消
+          </button>
+          <button type="submit" className="primary" disabled={a.busy}>
+            登记并查看安装方式
+          </button>
+        </div>
+      </form>
+    </Sheet>
+  );
+}
+
+function Install({node, close, refresh}: NodeDialogProps) {
+  const s = useResource(() => center.install(node.nodeId), 0);
+  const a = useAction();
+  const [pin, set] = useState('');
+  const d = s.data;
+
+  function savePrivate(name: string, contents: string) {
+    const url = URL.createObjectURL(new Blob([contents], {type: 'application/octet-stream'}));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  function download() {
+    if (!d?.config) return;
+    const url = URL.createObjectURL(new Blob([d.config], {type: 'application/json'}));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'worker.json';
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  return (
+    <Sheet
+      title="安装 Worker"
+      description={`${node.name} · ${node.wireGuardIp}`}
+      busy={a.busy}
+      close={close}
+    >
+      <Notice {...s} />
+      {node.bootstrap && node.wgConfig && (
+        <>
+          <p>
+            仅本次显示，包含 WireGuard
+            私钥。将引导文件安全传到新宿主机，在文件目录运行下方命令，按提示选择二进制或 Docker。安装完成后请妥善移除本地和节点上的引导文件。
+          </p>
+          <div className="acts">
+            <button className="primary" onClick={() => savePrivate('mesh-enroll.sh', node.bootstrap!)}>
+              下载引导脚本
+            </button>
+            <button onClick={() => savePrivate('wg0.conf', node.wgConfig!)}>下载 wg0.conf</button>
+          </div>
+          <pre className="code-box">chmod 600 ./mesh-enroll.sh &amp;&amp; sudo sh ./mesh-enroll.sh</pre>
+          <CopyText label="复制引导命令" text="chmod 600 ./mesh-enroll.sh && sudo sh ./mesh-enroll.sh" />
+        </>
+      )}
+      {d && !node.bootstrap && (
+        <>
+          <div className="hint" style={{marginTop: 0}}>
+            {d.detail}
+          </div>
+          {d.releaseReady && d.command ? (
+            <>
+              <pre className="code-box accent" tabIndex={0}>
+                {d.command}
+              </pre>
+              <div className="acts" style={{justifyContent: 'flex-start'}}>
+                <CopyText text={d.command} label="复制安装命令" />
+              </div>
+              <div className="hint" style={{marginTop: 0}}>
+                v0.2.2 起，在节点终端运行命令后可选 1（二进制 + systemd）或 2（Docker
+                Compose）。回车沿用已有方式，首次默认选 1。
+              </div>
+            </>
+          ) : (
+            <div>
+              <button type="button" className="xs" onClick={() => s.refresh()}>
+                刷新安装信息
+              </button>
+            </div>
+          )}
+          {d.config && (
+            <details>
+              <summary style={{cursor: 'pointer', fontSize: 12.5, color: 'var(--ink-2)'}}>
+                手动安装配置（worker.json）
+              </summary>
+              <pre className="code-box" style={{marginTop: 8}} tabIndex={0}>
+                {d.config}
+              </pre>
+              <div className="acts" style={{justifyContent: 'flex-start', marginTop: 8}}>
+                <CopyText text={d.config} label="复制配置" />
+                <button type="button" className="xs" onClick={download}>
+                  下载 worker.json
+                </button>
+              </div>
+            </details>
+          )}
+        </>
+      )}
+
+      {node.certificateSha256 ? (
+        <Fields rows={[['已确认指纹', node.certificateSha256]]} />
+      ) : node.managed ? (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void a.run(async () => {
+              await center.pair(node.nodeId, pin);
+              pushToast('已固定宿主机与 Worker 指纹', 'ok');
+              close();
+              await refresh();
+            });
+          }}
+        >
+          <p>安装完成后，通过 WireGuard 登录宿主机 root，首次固定 SSH 主机指纹与 Worker 证书。</p>
+          <label className="fld">
+            中控密码
+            <input
+              type="password"
+              autoComplete="current-password"
+              required
+              value={pin}
+              onChange={(e) => set(e.target.value)}
+            />
+          </label>
+          <Notice error={a.error} />
+          <button className="primary" disabled={a.busy}>
+            验证宿主机并绑定
+          </button>
+        </form>
+      ) : (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void a.run(async () => {
+              await center.confirm(node.nodeId, pin.trim());
+              pushToast('Worker 证书指纹已确认', 'ok');
+              close();
+              await refresh();
+            });
+          }}
+        >
+          <label className="fld">
+            <span className="lb">Worker 证书指纹</span>
+            <input
+              required
+              pattern="[0-9a-fA-F]{64}"
+              autoComplete="off"
+              maxLength={64}
+              placeholder="请核对并粘贴节点显示的 64 位 SHA-256 指纹"
+              value={pin}
+              onChange={(e) => set(e.target.value)}
+            />
+          </label>
+          <Notice error={a.error} />
+          <div className="acts" style={{justifyContent: 'flex-end'}}>
+            <button type="button" disabled={a.busy} onClick={close}>
+              稍后确认
+            </button>
+            <button type="submit" className="primary" disabled={a.busy || !pin}>
+              确认指纹
+            </button>
+          </div>
+        </form>
+      )}
+    </Sheet>
+  );
+}
+
+function Manage({node: n, close, refresh}: NodeDialogProps) {
+  const a = useAction();
+  const [mode, set] = useState<'toggle' | 'remove' | 'retire'>();
+  const [confirmId, setConfirmId] = useState('');
+  const [password, pw] = useState('');
+  const [force, setForce] = useState(false);
+  const guarded = n.updateState === 'ahead' || n.updateState === 'current';
+  const label = n.isEnabled ? '停用节点' : '启用节点';
+
+  return (
+    <Sheet title="节点管理" description={n.name} busy={a.busy} close={close}>
+      <Fields
+        rows={[
+          ['节点标识', n.nodeId],
+          ['WireGuard', n.wireGuardIp],
+          ['状态', states[n.state]],
+          ['当前 Worker', n.version || '尚未上报'],
+          ['推荐 Worker', n.targetVersion || '未激活兼容版本'],
+          ...(n.clockOffsetMs != null ? [['与中控观测偏差', n.clockOffsetMs + ' ms · 请检查校时及网络延迟'] as [string,string]] : []),
+          ['Worker 指纹', n.certificateSha256 || '未确认'],
+        ]}
+      />
+      <Notice error={a.error} />
+      {(mode === 'remove' || mode === 'retire') && n.managed && (
+        <>
+          <p>
+            解绑会移除中控 peer。节点侧以 root 运行下列命令，仅清理这个节点的授权行；确认 wg0
+            是本次专用隧道后再停用。
+          </p>
+          <pre className="code-box">{`sed -i '/ mesh-${n.nodeId}$/d' /root/.ssh/authorized_keys
+if systemctl cat mesh-wg-ddns.timer >/dev/null 2>&1; then
+  systemctl disable --now mesh-wg-ddns.timer
+  systemctl stop mesh-wg-ddns.service
+fi
+systemctl disable --now wg-quick@wg0`}</pre>
+        </>
+      )}
+      {!mode && n.ssh.enabled && n.ssh.keyAvailable && (
+        <form
+          className="fbar"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void a.run(async () => {
+              const result = await center.upgrade(n.nodeId, password, force, n.targetRelease || '');
+              pushToast((result.skipped ? '已跳过，当前版本 ' : '已安装 Worker ') + result.version, 'ok');
+              close();
+              await refresh();
+            });
+          }}
+        >
+          <input
+            type="password"
+            placeholder="中控密码"
+            autoComplete="current-password"
+            required
+            value={password}
+            onChange={(e) => pw(e.target.value)}
+          />
+          {guarded && <label><input type="checkbox" checked={force} onChange={e => setForce(e.target.checked)} />
+            {n.updateState === 'ahead' ? '确认回退至推荐版' : '确认重新安装'}</label>}
+          <button disabled={a.busy || (guarded && !force)}>{guarded ? '安装推荐版本' : '升级至激活版本'}</button>
+        </form>
+      )}
+      {mode === 'retire' ? (
+        <form onSubmit={event => {
+          event.preventDefault();
+          if (confirmId !== n.nodeId || a.busy) return;
+          const input = event.currentTarget.elements.namedItem('retirePassword') as HTMLInputElement;
+          const secret=input.value; input.value='';
+          void a.run(async () => {
+            await center.retire(n.nodeId,confirmId,n.certificateSha256,secret);
+            pushToast('已撤销节点信任并解除账号绑定','ok'); close(); await refresh();
+          });
+        }}>
+          <p className="state warn">仅在节点丢失身份、无法恢复时使用。将解除该节点全部账号绑定并释放地址，保留账单。无法擦除离线磁盘；重建后需重新扫码。</p>
+          <label className="fld">输入节点 ID 确认：{n.nodeId}<input required value={confirmId} onChange={event=>setConfirmId(event.target.value)} autoComplete="off" /></label>
+          <label className="fld">中控密码<input type="password" name="retirePassword" required autoComplete="current-password" /></label>
+          <div className="acts"><button type="button" disabled={a.busy} onClick={()=>set(undefined)}>返回</button><button className="danger" disabled={a.busy || confirmId!==n.nodeId}>确认废弃节点</button></div>
+        </form>
+      ) : mode ? (
+        <>
+          <p style={{fontSize: 13, color: 'var(--ink-2)'}}>
+            {mode === 'remove'
+              ? '解绑会撤销终端与节点身份。只有无账号且在途请求已释放的节点才能解绑。'
+              : n.isEnabled
+                ? '停用后不再分配新请求。'
+                : '确认允许该节点重新接收请求？'}
+          </p>
+          <div className="acts" style={{justifyContent: 'flex-end'}}>
+            <button type="button" disabled={a.busy} onClick={() => set(undefined)}>
+              返回
+            </button>
+            <button
+              type="button"
+              className={mode === 'remove' ? 'danger' : 'primary'}
+              disabled={a.busy}
+              onClick={() =>
+                a.run(async () => {
+                  if (mode === 'remove') await center.remove(n.nodeId);
+                  else await center.enable(n.nodeId, !n.isEnabled);
+                  pushToast(mode === 'remove' ? '节点已解绑' : `已${label}`, 'ok');
+                  close();
+                  await refresh();
+                })
+              }
+            >
+              确认{mode === 'remove' ? '解绑' : label}
+            </button>
+          </div>
+        </>
+      ) : (
+        <div className="acts" style={{justifyContent: 'flex-end'}}>
+          {n.state === 'online' && (
+            <a className="btn" href={`#accounts?authorize=${encodeURIComponent(n.nodeId)}`}>
+              扫码添加账号
+            </a>
+          )}
+          {!n.isEnabled && n.certificateSha256 && <button type="button" className="danger" onClick={()=>{pw(''); set('retire')}}>废弃节点</button>}
+          {!n.isEnabled && (
+            <button type="button" className="danger" onClick={() => set('remove')}>
+              解绑节点
+            </button>
+          )}
+          <button type="button" className="primary" onClick={() => set('toggle')}>
+            {label}
+          </button>
+        </div>
+      )}
+    </Sheet>
+  );
+}
+
+function SSH({node, close, refresh}: NodeDialogProps) {
+  const a = useAction();
+  const [enabled, enable] = useState(node.ssh.enabled);
+
+  return (
+    <Sheet title="SSH 设置" description={`${node.name} · ${node.wireGuardIp}`} close={close} busy={a.busy}>
+      <form
+        method="post"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const form = e.currentTarget;
+          const body = new FormData(form);
+          const text = (key: string) => String(body.get(key) ?? '');
+          (form.elements.namedItem('password') as HTMLInputElement).value = '';
+          void a.run(async () => {
+            await center.ssh(
+              node.nodeId,
+              {
+                user: text('user').trim(),
+                port: Number(text('port')),
+                hostKeySha256: text('pin').trim(),
+                enabled,
+              },
+              text('password'),
+            );
+            pushToast('SSH 设置已保存', 'ok');
+            close();
+            await refresh();
+          });
+        }}
+      >
+        <label className="switch" style={{marginBottom: 10}}>
+          <span className="lb">允许通过中控打开此节点的终端</span>
+          <input type="checkbox" checked={enabled} onChange={(e) => enable(e.target.checked)} />
+        </label>
+
+        <div className="grid2">
+          <label className="fld">
+            <span className="lb">SSH 用户名</span>
+            <input name="user" required autoComplete="off" defaultValue={node.ssh.user || 'root'} />
+          </label>
+          <label className="fld">
+            <span className="lb">端口</span>
+            <input
+              name="port"
+              type="number"
+              min={1}
+              max={65535}
+              required
+              defaultValue={node.ssh.port || 22}
+            />
+          </label>
+        </div>
+
+        <label className="fld">
+          <span className="lb">SSH 主机指纹</span>
+          <input
+            name="pin"
+            required={enabled}
+            pattern="SHA256:[A-Za-z0-9+/]{43}"
+            defaultValue={node.ssh.hostKeySha256}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="SHA256:…"
+            title="填写 OpenSSH 输出的 SHA256 指纹"
+          />
+          <span className="hint">请在节点上核对 OpenSSH 主机指纹，注意与 Worker 证书指纹区分。</span>
+        </label>
+
+        <div className="code-box" style={{marginBottom: 14}}>
+          <div style={{fontWeight: 600, marginBottom: 4}}>
+            {node.ssh.keyAvailable ? '中控已挂载私钥' : '中控未挂载私钥或无法读取'}
+          </div>
+          <div className="hint" style={{marginTop: 0, marginBottom: 4}}>
+            将私钥只读挂载到以下路径即可使用终端：
+          </div>
+          <code>/run/mesh-ssh/{node.nodeId}</code>
+        </div>
+
+        <label className="fld">
+          <span className="lb">中控管理员密码</span>
+          <input
+            name="password"
+            type="password"
+            required
+            autoComplete="current-password"
+            placeholder="验证管理员身份"
+          />
+        </label>
+
+        <Notice error={a.error} />
+        <div className="acts" style={{justifyContent: 'flex-end', marginTop: 14}}>
+          <button type="button" disabled={a.busy} onClick={close}>
+            取消
+          </button>
+          <button type="submit" className="primary" disabled={a.busy}>
+            {a.busy ? '正在保存…' : '保存设置'}
+          </button>
+        </div>
+      </form>
+    </Sheet>
+  );
+}

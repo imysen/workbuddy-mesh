@@ -1,0 +1,13 @@
+services:
+  center:
+    group_add: ["${MESH_WG_GID:?Set socket group ID}"]
+    environment:
+      MESH_WG_SOCKET: /run/mesh-wg.sock
+      MESH_WG_ENDPOINT: "${MESH_WG_ENDPOINT:?Set DNS name and UDP port}"
+      MESH_WORKER_CIDRS: 10.77.61.0/24
+    volumes:
+      - type: bind
+        source: /run/mesh-wg.sock
+        target: /run/mesh-wg.sock
+        bind:
+          create_host_path: false

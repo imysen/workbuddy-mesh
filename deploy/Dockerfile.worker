@@ -1,0 +1,9 @@
+# Build from the verified Linux Worker release, without a base image pull.
+FROM scratch
+COPY mesh-worker /app/mesh-worker
+COPY LICENSE-* THIRD_PARTY_NOTICES.md /app/
+COPY licenses/ /app/licenses/
+USER 10001:10001
+ENV MESH_CONTAINER=1 SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+ENTRYPOINT ["/app/mesh-worker"]
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 CMD ["/app/mesh-worker", "--check-ready"]

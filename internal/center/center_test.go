@@ -1,0 +1,199 @@
+package center
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"workbuddymesh/internal/identity"
+)
+
+type browser struct {
+	t            *testing.T
+	h            http.Handler
+	origin, csrf string
+	cookie       *http.Cookie
+}
+
+func (b *browser) call(method, path, content string, status int, out any) *httptest.ResponseRecorder {
+	b.t.Helper()
+	r := httptest.NewRequest(method, b.origin+"/api/v1"+path, strings.NewReader(content))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Origin", b.origin)
+	r.Header.Set("X-CSRF-Token", b.csrf)
+	if b.cookie != nil {
+		r.AddCookie(b.cookie)
+	}
+	w := httptest.NewRecorder()
+	b.h.ServeHTTP(w, r)
+	if w.Code != status || w.Header().Get("Cache-Control") != "no-store" {
+		b.t.Fatalf("%s %s: got %d want %d", method, path, w.Code, status)
+	}
+	if out != nil {
+		if err := json.Unmarshal(w.Body.Bytes(), out); err != nil {
+			b.t.Fatal(err)
+		}
+	}
+	if cookies := w.Result().Cookies(); len(cookies) > 0 {
+		b.cookie = cookies[0]
+	}
+	return w
+}
+func TestRegistrationThroughHeartbeat(t *testing.T) {
+	cfg := Config{DataDir: t.TempDir(), Origin: "https://mesh.test", InternalURL: "https://10.77.61.1:18781", CenterIP: netip.MustParseAddr("10.77.61.1"), Workers: []netip.Prefix{netip.MustParsePrefix("10.77.61.0/24")}, WorkerPort: 18782, SSHDir: t.TempDir(), ReleaseManifest: filepath.Join(t.TempDir(), "release.json")}
+	db, err := openDB(cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	pair, err := centerIdentity(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newServer(cfg, db, fingerprint(pair.Certificate[0]))
+	b := browser{t: t, h: s.web(), origin: cfg.Origin}
+	var ss session
+	b.call("GET", "/nodes", "", 401, nil)
+	b.call("GET", "/session", "", 200, &ss)
+	old := b.cookie
+	if ss.Auth || !old.Secure || !old.HttpOnly || old.SameSite != http.SameSiteStrictMode {
+		t.Fatal("unsafe initial session")
+	}
+	pass := token()
+	body := `{"password":"` + pass + `"}`
+	b.call("POST", "/session", body, 403, nil)
+	b.csrf = ss.CSRF
+	b.call("POST", "/session", body, 503, nil)
+	if err = InitAdmin(cfg.DataDir, []byte(pass)); err != nil {
+		t.Fatal(err)
+	}
+	b.origin = "https://other.test"
+	b.call("POST", "/session", body, 403, nil)
+	b.origin = cfg.Origin
+	b.call("POST", "/session", body, 200, &ss)
+	if !ss.Auth || ss.CSRF == b.csrf || old.Value == b.cookie.Value {
+		t.Fatal("login must rotate the session")
+	}
+	saved := b.cookie
+	b.cookie = old
+	b.call("GET", "/nodes", "", 401, nil)
+	b.cookie = saved
+	b.csrf = ss.CSRF
+	var n node
+	reg := `{"nodeId":"edge-1","name":"测试节点","wireGuardIp":"10.77.61.4"}`
+	for _, ip := range []string{"127.0.0.1", "10.77.61.1", "10.1.1.2", "example.org", "1.1.1.1"} {
+		b.call("POST", "/nodes", strings.Replace(reg, "10.77.61.4", ip, 1), 400, nil)
+	}
+	b.call("POST", "/nodes", reg, 201, &n)
+	if n.State != "pending" || n.SSH.Enabled {
+		t.Fatal("trusted by default")
+	}
+	b.call("POST", "/nodes", strings.Replace(reg, "edge-1", "edge-2", 1), 409, nil)
+	const path = "/nodes/edge-1"
+	b.call("DELETE", path, "", 409, nil)
+	var setup installInfo
+	b.call("GET", path+"/install", "", 200, &setup)
+	if setup.Ready || setup.Command != "" || !strings.Contains(setup.Config, s.pin) || strings.Contains(setup.Config, pass) {
+		t.Fatal("invalid unconfigured release")
+	}
+	s.cfg.ReleaseURL = "https://bucket.example.org/v1"
+	hash := strings.Repeat("f", 64)
+	data, _ := json.Marshal(map[string]string{"version": "v1", "script": hash, "amd64": hash, "arm64": hash})
+	if err = os.WriteFile(cfg.ReleaseManifest, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	b.call("GET", path+"/install", "", 200, &setup)
+	if !setup.Ready || !strings.Contains(setup.Command, "sha256sum -c") || !strings.Contains(setup.Command, "--config-b64") {
+		t.Fatal("invalid install command")
+	}
+	s.cfg.ReleaseURL += "'$(invalid)"
+	b.call("GET", path+"/install", "", 200, &setup)
+	if setup.Ready || setup.Command != "" {
+		t.Fatal("untrusted release URL accepted")
+	}
+	testHeartbeats(t, s, pair, &b, path)
+	var history []entry
+	res := b.call("GET", "/audit", "", 200, &history)
+	if len(history) < 5 || strings.Contains(res.Body.String(), pass) {
+		t.Fatal("invalid audit log")
+	}
+	b.call("DELETE", "/session", "", 204, nil)
+	b.cookie = saved
+	b.call("GET", "/nodes", "", 401, nil)
+}
+func testHeartbeats(t *testing.T, s *server, pair tls.Certificate, b *browser, path string) {
+	certPath := filepath.Join(t.TempDir(), "worker.pem")
+	if err := identity.Create("edge-1", netip.MustParseAddr("10.77.61.4"), certPath); err != nil {
+		t.Fatal(err)
+	}
+	worker, err := tls.LoadX509KeyPair(certPath, certPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := httptest.NewUnstartedServer(s.internal())
+	service.TLS = s.tlsConfig(pair)
+	service.StartTLS()
+	defer service.Close()
+	ca := x509.NewCertPool()
+	ca.AddCert(pair.Leaf)
+	client := http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{Certificates: []tls.Certificate{worker}, RootCAs: ca, ServerName: s.cfg.CenterIP.String()}}, Timeout: 4 * time.Second}
+	defer client.CloseIdleConnections()
+	beat := func(id string, want int, protocols ...string) {
+		t.Helper()
+		body := fmt.Sprintf(`{"nodeId":%q,"arch":"amd64","version":"v1","uptimeSeconds":15}`, id)
+		req, err := http.NewRequest("POST", service.URL+"/internal/v1/heartbeats", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		for _, p := range protocols {
+			req.Header.Add("X-Mesh-Protocol", p)
+		}
+		res, err := client.Do(req)
+		if err != nil && want == 0 {
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != want {
+			t.Fatalf("heartbeat: got %d want %d", res.StatusCode, want)
+		}
+	}
+	beat("edge-1", 0)
+	b.call("POST", path+"/confirm", `{"certificateSha256":"`+fingerprint(worker.Certificate[0])+`"}`, 200, nil)
+	b.call("POST", path+"/confirm", `{"certificateSha256":"`+strings.Repeat("b", 64)+`"}`, 409, nil)
+	beat("edge-2", 403)
+	beat("edge-1", 400, "0")
+	beat("edge-1", 400, "1", "2")
+	beat("edge-1", 204, "2")
+	if n, err := s.getNode("edge-1"); err != nil || n.State != "protocol_incompatible" || n.Protocol != 2 {
+		t.Fatalf("unexpected incompatible node: %+v %v", n, err)
+	}
+	beat("edge-1", 204)
+	var list []node
+	b.call("GET", "/nodes", "", 200, &list)
+	if len(list) != 1 || list[0].State != "online" || list[0].Uptime != 15 || list[0].Seen == nil {
+		t.Fatal("heartbeat not visible in admin")
+	}
+	b.call("PATCH", path, `{"isEnabled":false}`, 200, nil)
+	beat("edge-1", 204)
+	b.call("GET", "/nodes", "", 200, &list)
+	if list[0].State != "disabled" {
+		t.Fatal("heartbeat overwrote disabled state")
+	}
+	b.call("DELETE", path, "", 204, nil)
+	beat("edge-1", 403)
+	client.CloseIdleConnections()
+	beat("edge-1", 0)
+}

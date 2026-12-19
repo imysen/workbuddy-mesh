@@ -1,0 +1,169 @@
+package center
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+func (s *server) web() http.Handler {
+	api := http.NewServeMux()
+	api.HandleFunc("POST /api/v1/nodes/{id}/pair", s.pairHost)
+	api.HandleFunc("GET /api/v1/nodes", s.nodes)
+	api.HandleFunc("POST /api/v1/nodes", s.create)
+	api.HandleFunc("PATCH /api/v1/nodes/{id}", s.update)
+	api.HandleFunc("DELETE /api/v1/nodes/{id}", s.update)
+	api.HandleFunc("GET /api/v1/nodes/{id}/install", s.install)
+	api.HandleFunc("POST /api/v1/nodes/{id}/upgrade", s.upgradeNode)
+	api.HandleFunc("POST /api/v1/nodes/{id}/confirm", s.confirm)
+	api.HandleFunc("PUT /api/v1/nodes/{id}/ssh", s.configure)
+	api.HandleFunc("POST /api/v1/nodes/{id}/terminal", s.issue)
+	api.HandleFunc("GET /api/v1/nodes/{id}/terminal", s.connect)
+	api.HandleFunc("GET /api/v1/settings", s.getSettings)
+	api.HandleFunc("PUT /api/v1/settings", s.putSettings)
+	api.HandleFunc("POST /api/v1/releases/sync", s.syncRelease)
+	api.HandleFunc("POST /api/v1/releases/activate", s.activateRelease)
+	api.HandleFunc("GET /api/v1/audit", s.history)
+	s.management(api)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/models", s.infer)
+	mux.HandleFunc("POST /v1/chat/completions", s.infer)
+	mux.HandleFunc("POST /v1/responses", s.infer)
+	mux.Handle("/api/v1/", s.guard(api))
+	files := http.FileServer(http.Dir(s.cfg.WebDir))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" && r.Method != "HEAD" {
+			http.NotFound(w, r)
+			return
+		}
+		path := r.URL.Path
+		if path != "/" && path != "/mesh.svg" && (!strings.HasPrefix(path, "/assets/") || strings.HasSuffix(path, "/") || strings.Contains(path, "..")) {
+			http.NotFound(w, r)
+			return
+		}
+		if path == "/" {
+			w.Header().Set("Cache-Control", "no-store")
+			if s.cfg.CDN != "" && r.URL.Query().Get("local") != "1" {
+				data, err := os.ReadFile(filepath.Join(s.cfg.WebDir, "index.html"))
+				if err != nil {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = w.Write([]byte(strings.NewReplacer(`"./assets/favicon-32x32.png"`, `"./assets/favicon-32x32.png"`, `"./assets/`, `"`+s.cfg.CDN+`/assets/`).Replace(string(data))))
+				return
+			}
+			http.ServeFile(w, r, filepath.Join(s.cfg.WebDir, "index.html"))
+			return
+		}
+		files.ServeHTTP(w, r)
+	})
+	socket := "wss://" + strings.TrimPrefix(s.cfg.Origin, "https://")
+	if strings.HasPrefix(s.cfg.Origin, "http://") {
+		socket = "ws://" + strings.TrimPrefix(s.cfg.Origin, "http://")
+	}
+	cdn := ""
+	if u, err := url.Parse(s.cfg.CDN); err == nil && u.Scheme == "https" {
+		cdn = " https://" + u.Host
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'"+cdn+"; style-src 'self' 'unsafe-inline'"+cdn+"; img-src 'self' data:"+cdn+"; font-src 'self' data:"+cdn+"; connect-src 'self' "+socket+"; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+		mux.ServeHTTP(w, r)
+	})
+}
+func (s *server) closeTerminals() {
+	s.mu.Lock()
+	s.closing = true
+	for _, a := range s.terminals {
+		a.cancel()
+	}
+	s.mu.Unlock()
+	s.terminalWG.Wait()
+}
+func Run(ctx context.Context, cfg Config) error {
+	if _, err := os.Stat(filepath.Join(cfg.WebDir, "index.html")); err != nil {
+		log.Print("管理站未挂载；API 独立运行，恢复静态目录后界面自动可用")
+	}
+	db, err := openDB(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	pair, err := centerIdentity(cfg)
+	if err != nil {
+		return err
+	}
+	s := newServer(cfg, db, fingerprint(pair.Certificate[0]))
+	s.pair = pair
+	if err = s.maintain(); err != nil {
+		return err
+	}
+	web, err := net.Listen("tcp", cfg.WebListen)
+	if err != nil {
+		return err
+	}
+	defer web.Close()
+	link, err := net.Listen("tcp", cfg.InternalListen)
+	if err != nil {
+		return err
+	}
+	defer link.Close()
+	admin := &http.Server{Handler: s.web(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
+	internal := &http.Server{Handler: s.internal(), TLSConfig: s.tlsConfig(pair), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 25 * time.Second, MaxHeaderBytes: 16 << 10}
+	runCtx, cancelRun := context.WithCancel(ctx)
+	admin.BaseContext = func(net.Listener) context.Context { return runCtx }
+	reconciled := make(chan struct{})
+	go func() { defer close(reconciled); s.reconcile(runCtx) }()
+	catalogDone := make(chan struct{})
+	go func() {
+		defer close(catalogDone)
+		tick := time.NewTicker(30 * time.Minute)
+		defer tick.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-tick.C:
+				_, _ = s.catalog(runCtx, false, s.probeCatalog)
+			}
+		}
+	}()
+	defer func() { cancelRun(); <-reconciled; <-catalogDone }()
+	done := make(chan error, 2)
+	go func() { done <- admin.Serve(web) }()
+	go func() { done <- internal.ServeTLS(link, "", "") }()
+	log.Printf("Mesh 中控就绪 管理=%s 内部=%s", web.Addr(), link.Addr())
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	running := true
+	for running {
+		select {
+		case <-ctx.Done():
+			running = false
+		case err = <-done:
+			running = false
+		case <-ticker.C:
+			s.mu.Lock()
+			s.pruneLocked()
+			s.mu.Unlock()
+			if e := s.maintain(); e != nil {
+				log.Print("业务记录维护失败")
+			}
+		}
+	}
+	cancelRun()
+	stop, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	s.closeTerminals()
+	return errors.Join(err, admin.Shutdown(stop), internal.Shutdown(stop))
+}

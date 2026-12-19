@@ -1,0 +1,413 @@
+package worker
+
+// Domestic WorkBuddy compatibility adapter; see THIRD_PARTY_NOTICES.md.
+// No browser emulation, redirects, alternate identities or hidden retries.
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	p "workbuddymesh/internal/protocol"
+)
+
+const loginOrigin = "https://copilot.tencent.com"
+const workOrigin = "https://www.workbuddy.cn"
+
+type workBuddy struct{ client *http.Client }
+
+func init() {
+	official = workBuddy{&http.Client{Transport: &http.Transport{TLSHandshakeTimeout: 7 * time.Second, ResponseHeaderTimeout: 90 * time.Second, IdleConnTimeout: 30 * time.Second, MaxResponseHeaderBytes: 32 << 10}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+}
+func (w workBuddy) request(ctx context.Context, method, endpoint string, c credential, data []byte) (*http.Response, failure) {
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(data))
+	if err != nil {
+		return nil, failure{"invalidRequest", 400, 0}
+	}
+	req.GetBody = nil
+	req.Header.Set("User-Agent", "WorkBuddyMesh/0.2")
+	req.Header.Set("X-Domain", "www.workbuddy.cn")
+	req.Header.Set("Content-Type", "application/json")
+	if endpoint == workOrigin+"/v2/plugin/auth/token/refresh" {
+		req.Header.Set("X-Refresh-Token", c.RefreshToken)
+	} else if c.AccessToken != "" {
+		req.Header.Set("Authorization", "Bearer "+c.AccessToken)
+	}
+	if c.Subject != "" {
+		req.Header.Set("X-User-Id", c.Subject)
+	}
+	if endpoint == workOrigin+"/v2/chat/completions" {
+		req.Header.Set("Accept", "text/event-stream")
+	}
+	res, err := w.client.Do(req)
+	if err != nil {
+		return nil, failure{"networkError", 502, 0}
+	}
+	return res, failure{}
+}
+
+// Classify only structured metadata; never log the bearer challenge or upstream body.
+func classifyResponse(res *http.Response, code int, msg string) failure {
+	h := strings.ToLower(strings.Join(res.Header.Values("WWW-Authenticate"), ","))
+	if (res.StatusCode == 401 || res.StatusCode == 403) && strings.Contains(h, "invalid_token") && strings.Contains(h, "revoked") {
+		return failure{"credentialRevoked", 403, 0}
+	}
+	if (res.StatusCode == 401 || res.StatusCode == 403) && strings.HasPrefix(strings.ToLower(res.Header.Get("Content-Type")), "text/html") {
+		return failure{"gatewayAuth", 502, 0}
+	}
+	msg = strings.ToLower(strings.TrimSpace(msg))
+	if code == 11140 {
+		if msg == "request illegal" {
+			return failure{"accountRestricted", 403, 0}
+		}
+		if strings.Contains(msg, "rate limit") || strings.Contains(msg, "限流") || strings.Contains(msg, "too many requests") {
+			return failure{"modelLimited", 429, 60}
+		}
+	}
+	if code == 401 && res.StatusCode == 200 {
+		return failure{"authorizationRequired", 403, 0}
+	}
+	return classifyWB(res.StatusCode, code)
+}
+func classifyWB(status, code int) failure {
+	switch {
+	case code == 12153:
+		return failure{"sessionDead", 403, 0}
+	case code == 11212 || code == 11216:
+		return failure{"authorizationExpired", 403, 0}
+	case code == 12005:
+		return failure{"accountRestricted", 403, 0}
+	case status == 429:
+		return failure{"upstreamQueued", 429, 60}
+	case status == 402:
+		return failure{"quotaExhausted", 429, 0}
+	case status == 403:
+		return failure{"permissionDenied", 403, 0}
+	case status == 401:
+		return failure{"authorizationRequired", 403, 0}
+	default:
+		return failure{"upstreamError", 502, 0}
+	}
+}
+func (w workBuddy) read(ctx context.Context, method, endpoint string, c credential, data []byte, out any) failure {
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	res, f := w.request(ctx, method, endpoint, c, data)
+	if f.code != "" {
+		return f
+	}
+	defer res.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(res.Body, 4<<20+1))
+	if err != nil || len(b) > 4<<20 {
+		return failure{"invalidResponse", 502, 0}
+	}
+	var env struct {
+		Code    *int
+		Msg     string
+		Message string
+		Data    json.RawMessage
+	}
+	if json.Unmarshal(b, &env) != nil || env.Code == nil {
+		return classifyResponse(res, -1, "")
+	}
+	polling := method == http.MethodGet && (strings.HasPrefix(endpoint, loginOrigin+"/v2/plugin/auth/token?state=") || strings.HasPrefix(endpoint, loginOrigin+"/v2/plugin/login/account?state="))
+	if polling && (*env.Code == 11217 || *env.Code == 12151) && res.StatusCode == 200 {
+		return failure{"waitingForScan", 202, 0}
+	}
+	if *env.Code != 0 || res.StatusCode != 200 {
+		if env.Msg == "" {
+			env.Msg = env.Message
+		}
+		return classifyResponse(res, *env.Code, env.Msg)
+	}
+	if json.Unmarshal(env.Data, out) != nil {
+		return failure{"invalidResponse", 502, 0}
+	}
+	return failure{}
+}
+func (w workBuddy) Begin(ctx context.Context, _ p.AuthorizationRequest) (string, time.Time, []byte, failure) {
+	var auth struct{ State, AuthURL string }
+	f := w.read(ctx, "POST", loginOrigin+"/v2/plugin/auth/state?platform=workbuddy", credential{}, []byte("{}"), &auth)
+	if f.code != "" {
+		return "", time.Time{}, nil, f
+	}
+	if auth.State == "" || p.LoginState(auth.AuthURL) != auth.State {
+		return "", time.Time{}, nil, failure{"invalidAuthorizationLink", 502, 0}
+	}
+	return auth.AuthURL, time.Now().UTC().Add(5 * time.Minute), []byte(auth.State), failure{}
+}
+
+type wbGrant struct {
+	AccessToken, RefreshToken string
+	ExpiresIn                 int64
+}
+
+func (g wbGrant) grant(uid string) (credential, failure) {
+	if g.AccessToken == "" || !p.ValidID(uid) || g.ExpiresIn <= 0 || g.ExpiresIn > 366*86400 {
+		return credential{}, failure{"invalidGrant", 502, 0}
+	}
+	expiry := time.Now().UTC().Add(time.Second * time.Duration(g.ExpiresIn))
+	return credential{Subject: uid, AccessToken: g.AccessToken, RefreshToken: g.RefreshToken, ExpiresAt: &expiry}, failure{}
+}
+func (w workBuddy) Poll(ctx context.Context, opaque []byte) (*credential, failure) {
+	if len(opaque) == 0 {
+		return nil, failure{"authorizationExpired", 403, 0}
+	}
+	suffix := "?state=" + url.QueryEscape(string(opaque))
+	var g wbGrant
+	f := w.read(ctx, "GET", loginOrigin+"/v2/plugin/auth/token"+suffix, credential{}, nil, &g)
+	if f.code == "waitingForScan" {
+		return nil, failure{}
+	}
+	if f.code != "" {
+		return nil, f
+	}
+	if g.AccessToken == "" {
+		return nil, failure{}
+	}
+	var user struct{ UID string }
+	f = w.read(ctx, "GET", loginOrigin+"/v2/plugin/login/account"+suffix, credential{AccessToken: g.AccessToken}, nil, &user)
+	if f.code == "waitingForScan" {
+		return nil, failure{}
+	}
+	if f.code != "" {
+		return nil, f
+	}
+	c, f := g.grant(user.UID)
+	if f.code != "" {
+		return nil, f
+	}
+	return &c, failure{}
+}
+func (w workBuddy) Refresh(ctx context.Context, c credential) (credential, failure) {
+	if c.RefreshToken == "" {
+		return credential{}, failure{"authorizationExpired", 403, 0}
+	}
+	var g wbGrant
+	f := w.read(ctx, "POST", workOrigin+"/v2/plugin/auth/token/refresh", c, nil, &g)
+	if f.code != "" {
+		if f.code == "authorizationRequired" {
+			f = failure{"renewRejected", 403, 0}
+		}
+		if !terminalAuth(f.code) {
+			f = failure{"refreshUnknown", 502, 0}
+		}
+		return credential{}, f
+	}
+	if g.RefreshToken == "" {
+		return credential{}, failure{"refreshUnknown", 502, 0}
+	}
+	return g.grant(c.Subject)
+}
+
+type creditBatch struct {
+	CapacitySize, CapacityUsed, CycleCapacitySize, CycleCapacityUsed int64
+	CapacityRemain, CycleCapacityRemain                              *int64
+	DeductionEndTime                                                 int64
+	ExpiredTime, PackageEndTime, CycleEndTime                        string
+}
+
+var cnZone = time.FixedZone("Asia/Shanghai", 8*3600)
+
+const wallTime = "2006-01-02 15:04:05"
+
+func (b creditBatch) batch(i int) p.Package {
+	out := p.Package{PackageRef: "batch_" + strconv.Itoa(i+1)}
+	size, used, left := b.CapacitySize, b.CapacityUsed, b.CapacityRemain
+	if b.CycleCapacitySize > 0 {
+		size, used, left = b.CycleCapacitySize, b.CycleCapacityUsed, b.CycleCapacityRemain
+	}
+	if left != nil && *left >= 0 {
+		n := *left
+		if size > 0 {
+			n = min(n, max(0, size-max(0, used)))
+		}
+		v := strconv.FormatInt(n, 10)
+		out.RemainingCredits = &v
+	}
+	if b.DeductionEndTime > 0 && b.DeductionEndTime < 253402300800000 {
+		v := time.UnixMilli(b.DeductionEndTime).UTC()
+		out.ExpiresAt = &v
+	} else {
+		for _, text := range []string{b.ExpiredTime, b.PackageEndTime, b.CycleEndTime} {
+			if t, err := time.ParseInLocation(wallTime, text, cnZone); err == nil {
+				u := t.UTC()
+				out.ExpiresAt = &u
+				break
+			}
+		}
+	}
+	return out
+}
+
+type catalogPayload struct {
+	Models []struct {
+		ID               string
+		Disabled, Hidden bool
+		MaxOutputTokens  int64
+		Tags             []string
+	}
+	Agents []struct {
+		Name   string
+		Models []string
+	}
+}
+
+func (data catalogPayload) visible(enterprise bool) []string {
+	allowed := map[string]bool{}
+	for _, agent := range data.Agents {
+		if !enterprise || agent.Name == "cli" {
+			for _, id := range agent.Models {
+				allowed[id] = true
+			}
+		}
+	}
+	ids := []string{}
+	for _, m := range data.Models {
+		id := strings.ToLower(m.ID)
+		if !p.ValidModel(m.ID) || m.Disabled || m.Hidden || (enterprise || len(allowed) > 0) && !allowed[m.ID] ||
+			strings.HasPrefix(id, "nes-") || strings.HasPrefix(id, "completion-") || strings.HasPrefix(id, "codewise-") ||
+			m.MaxOutputTokens > 0 && m.MaxOutputTokens <= 256 || slices.ContainsFunc(m.Tags, func(tag string) bool {
+			return tag == "text-to-image" || tag == "image-to-image" || tag == "text-to-video" || tag == "image-to-video"
+		}) {
+			continue
+		}
+		ids = append(ids, m.ID)
+	}
+	return ids
+}
+
+func stopCatalog(code string) bool {
+	switch code {
+	case "accountRestricted", "upstreamQueued", "permissionDenied", "quotaExhausted":
+		return true
+	}
+	return false
+}
+func (w workBuddy) Models(ctx context.Context, c credential) (p.CatalogResult, failure) {
+	ctx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+	defer cancel()
+	// Both endpoints are scoped to the same credential. Only CLI models from the personal endpoint qualify.
+	var wg sync.WaitGroup
+	var ids [2][]string
+	var failures [2]failure
+	for i, path := range []string{"/v3/config", "/console/enterprises/personal/models"} {
+		wg.Go(func() {
+			var cfg catalogPayload
+			failures[i] = w.read(ctx, "GET", workOrigin+path, c, nil, &cfg)
+			if failures[i].code == "" {
+				ids[i] = cfg.visible(i == 1)
+			}
+		})
+	}
+	wg.Wait()
+	var out p.CatalogResult
+	for _, f := range failures {
+		if terminalAuth(f.code) {
+			return out, f
+		}
+	}
+	out.Partial = len(ids[0]) == 0 || len(ids[1]) == 0
+	out.Models = append(ids[0], ids[1]...)
+	if len(out.Models) == 0 {
+		for _, f := range failures {
+			if stopCatalog(f.code) {
+				return out, f
+			}
+		}
+		for _, f := range failures {
+			if f.code == "sessionDead" || f.code == "authorizationExpired" || f.code == "authorizationRequired" {
+				return out, f
+			}
+		}
+		for _, f := range failures {
+			if f.code != "" {
+				return out, f
+			}
+		}
+		return out, failure{"emptyCatalog", 502, 0}
+	}
+	slices.Sort(out.Models)
+	out.Models = slices.Compact(out.Models)
+	return out, failure{}
+}
+
+func (w workBuddy) Quota(ctx context.Context, c credential) ([]p.Package, *time.Time, failure) {
+	now := time.Now().In(cnZone)
+	packs := []p.Package{}
+	for page := 1; page <= 20; page++ {
+		body, _ := json.Marshal(map[string]any{"PageNumber": page, "PageSize": 100, "ProductCode": "p_tcaca", "Status": []int{0, 3}, "PackageEndTimeRangeBegin": now.Format(wallTime), "PackageEndTimeRangeEnd": now.AddDate(100, 0, 0).Format(wallTime)})
+		var credit struct {
+			Response struct {
+				Data struct {
+					Accounts   []creditBatch
+					TotalCount *int
+				}
+			}
+		}
+		f := w.read(ctx, "POST", workOrigin+"/v2/billing/meter/get-user-resource", c, body, &credit)
+		if f.code != "" {
+			return nil, nil, f
+		}
+		items := credit.Response.Data.Accounts
+		if items == nil || len(items) > 100 {
+			return nil, nil, failure{"invalidQuota", 502, 0}
+		}
+		for _, item := range items {
+			packs = append(packs, item.batch(len(packs)))
+		}
+		total := credit.Response.Data.TotalCount
+		if len(items) < 100 || total != nil && *total <= len(packs) {
+			observed := time.Now().UTC()
+			return packs, &observed, failure{}
+		}
+		if total == nil {
+			break
+		}
+	}
+	return nil, nil, failure{"incompleteQuota", 502, 0}
+}
+func (w workBuddy) Execute(ctx context.Context, c credential, in p.ExecutionRequest) (*http.Response, failure) {
+	body, err := p.ChatPayload(in.Operation, in.Payload)
+	if err != nil {
+		return nil, failure{"invalidRequest", 400, 0}
+	}
+	res, f := w.request(ctx, "POST", workOrigin+"/v2/chat/completions", c, body)
+	if f.code != "" {
+		return nil, f
+	}
+	// An upstream business error may use HTTP 200 and a JSON envelope. It
+	// must not be mistaken for a broken SSE stream and retried as a transport error.
+	media, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
+	if res.StatusCode != http.StatusOK || media == "application/json" || strings.HasSuffix(media, "+json") {
+		defer res.Body.Close()
+		var env struct {
+			Code         int
+			Msg, Message string
+		}
+		_ = json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&env)
+		if env.Msg == "" {
+			env.Msg = env.Message
+		}
+		f = classifyResponse(res, env.Code, env.Msg)
+		if f.code == "upstreamQueued" || f.code == "modelLimited" {
+			if wait, e := strconv.Atoi(res.Header.Get("Retry-After")); e == nil && wait > 0 {
+				f.wait = min(wait, 86400)
+			}
+		}
+		return nil, f
+	}
+	result, err := p.ConvertChat(ctx, res, in)
+	if err != nil {
+		res.Body.Close()
+		return nil, failure{"incompleteResponse", 502, 0}
+	}
+	return result, failure{}
+}

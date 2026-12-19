@@ -1,0 +1,7 @@
+{
+  "nodeId": "beijing",
+  "listen": "10.77.61.2:18782",
+  "centerUrl": "https://10.77.61.1:18781",
+  "centerCertificateSha256": "REPLACE_WITH_CENTER_CERT_SHA256_FROM_ADMIN",
+  "stateDir": "/var/lib/mesh-worker"
+}

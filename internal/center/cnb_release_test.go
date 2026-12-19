@@ -1,0 +1,237 @@
+package center
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"workbuddymesh/internal/terminal"
+)
+
+func TestDynamicSettingsSyncAndRemoteUpgrade(t *testing.T) {
+	cfg := Config{
+		DataDir:         t.TempDir(),
+		Origin:          "https://mesh.test",
+		InternalURL:     "https://10.77.61.1:18781",
+		CenterIP:        netip.MustParseAddr("10.77.61.1"),
+		Workers:         []netip.Prefix{netip.MustParsePrefix("10.77.61.0/24")},
+		WorkerPort:      18782,
+		SSHDir:          t.TempDir(),
+		ReleaseManifest: filepath.Join(t.TempDir(), "missing.json"),
+	}
+	db, err := openDB(cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	pair, err := centerIdentity(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newServer(cfg, db, fingerprint(pair.Certificate[0]))
+	s.allowLocalSync = true
+
+	b := browser{t: t, h: s.web(), origin: cfg.Origin}
+	var ss session
+	b.call("GET", "/session", "", 200, &ss)
+	pass := token()
+	if err := InitAdmin(cfg.DataDir, []byte(pass)); err != nil {
+		t.Fatal(err)
+	}
+	b.csrf = ss.CSRF
+	b.call("POST", "/session", `{"password":"`+pass+`"}`, 200, &ss)
+	b.csrf = ss.CSRF
+
+	// 1. Initial GET /settings falls back to env defaults.
+	var initial struct {
+		Settings      RuntimeSettings  `json:"settings"`
+		ActiveRelease *ReleaseManifest `json:"activeRelease"`
+		Releases      []releaseSummary `json:"releases"`
+	}
+	b.call("GET", "/settings", "", 200, &initial)
+	if initial.Settings.Version != 0 || initial.Settings.InternalURL != cfg.InternalURL || initial.ActiveRelease != nil {
+		t.Fatalf("unexpected initial settings: %+v", initial)
+	}
+
+	// 2. Host a mock CNB latest.json server.
+	shaA := strings.Repeat("a", 64)
+	shaB := strings.Repeat("b", 64)
+	shaC := strings.Repeat("c", 64)
+	imgDigest := strings.Repeat("d", 64)
+	servedVersion := "v0.3.0"
+	var custom *ReleaseManifest
+	manifestSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if custom != nil {
+			_ = json.NewEncoder(w).Encode(custom)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(ReleaseManifest{
+			Version:      servedVersion,
+			PublishedAt:  "2026-12-16T08:00:00Z",
+			ScriptURL:    "https://cnb.cool/demo/mesh-release/-/releases/download/" + servedVersion + "/install.sh",
+			ScriptSHA256: shaA,
+			Docker: &DockerRelease{
+				WorkerImage: "docker.cnb.cool/demo/mesh-release/worker:" + servedVersion + "@sha256:" + imgDigest,
+				CenterImage: "docker.cnb.cool/demo/mesh-release/center:" + servedVersion + "@sha256:" + imgDigest,
+			},
+			Binary: &BinaryRelease{
+				AMD64URL:    "https://cnb.cool/demo/mesh-release/-/releases/download/" + servedVersion + "/mesh-worker-linux-amd64.tar.gz",
+				AMD64SHA256: shaB,
+				ARM64URL:    "https://cnb.cool/demo/mesh-release/-/releases/download/" + servedVersion + "/mesh-worker-linux-arm64.tar.gz",
+				ARM64SHA256: shaC,
+			},
+		})
+	}))
+	defer manifestSrv.Close()
+
+	// 3. Reject invalid CIDR or public IP on PUT /settings, then save valid dynamic settings.
+	b.call("PUT", "/settings", `{"version":0,"internalUrl":"https://10.77.61.1:18781","workerCidrs":["1.1.1.0/24"],"workerPort":18782,"manifestUrl":"","releaseUrl":"","registryPrefix":""}`, 400, nil)
+
+	var updated RuntimeSettings
+	b.call("PUT", "/settings", `{
+		"version": 0,
+		"internalUrl": "https://10.77.61.1:18781",
+		"workerCidrs": ["10.77.61.0/24", "10.77.62.0/24"],
+		"workerPort": 18782,
+		"manifestUrl": "https://cnb.cool/demo/mesh-release/-/git/raw/main/latest.json",
+		"releaseUrl": "",
+		"registryPrefix": "registry.cn-hangzhou.aliyuncs.com/my-ns"
+	}`, 200, &updated)
+	if updated.Version != 1 || len(updated.WorkerCIDRs) != 2 {
+		t.Fatalf("unexpected updated settings: %+v", updated)
+	}
+	// Stale version fails with 409.
+	b.call("PUT", "/settings", `{"version":0,"internalUrl":"https://10.77.61.1:18781","workerCidrs":["10.77.61.0/24"],"workerPort":18782,"manifestUrl":"","releaseUrl":"","registryPrefix":""}`, 409, nil)
+
+	// Newly added CIDR 10.77.62.0/24 is hot-loaded immediately without restarting Center!
+	var n node
+	b.call("POST", "/nodes", `{"nodeId":"cnb-node","name":"CNB测试节点","wireGuardIp":"10.77.62.9"}`, 201, &n)
+
+	// 4. Sync release manifest (preview first, then apply v0.3.0, then v0.3.1, then rollback to v0.3.0).
+	var syncRes struct {
+		Manifest ReleaseManifest `json:"manifest"`
+		Applied  bool            `json:"applied"`
+	}
+	b.call("POST", "/releases/sync", `{"manifestUrl":"`+manifestSrv.URL+`/latest.json","preview":true}`, 200, &syncRes)
+	if syncRes.Applied || syncRes.Manifest.Version != "v0.3.0" {
+		t.Fatalf("unexpected preview result: %+v", syncRes)
+	}
+	b.call("POST", "/releases/sync", `{"manifestUrl":"`+manifestSrv.URL+`/latest.json"}`, 200, &syncRes)
+	if !syncRes.Applied || syncRes.Manifest.Version != "v0.3.0" {
+		t.Fatalf("unexpected sync result: %+v", syncRes)
+	}
+
+	// Verify GET /nodes/cnb-node/install uses synced manifest + registryPrefix rewrite + --image + --manifest-url.
+	var setup installInfo
+	b.call("GET", "/nodes/cnb-node/install", "", 200, &setup)
+	wantImage := "registry.cn-hangzhou.aliyuncs.com/my-ns/worker:v0.3.0@sha256:" + imgDigest
+	if !setup.Ready || setup.Version != "v0.3.0" || setup.WorkerImage != wantImage {
+		t.Fatalf("unexpected installInfo: %+v", setup)
+	}
+	if !strings.Contains(setup.Command, "--image '"+wantImage+"'") || !strings.Contains(setup.Command, "--manifest-url 'https://cnb.cool/demo/mesh-release/-/git/raw/main/latest.json'") {
+		t.Fatalf("missing CNB flags in install command: %s", setup.Command)
+	}
+	if !strings.Contains(setup.UpgradeCommand, "--upgrade") || strings.Contains(setup.UpgradeCommand, "--config-b64") {
+		t.Fatalf("invalid upgradeCommand: %s", setup.UpgradeCommand)
+	}
+
+	// Sync v0.3.1 then switch back to v0.3.0 via /releases/activate.
+	servedVersion = "v0.3.1"
+	b.call("POST", "/releases/sync", `{"manifestUrl":"`+manifestSrv.URL+`/latest.json"}`, 200, &syncRes)
+	if syncRes.Manifest.Version != "v0.3.1" {
+		t.Fatalf("expected v0.3.1, got %s", syncRes.Manifest.Version)
+	}
+	var activated ReleaseManifest
+	b.call("POST", "/releases/activate", `{"version":"v0.3.0"}`, 200, &activated)
+	if activated.Version != "v0.3.0" {
+		t.Fatalf("expected rollback to v0.3.0, got %s", activated.Version)
+	}
+
+	// 5. Configure SSH and verify remote upgrade drains, executes verified command, and restores enabled state.
+	if err := os.WriteFile(filepath.Join(cfg.SSHDir, "cnb-node"), []byte("dummy-key"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	hostPin := "SHA256:" + strings.Repeat("A", 43)
+	b.call("PUT", "/nodes/cnb-node/ssh", `{"user":"root","port":22,"hostKeySha256":"`+hostPin+`","enabled":true,"password":"`+pass+`"}`, 200, nil)
+
+	var seenCmd string
+	var wasDisabledDuringExec bool
+	s.sshExec = func(_ context.Context, target terminal.Target, command string) (string, error) {
+		seenCmd = command
+		cur, err := s.getNode("cnb-node")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wasDisabledDuringExec = !cur.Enabled
+		return "mesh-worker upgraded ok\n", nil
+	}
+
+	var upRes struct {
+		OK              bool   `json:"ok"`
+		Version         string `json:"version"`
+		RestoredEnabled bool   `json:"restoredEnabled"`
+		Output          string `json:"output"`
+	}
+	b.call("POST", "/nodes/cnb-node/upgrade", `{"password":"`+pass+`","mode":"docker"}`, 200, &upRes)
+	if !upRes.OK || upRes.Version != "v0.3.0" || !upRes.RestoredEnabled || !wasDisabledDuringExec {
+		t.Fatalf("unexpected upgrade result: %+v drained=%v", upRes, wasDisabledDuringExec)
+	}
+	if !strings.Contains(seenCmd, "sha256sum -c") || !strings.Contains(seenCmd, "--upgrade") || !strings.Contains(seenCmd, "--mode 'docker'") || !strings.Contains(seenCmd, "sudo -n sh") {
+		t.Fatalf("unexpected remote ssh command: %s", seenCmd)
+	}
+	cur, _ := s.getNode("cnb-node")
+	if !cur.Enabled {
+		t.Fatal("node should be re-enabled after successful upgrade")
+	}
+
+	// Center-only releases share a Worker, but must remain separately selectable.
+	custom = &ReleaseManifest{SchemaVersion: 2, Version: "v1.0.0", WorkerVersion: "v1.0.0", WorkerProtocol: 1, SupportedProtocols: []int{1}, MinimumWorkerVersion: minimumWorkerVersion, WorkerRelease: "c1.0.0-w1.0.0", ScriptURL: "https://cdn.example/install.sh", ScriptSHA256: shaA, Docker: &DockerRelease{WorkerImage: wantImage}}
+	for _, c := range []string{"v1.0.0", "v1.0.1"} {
+		custom.CenterVersion = c
+		custom.Release = pairID(c, custom.Version)
+		b.call("POST", "/releases/sync", `{"manifestUrl":"`+manifestSrv.URL+`/latest.json"}`, 200, nil)
+	}
+	history, err := s.listReleases()
+	if err != nil || len(history) != 4 {
+		t.Fatalf("lost release pair: %+v %v", history, err)
+	}
+	b.call("POST", "/releases/activate", `{"version":"c1.0.0-w1.0.0"}`, 200, &activated)
+	custom.WorkerProtocol = 2
+	custom.SupportedProtocols = []int{2}
+	b.call("POST", "/releases/sync", `{"manifestUrl":"`+manifestSrv.URL+`/latest.json"}`, 409, nil)
+	custom.WorkerVersion = "v1.1.0"
+	b.call("POST", "/releases/sync", `{"manifestUrl":"`+manifestSrv.URL+`/latest.json"}`, 400, nil)
+	seenCmd = ""
+	for _, v := range []string{"v1.0.0", "v1.2.0"} {
+		if _, err := db.Exec(`UPDATE nodes SET version=? WHERE id='cnb-node'`, v); err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			Skipped bool
+			Version string
+		}
+		b.call("POST", "/nodes/cnb-node/upgrade", `{"password":"`+pass+`","version":"c1.0.0-w1.0.0"}`, 200, &result)
+		if !result.Skipped || result.Version != v || seenCmd != "" {
+			t.Fatalf("unexpected downgrade/reinstall: %+v", result)
+		}
+	}
+	// Failure keeps node disabled and returns 502.
+	s.sshExec = func(_ context.Context, _ terminal.Target, _ string) (string, error) {
+		return "pull error", errors.New("exit status 1")
+	}
+	b.call("POST", "/nodes/cnb-node/upgrade", `{"password":"`+pass+`","force":true}`, 502, &upRes)
+	if upRes.OK || upRes.RestoredEnabled {
+		t.Fatalf("expected failure response: %+v", upRes)
+	}
+	cur, _ = s.getNode("cnb-node")
+	if cur.Enabled {
+		t.Fatal("node must remain disabled after failed upgrade")
+	}
+}

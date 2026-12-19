@@ -1,0 +1,9 @@
+[Unit]
+Description=Mesh peer management socket
+[Socket]
+ListenStream=/run/mesh-wg.sock
+SocketMode=0660
+SocketGroup=mesh-wg
+RemoveOnStop=yes
+[Install]
+WantedBy=sockets.target

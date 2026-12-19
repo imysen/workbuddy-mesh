@@ -1,0 +1,272 @@
+package protocol
+
+import (
+	"encoding/json"
+	"math"
+	"slices"
+	"strings"
+	"unicode/utf8"
+)
+
+func ValidModel(name string) bool {
+	return strings.TrimSpace(name) != "" && strings.TrimSpace(name) == name && utf8.ValidString(name) && utf8.RuneCountInString(name) <= 160 && !strings.ContainsAny(name, "\r\n\x00")
+}
+
+func ValidModels(models []string) bool {
+	if models == nil {
+		return false
+	}
+	seen := make(map[string]bool, len(models))
+	for _, model := range models {
+		if !ValidModel(model) || seen[model] {
+			return false
+		}
+		seen[model] = true
+	}
+	return true
+}
+
+type object map[string]json.RawMessage
+
+func text(data json.RawMessage) string {
+	var s string
+	if json.Unmarshal(data, &s) != nil {
+		return ""
+	}
+	return s
+}
+
+func objects(data json.RawMessage, allowEmpty bool) ([]object, bool) {
+	var list []object
+	if json.Unmarshal(data, &list) != nil || list == nil || !allowEmpty && len(list) == 0 {
+		return nil, false
+	}
+	for _, item := range list {
+		if len(item) == 0 {
+			return nil, false
+		}
+	}
+	return list, true
+}
+
+// ValidateRequest 是中控分配名额前和 Worker 发出请求前共同使用的入口。
+// 只读原始载荷；调用方发送原 JSON，不用此返回值重新序列化请求。
+func ValidateRequest(operation string, payload []byte) (Request, error) {
+	if len(payload) > MaxRequestBytes {
+		return Request{}, ErrTooLarge
+	}
+	if operation != ChatCompletions && operation != Responses || !strictJSON(payload, nil) {
+		return Request{}, ErrInvalidRequest
+	}
+	var body object
+	if json.Unmarshal(payload, &body) != nil {
+		return Request{}, ErrInvalidRequest
+	}
+	req := Request{Model: text(body["model"])}
+	if !ValidModel(req.Model) {
+		return Request{}, ErrInvalidRequest
+	}
+	for k, v := range body {
+		if string(v) == "null" {
+			return Request{}, ErrInvalidRequest
+		}
+		switch k {
+		case "model":
+		case "stream":
+			if json.Unmarshal(v, &req.Stream) != nil {
+				return Request{}, ErrInvalidRequest
+			}
+		case "temperature":
+			var temp float64
+			if json.Unmarshal(v, &temp) != nil || math.IsNaN(temp) || temp < 0 || temp > 2 {
+				return Request{}, ErrInvalidRequest
+			}
+		case "max_tokens", "max_completion_tokens", "max_output_tokens":
+			var limit int32
+			if (operation == Responses) != (k == "max_output_tokens") || json.Unmarshal(v, &limit) != nil || limit < 1 || (k == "max_tokens" && body["max_completion_tokens"] != nil) {
+				return Request{}, ErrInvalidRequest
+			}
+		case "top_p":
+			var top float64
+			if json.Unmarshal(v, &top) != nil || top < 0 || top > 1 {
+				return Request{}, ErrInvalidRequest
+			}
+		case "stop":
+			var stops []string
+			if operation != ChatCompletions {
+				return Request{}, ErrInvalidRequest
+			}
+			if text(v) != "" {
+				stops = []string{text(v)}
+			} else if json.Unmarshal(v, &stops) != nil || len(stops) == 0 || len(stops) > 4 {
+				return Request{}, ErrInvalidRequest
+			}
+			for _, stop := range stops {
+				if stop == "" || len(stop) > 4096 {
+					return Request{}, ErrInvalidRequest
+				}
+			}
+		case "response_format":
+			var format object
+			if operation != ChatCompletions || json.Unmarshal(v, &format) != nil || len(format) != 1 || !member(text(format["type"]), "text", "json_object") {
+				return Request{}, ErrInvalidRequest
+			}
+		case "tools":
+			if !validTools(operation, v) {
+				return Request{}, ErrInvalidRequest
+			}
+		case "messages":
+			if operation != ChatCompletions {
+				return Request{}, ErrInvalidRequest
+			}
+		case "input":
+			if operation != Responses {
+				return Request{}, ErrInvalidRequest
+			}
+		case "store", "background":
+			if operation != Responses || string(v) != "false" {
+				return Request{}, ErrInvalidRequest
+			}
+		default:
+			return Request{}, ErrInvalidRequest
+		}
+	}
+	if operation == ChatCompletions {
+		messages, ok := objects(body["messages"], false)
+		if !ok {
+			return Request{}, ErrInvalidRequest
+		}
+		for _, msg := range messages {
+			if !slices.Contains([]string{"user", "system", "developer", "assistant", "tool"}, text(msg["role"])) || !validMessage(msg, operation) {
+				return Request{}, ErrInvalidRequest
+			}
+		}
+	} else if text(body["input"]) == "" {
+		items, ok := objects(body["input"], false)
+		if !ok {
+			return Request{}, ErrInvalidRequest
+		}
+		for _, item := range items {
+			if !validResponseInput(item) {
+				return Request{}, ErrInvalidRequest
+			}
+		}
+	}
+	return req, nil
+}
+
+// 支持自定义函数；托管工具需要服务器状态，不属于这两个无状态接口。
+func validTools(op string, data json.RawMessage) bool {
+	tools, ok := objects(data, true)
+	if !ok {
+		return false
+	}
+	for _, tool := range tools {
+		if text(tool["type"]) != "function" {
+			return false
+		}
+		if op == ChatCompletions {
+			var fn object
+			if len(tool) != 2 || json.Unmarshal(tool["function"], &fn) != nil {
+				return false
+			}
+			tool = fn
+		}
+		if strings.TrimSpace(text(tool["name"])) == "" {
+			return false
+		}
+		for key, val := range tool {
+			switch key {
+			case "type":
+				if op != Responses {
+					return false
+				}
+			case "name":
+			case "description":
+				if val[0] != '"' {
+					return false
+				}
+			case "parameters":
+				if val[0] != '{' {
+					return false
+				}
+			case "strict":
+				if string(val) != "true" && string(val) != "false" {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validMessage(msg object, op string) bool {
+	role := text(msg["role"])
+	for k, v := range msg {
+		switch k {
+		case "role":
+		case "type":
+			if op != Responses || text(v) != "message" {
+				return false
+			}
+		case "name":
+			if op != ChatCompletions || text(v) == "" {
+				return false
+			}
+		case "content":
+			if v[0] == '"' || string(v) == "null" && role == "assistant" && msg["tool_calls"] != nil {
+				continue
+			}
+			parts, ok := objects(v, false)
+			if !ok {
+				return false
+			}
+			for _, part := range parts {
+				kind := text(part["type"])
+				payload := part["text"]
+				if len(part) != 2 || len(payload) == 0 || payload[0] != '"' {
+					return false
+				}
+				if op == ChatCompletions && kind != "text" || op == Responses && kind != "input_text" && !(role == "assistant" && kind == "output_text") {
+					return false
+				}
+			}
+		case "tool_call_id":
+			if op != ChatCompletions || role != "tool" || text(v) == "" {
+				return false
+			}
+		case "tool_calls":
+			if op != ChatCompletions || role != "assistant" {
+				return false
+			}
+			calls, ok := objects(v, false)
+			if !ok {
+				return false
+			}
+			for _, call := range calls {
+				var fn object
+				if len(call) != 3 || text(call["id"]) == "" || text(call["type"]) != "function" || json.Unmarshal(call["function"], &fn) != nil || len(fn) != 2 || text(fn["name"]) == "" || text(fn["arguments"]) == "" {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return (msg["content"] != nil || msg["tool_calls"] != nil) && (role != "tool" || msg["tool_call_id"] != nil)
+}
+
+func validResponseInput(item object) bool {
+	switch text(item["type"]) {
+	case "", "message":
+		return slices.Contains([]string{"system", "developer", "user", "assistant"}, text(item["role"])) && validMessage(item, Responses)
+	case "function_call":
+		return len(item) == 4 && text(item["call_id"]) != "" && text(item["name"]) != "" && text(item["arguments"]) != ""
+	case "function_call_output":
+		return len(item) == 3 && text(item["call_id"]) != "" && len(item["output"]) != 0 && item["output"][0] == '"'
+	default:
+		return false
+	}
+}

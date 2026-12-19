@@ -1,0 +1,302 @@
+import {useEffect, useRef, useState} from 'react';
+import QRCode from 'qrcode';
+import {center, ApiError, errorText, type MeshNode} from '@/api/center';
+import type {Authorization} from '@/api/contracts';
+import {Sheet, Notice, useResource, pushToast} from './shared';
+
+interface Props {
+  close: () => void;
+  initialNode?: string;
+  accountRef?: string;
+  nodes?: MeshNode[];
+}
+
+const idOK = (id: string) => /^[A-Za-z0-9_-]{1,128}$/.test(id);
+
+async function discard(value?: Authorization) {
+  if (value?.status === 'pending' && idOK(value.authorizationId)) {
+    await center.cancelAuthorization(value.authorizationId).catch(() => {});
+  }
+}
+
+function checkedURL(input: string) {
+  const uri = new URL(input);
+  if (
+    uri.protocol !== 'https:' ||
+    uri.username ||
+    uri.password ||
+    uri.hash ||
+    uri.pathname !== '/login' ||
+    !['www.workbuddy.cn', 'copilot.tencent.com'].includes(uri.host) ||
+    input.length > 2200 ||
+    !uri.searchParams.get('state') ||
+    uri.searchParams.getAll('state').length !== 1 ||
+    Array.from(uri.searchParams.keys()).some((k) =>
+      /^(access_?token|refresh_?token|password|token)$/i.test(k),
+    )
+  ) {
+    throw Error('登录地址无效，请核对节点配置。');
+  }
+  return input;
+}
+
+export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props) {
+  const source = useResource(() => (nodes ? Promise.resolve(nodes) : center.nodes()), 0);
+  const list = nodes ?? source.data ?? [];
+  const online = list.filter((n) => n.state === 'online');
+  const [chosen, select] = useState(initialNode || '');
+  const nodeId = chosen || (online.length === 1 ? online[0]!.nodeId : '');
+  const selected = list.find((n) => n.nodeId === nodeId);
+  const [qr, setQR] = useState('');
+  const [pending, startWait] = useState(false);
+  const [error, fail] = useState('');
+  const [remaining, count] = useState(0);
+  const [phase, show] = useState<Authorization['status']>();
+  const current = useRef<Authorization | undefined>(undefined);
+  const gen = useRef(0);
+  const ticker = useRef(0);
+  const next = useRef(0);
+
+  function clear() {
+    gen.current++;
+    clearInterval(ticker.current);
+    clearTimeout(next.current);
+    const old = current.current;
+    current.current = undefined;
+    return old;
+  }
+
+  useEffect(
+    () => () => {
+      void discard(clear());
+    },
+    [],
+  );
+
+  async function start() {
+    if (pending || selected?.state !== 'online') return;
+    const old = clear();
+    const revision = gen.current;
+    setQR('');
+    fail('');
+    show(undefined);
+    startWait(true);
+    const valid = () => gen.current === revision;
+
+    function finish(state: Authorization['status'], message = '') {
+      if (!valid()) return;
+      const task = clear();
+      if (state === 'failed' || state === 'expired') void discard(task);
+      setQR('');
+      show(state);
+      startWait(false);
+      fail(message);
+      if (state === 'authorized') {
+        pushToast('账号扫码授权完成', 'ok');
+        window.dispatchEvent(new Event('mesh:updated'));
+      }
+    }
+
+    function tick() {
+      const task = current.current;
+      if (!valid() || task?.status !== 'pending') return;
+      const ttl = Math.ceil((Date.parse(task.expiresAt) - Date.now()) / 1000);
+      if (!(ttl > 0)) finish('expired');
+      else count(ttl);
+    }
+
+    async function poll() {
+      const task = current.current;
+      if (!valid() || !task) return;
+      try {
+        await accept(await center.progress(task.authorizationId));
+      } catch (e) {
+        if (!valid()) return;
+        if (e instanceof ApiError && (e.status === 404 || e.status === 410)) return finish('expired');
+        if (e instanceof ApiError && e.status < 500 && e.status !== 429) {
+          return finish('failed', errorText(e));
+        }
+        fail(errorText(e) + ' 稍后自动查询。');
+        next.current = window.setTimeout(poll, 8000);
+      }
+    }
+
+    async function accept(value: Authorization) {
+      if (!valid()) return;
+      const previous = current.current;
+      if (
+        !idOK(value.authorizationId) ||
+        value.nodeId !== nodeId ||
+        (previous && value.authorizationId !== previous.authorizationId) ||
+        (value.status === 'authorized' && accountRef && value.accountRef !== accountRef)
+      ) {
+        return finish('failed', '原节点或账号不符，已停止查询。');
+      }
+      current.current = value;
+      fail('');
+      if (value.status !== 'pending') {
+        return finish(value.status, value.errorCode ? '错误代码：' + value.errorCode : '');
+      }
+      tick();
+      if (!valid()) return;
+      if (previous?.status !== 'pending' || previous.verificationUri !== value.verificationUri) {
+        setQR('');
+        try {
+          const safe = checkedURL(value.verificationUri);
+          const image = await QRCode.toDataURL(safe, {
+            width: 564,
+            margin: 2,
+            errorCorrectionLevel: 'M',
+          });
+          if (!valid()) return;
+          setQR(image);
+        } catch {
+          return finish('failed', '登录地址无效或二维码生成失败，请核对节点配置。');
+        }
+      }
+      show('pending');
+      startWait(false);
+      next.current = window.setTimeout(poll, 3500);
+    }
+
+    try {
+      await discard(old);
+      if (!valid()) return;
+      const task = await center.authorize(nodeId, accountRef);
+      if (!valid()) {
+        void discard(task);
+        return;
+      }
+      ticker.current = window.setInterval(tick, 1000);
+      await accept(task);
+    } catch (e) {
+      finish('failed', errorText(e));
+    }
+  }
+
+  const ok = phase === 'authorized';
+  const waiting = phase === 'pending';
+  const failed = phase && !ok && !waiting;
+  const available = selected?.state === 'online';
+  const messages = {
+    authorized: '授权完成',
+    pending: `等待扫码 · ${remaining} 秒`,
+    expired: '二维码已过期',
+    denied: '授权被拒绝',
+    failed: '授权失败',
+  };
+
+  return (
+    <Sheet
+      title={accountRef ? '重新授权' : '添加账号'}
+      description={
+        accountRef
+          ? '请使用原账号在原节点扫码确认。'
+          : '仅支持国内版（workbuddy.cn）手机扫码授权，凭据保存在归属节点。'
+      }
+      size="sm"
+      close={close}
+    >
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void start();
+        }}
+        style={{display: 'flex', flexDirection: 'column', gap: 14}}
+      >
+        <Notice error={source.error} refresh={source.refresh} />
+
+        {accountRef ? (
+          <div className="code-box">
+            {selected?.name ?? nodeId} · {accountRef}
+          </div>
+        ) : (
+          <label className="fld" style={{marginBottom: 0}}>
+            <span className="lb">归属节点</span>
+            <select
+              aria-label="归属节点"
+              value={nodeId}
+              disabled={waiting || pending || ok || !online.length}
+              onChange={(e) => select(e.target.value)}
+            >
+              {!nodeId && (
+                <option value="">{online.length ? '选择在线节点' : '暂无在线节点'}</option>
+              )}
+              {list.map((n) => (
+                <option key={n.nodeId} value={n.nodeId} disabled={n.state !== 'online'}>
+                  {n.name} · {n.wireGuardIp}
+                  {n.state === 'online' ? '' : '（未就绪）'}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+
+        <div className="qr-stage">
+          {pending ? (
+            <span style={{color: '#545c6e', fontSize: 12.5}}>正在生成…</span>
+          ) : ok ? (
+            <span style={{color: '#0f9d63', fontSize: 15, fontWeight: 600}}>✓ 已授权</span>
+          ) : failed ? (
+            <span style={{color: '#cf3b34', fontSize: 13, fontWeight: 600}}>! 授权未完成</span>
+          ) : qr ? (
+            <img width={188} height={188} alt="WorkBuddy 登录二维码" src={qr} />
+          ) : (
+            <svg
+              viewBox="0 0 24 24"
+              width="52"
+              height="52"
+              fill="none"
+              stroke="#9aa3b5"
+              strokeWidth="1.5"
+              aria-hidden="true"
+            >
+              <rect x="3" y="3" width="7" height="7" rx="1" />
+              <rect x="14" y="3" width="7" height="7" rx="1" />
+              <rect x="3" y="14" width="7" height="7" rx="1" />
+              <path d="M14 14h3v3h-3zM19 14h2v2M14 19h2v2M18 18h3v3h-3z" />
+            </svg>
+          )}
+        </div>
+
+        <div
+          className={ok ? 'state center ok' : 'state center'}
+          role="status"
+          style={{fontSize: 12.5}}
+        >
+          {phase ? (
+            messages[phase]
+          ) : pending ? (
+            '正在获取二维码…'
+          ) : !online.length || (accountRef && !available) ? (
+            <span>
+              请先让归属节点上线。{' '}
+              <a
+                href="#nodes"
+                style={{color: 'var(--accent)'}}
+                onClick={close}
+              >
+                前往节点管理
+              </a>
+            </span>
+          ) : (
+            '登录凭据只保存在归属节点。'
+          )}
+        </div>
+
+        <Notice error={error} />
+
+        <div className="acts" style={{justifyContent: 'flex-end'}}>
+          <button type="button" onClick={close}>
+            {ok ? '完成' : '关闭'}
+          </button>
+          {!ok && (
+            <button type="submit" className="primary" disabled={!available || pending}>
+              {phase ? '刷新二维码' : '获取登录二维码'}
+            </button>
+          )}
+        </div>
+      </form>
+    </Sheet>
+  );
+}

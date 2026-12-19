@@ -1,0 +1,130 @@
+# main 常规推送只测试。c*-w* 组合标签或 main 手动 release 才能发布。
+# 同仓使用 CNB_TOKEN。默认不接桶；如用共享密钥仓，取消两处 imports 注释并替换地址。
+main:
+  push:
+    - runner: {cpus: 4}
+      docker: {image: 'golang:1.27.3-bookworm'}
+      stages:
+        - &tools
+          name: 准备工具链（Node.js / pnpm / Python）
+          script: |
+            set -eu
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends curl ca-certificates git python3 jq xz-utils
+            if ! command -v node >/dev/null 2>&1; then
+              curl -fsSL https://deb.nodesource.com/setup_24.x -o /tmp/mesh-node-setup.sh
+              bash /tmp/mesh-node-setup.sh
+              apt-get install -y -qq nodejs
+            fi
+            corepack enable
+            corepack prepare pnpm@10.33.0 --activate
+
+        - &quality
+          name: Go 与前端质量检查
+          script: |
+            set -eu
+            python3 -B scripts/test-cnb-release.py
+            go vet ./...
+            go test -count=1 ./...
+            pnpm --dir web install --frozen-lockfile
+            pnpm --dir web test
+            pnpm --dir web build
+
+  web_trigger:
+    - &publish
+      runner: {cpus: 4}
+      lock: {key: mesh-release, wait: true}
+      docker: {image: 'golang:1.27.3-bookworm'}
+      services: [docker]
+      stages:
+        - *tools
+        - *quality
+        - name: 校验源码标签、同仓 Release 和可选桶配置
+          # imports: https://cnb.cool/your-org/secrets/-/blob/main/mesh-s3.yml
+          script: |
+            set -eu
+            python3 scripts/cnb-release.py preflight --remote --env-file .cnb-release.env
+            docker buildx version
+            if [ -n "${S3_BUCKET:-}" ] && ! command -v aws >/dev/null 2>&1; then
+              apt-get install -y -qq --no-install-recommends awscli
+            fi
+
+        - name: 编译产物并准备多架构构建上下文
+          script: |
+            set -eu
+            . ./.cnb-release.env
+            python3 scripts/cnb-release.py stage --version "$VERSION" --out .cnb-stage
+
+        - name: 构建并推送多架构容器镜像至 docker.cnb.cool
+          script: |
+            set -eu
+            . ./.cnb-release.env
+            TOKEN="${CNB_TOKEN:?missing CNB_TOKEN}"
+            REGISTRY=docker.cnb.cool
+            printf '%s' "$TOKEN" | docker login "$REGISTRY" -u cnb --password-stdin
+
+            docker buildx create --name mesh-builder --use >/dev/null 2>&1 || docker buildx use mesh-builder
+
+            CENTER_REPO="${REGISTRY}/${TARGET_REPO}/center"
+            WORKER_REPO="${REGISTRY}/${TARGET_REPO}/worker"
+
+            # Center（NAS 仅需 linux/amd64；如需 arm64 可改为 linux/amd64,linux/arm64）
+            if [ "$BUILD_CENTER" = 1 ]; then
+              docker buildx build \
+                --platform linux/amd64 \
+                --file .cnb-stage/docker/center/Dockerfile \
+                --tag "${CENTER_REPO}:${CENTER_VERSION}" \
+                --metadata-file .cnb-stage/center-meta.json \
+                --push .cnb-stage/docker/center
+              DIGEST="$(jq -er '."containerimage.digest"' .cnb-stage/center-meta.json)"
+              CENTER_IMAGE="${CENTER_REPO}:${CENTER_VERSION}@${DIGEST}"
+            fi
+            if [ "$BUILD_WORKER" = 1 ]; then
+              docker buildx build \
+                --platform linux/amd64,linux/arm64 \
+                --file .cnb-stage/docker/worker/Dockerfile \
+                --tag "${WORKER_REPO}:${WORKER_VERSION}" \
+                --metadata-file .cnb-stage/worker-meta.json \
+                --push .cnb-stage/docker/worker
+              DIGEST="$(jq -er '."containerimage.digest"' .cnb-stage/worker-meta.json)"
+              WORKER_IMAGE="${WORKER_REPO}:${WORKER_VERSION}@${DIGEST}"
+            fi
+            printf 'export CENTER_IMAGE=%s\nexport WORKER_IMAGE=%s\n' "$CENTER_IMAGE" "$WORKER_IMAGE" >> .cnb-release.env
+            echo "Center image: $CENTER_IMAGE"
+            echo "Worker image: $WORKER_IMAGE"
+
+        - name: 生成 latest.json 与校验清单
+          script: |
+            set -eu
+            . ./.cnb-release.env
+            SCRIPT_BASE="https://cnb.cool/${TARGET_REPO}/-/releases/download/${VERSION}"
+            python3 scripts/cnb-release.py manifest \
+              --version "$VERSION" \
+              --stage .cnb-stage \
+              --script-base "$SCRIPT_BASE" \
+              --worker-image "$WORKER_IMAGE" \
+              --center-image "$CENTER_IMAGE" \
+              --out .cnb-stage/publish
+            python3 scripts/cnb-release.py verify --manifest .cnb-stage/publish/latest.json --check-files
+
+        - name: 发布 CNB 附件、同步可选桶文件，校验后更新 main
+          # imports: https://cnb.cool/your-org/secrets/-/blob/main/mesh-s3.yml
+          script: |
+            set -eu
+            . ./.cnb-release.env
+            python3 scripts/cnb-release.py publish-cnb --repo "$TARGET_REPO" --version "$VERSION" --publish-dir .cnb-stage/publish
+
+            # Only stable builds advance the convenience aliases. Deployment uses pinned digests.
+            case "$CENTER_VERSION" in
+              *-*) ;;
+              *) if [ "$BUILD_CENTER" = 1 ]; then docker buildx imagetools create --tag "docker.cnb.cool/$TARGET_REPO/center:latest" "$CENTER_IMAGE"; fi ;;
+            esac
+            case "$WORKER_VERSION" in
+              *-*) ;;
+              *) if [ "$BUILD_WORKER" = 1 ]; then docker buildx imagetools create --tag "docker.cnb.cool/$TARGET_REPO/worker:latest" "$WORKER_IMAGE"; fi ;;
+            esac
+
+"c*-w*":
+  tag_push:
+    - *publish

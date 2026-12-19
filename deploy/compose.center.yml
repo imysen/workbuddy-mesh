@@ -1,0 +1,53 @@
+name: workbuddy-mesh
+services:
+  center:
+    image: "${MESH_CENTER_IMAGE:-workbuddy-mesh-center:local}"
+    platform: linux/amd64
+    pull_policy: never
+    build:
+      context: .
+      network: none
+    restart: unless-stopped
+    stop_grace_period: 90s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "127.0.0.1:18780:8080/tcp"
+      - "10.77.61.1:18781:8443/tcp"
+    environment:
+      MESH_ASSET_CDN: "${MESH_ASSET_CDN:-}"
+      MESH_RELEASE_REPO: "${MESH_RELEASE_REPO:-}"
+      MESH_PUBLIC_ORIGIN: "${MESH_PUBLIC_ORIGIN:?Set the HTTPS origin of the admin site}"
+      MESH_WEB_LISTEN: ":8080"
+      MESH_INTERNAL_LISTEN: ":8443"
+      MESH_INTERNAL_URL: "https://10.77.61.1:18781"
+      MESH_WORKER_PORT: "18782"
+      MESH_WORKER_CIDRS: "${MESH_WORKER_CIDRS:-10.77.61.2/32,10.77.61.4/32}"
+      MESH_RELEASE_URL: "${MESH_RELEASE_URL:-}"
+      MESH_RELEASE_MANIFEST: /run/mesh-release.json
+    volumes:
+      - type: bind
+        source: "${MESH_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}"
+        target: /etc/ssl/certs/ca-certificates.crt
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${MESH_RELEASE_FILE:-./release.json}"
+        target: /run/mesh-release.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - center_data:/var/lib/mesh-center
+      - type: bind
+        source: "${MESH_SSH_DIR:-/etc/workbuddy-mesh/ssh-keys}"
+        target: /run/mesh-ssh
+        read_only: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+volumes:
+  center_data:

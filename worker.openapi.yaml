@@ -1,0 +1,583 @@
+openapi: 3.1.0
+info:
+  title: WorkBuddy Mesh 边缘执行协议
+  version: 0.2.0
+  description: |
+    国内版扫码授权、单账号执行及持久化回执查询。
+    NAS 中控经 WireGuard 私网访问指定 Worker；Worker 主动上报的心跳见 center.openapi.yaml。
+    双向 TLS 1.3 使用自签的 Ed25519 叶证书；按 DER 的 SHA-256 固定对端证书，并校验用途及有效期。
+    Worker 仅接受已固定的中控客户端证书。握手失败时不进入 HTTP，不使用管理 Cookie 或推理密钥。
+    请求和响应禁止共享缓存。日志不记录推理正文、模型输出、授权展示信息或任何上游凭据。
+servers:
+  - url: https://worker.example.invalid
+    description: 文档占位符，运行时替换为已登记的 WireGuard 私网地址。
+security:
+  - mutualTls: []
+paths:
+  /internal/v1/models/refresh:
+    post:
+      operationId: refreshWorkerModels
+      x-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [accountRef, ownerEpoch, epoch]
+              properties:
+                accountRef: {type: string}
+                ownerEpoch: {type: integer, minimum: 1}
+                epoch: {type: integer, minimum: 1}
+      responses:
+        '200': {description: 返回指定账号两路合并后的 models 和单路降级标志 partial，不查询积分}
+        '409': {description: 账号忙或归属、租约、凭证状态不符合要求}
+        '403': {description: 授权失效或受限，按 errorCode 分类}
+        '429': {description: 上游限流或额度不足}
+        '502': {description: 未取得有效目录}
+  /internal/v1/accounts/balance:
+    post:
+      operationId: inspectAccountBalance
+      x-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [accountRef, ownerEpoch, epoch]
+              properties:
+                accountRef: {type: string}
+                ownerEpoch: {type: integer, minimum: 1}
+                epoch: {type: integer, minimum: 1}
+      responses:
+        '204': {description: 已发布快照；由中控重新核对新鲜度及可用性，不代表该账号已可用}
+        '409': {description: 正在查询}
+        '503': {description: 快照发布失败}
+  /internal/v1/accounts/purge:
+    post:
+      operationId: purgeWorkerAccount
+      x-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [accountRef, ownerEpoch, epoch]
+              properties:
+                accountRef: {type: string}
+                ownerEpoch: {type: integer, minimum: 1}
+                epoch: {type: integer, minimum: 1}
+      responses:
+        '204': {description: 已清除指定账号凭据或该账号已不存在}
+        '409': {description: 归属不符或仍在执行、维护}
+        '503': {description: 持久化失败}
+  /internal/v1/health:
+    get:
+      operationId: getWorkerHealth
+      x-status: implemented
+      summary: 读取 Worker 进程的运行状态
+      description: 健康检查与主动心跳使用相同字段。成功只表示进程响应，不代表中控已接收心跳、账号可用或可执行推理。
+      responses:
+        '200':
+          description: 返回当前 Worker 信息，不更新中控的心跳时间。
+          headers:
+            Cache-Control:
+              required: true
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkerHealth'}
+  /internal/v1/executions:
+    post:
+      operationId: executeRequest
+      x-status: implemented
+      summary: 严格使用中控指定的一个账号执行一次请求
+      description: |
+        校验证书、目标节点和请求结构后，先原子登记或查找 executionId，再检查动态容量、截止时间或租约。
+        登记持久化包含请求摘要、绑定信息、节点代次和 deadline；同 ID 同参数返回 duplicateExecution，异参为 executionConflict。
+        两者均返回 409，只查原执行，不改原记录，不以本次拒绝判断原执行是否已提交，不回放正文。
+        首次接收后核对 epoch、账号 ownerEpoch、有效租约、模型权限、并发槽与 deadline。原子占用节点和账号名额。
+        本地明确拒绝时也要持久化 rejected、before_send、actualAccountRef=null 和 usage=null 并补传。不可另选账号。
+        实际发出前再次校验有效租约、账号状态和截止时间。去重记录至少保留至 deadline 加容差且不短于 24 小时，未确认的回执不得淘汰。
+        在可能向上游发送首字节前将阶段持久化为 sent；崩溃后不能证明未发送时记 unknown。
+        连接中断或到达 deadline 时向上游传播取消，释放本地并发槽，记录已知用量和结果。
+        失联、超时、断流和状态不明时只查原 executionId，不补发、换号或跨节点重试。
+        retryAfterSeconds 仅指后续可接受新请求的等待时间，不授权自动重放当前请求。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExecutionRequest'
+            example:
+              executionId: exec-001
+              requestId: req-001
+              nodeId: worker-a
+              epoch: 2
+              accountRef: acct-a
+              ownerEpoch: 3
+              deadline: '2030-01-01T00:00:45Z'
+              operation: chat.completions
+              payload:
+                model: example-model
+                messages:
+                  - role: user
+                    content: hello
+                stream: true
+      responses:
+        '200':
+          description: |
+            与 operation 对应的兼容响应，payload.stream 为 true 时逐帧转发 SSE，禁用代理缓冲。
+            已发送响应头后不得改写 HTTP 状态或拼接 JSON；中途出错则转发协议允许的错误事件或断流，
+            独立记录回执。收到 200 或部分内容不代表执行成功。回执经查询接口获取，不混入模型响应。
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+            text/event-stream:
+              schema:
+                type: string
+                description: 保留该操作原生 SSE 帧、事件顺序及终止语义。
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: 重复执行、同 ID 参数冲突或账号归属版本过期。重复时按原 ID 查询。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkerError'
+              example:
+                errorCode: staleOwner
+                phase: before_send
+                message: 账号归属已变化，请同步状态。
+        '413':
+          description: 请求超出本节点允许的大小，未提交上游。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkerError'
+        '429':
+          description: 执行槽已满或上游限流。根据 phase 区分本地拒绝和已发送请求。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkerError'
+              example:
+                errorCode: upstreamQueued
+                phase: sent
+                message: 上游正在排队。
+                retryAfterSeconds: 60
+        '502':
+          $ref: '#/components/responses/ExecutionError'
+        '503':
+          $ref: '#/components/responses/ExecutionError'
+        '504':
+          $ref: '#/components/responses/ExecutionError'
+        default:
+          $ref: '#/components/responses/ExecutionError'
+  /internal/v1/executions/{executionId}:
+    get:
+      operationId: getExecution
+      x-status: implemented
+      summary: 只读查询执行进度或最终回执
+      description: |
+        只查询原节点本地的持久化记录，不触发推理，不返回原始输入输出。
+        中控须核对 executionId、requestId、nodeId、epoch、accountRef 和 ownerEpoch 与派发记录一致。
+        查询失败、记录不存在或过期都不能推断请求从未到达上游。unknown 不作为零消耗处理。
+      parameters:
+        - name: executionId
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/Identifier'
+      responses:
+        '200':
+          description: 已结束的执行回执，查询与主动补传均使用同一份落盘终态，按 executionId 去重对账。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecutionReceipt'
+              example:
+                executionId: exec-001
+                requestId: req-001
+                nodeId: worker-a
+                epoch: 2
+                accountRef: acct-a
+                actualAccountRef: acct-a
+                ownerEpoch: 3
+                outcome: succeeded
+                phase: finished
+                usage:
+                  inputTokens: 14
+                  outputTokens: 1
+                  credits: '0.025'
+                finishedAt: '2030-01-01T00:00:08Z'
+                errorCode: null
+        '202':
+          description: 执行尚未结束，只允许继续查询。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecutionProgress'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /internal/v1/authorizations:
+    post:
+      operationId: createAuthorization
+      x-status: implemented
+      summary: 在固定节点发起交互式授权
+      description: |
+        由该节点启动授权，完成后仅该节点持有和维护上游凭据。中控只展示短时用户确认信息。
+        同 authorizationId 同参数返回当前进度，不重复创建；不同参数返回冲突。
+        首次授权须由本节点通过中控 /internal/v1/ownership 获得归属后才标记 authorized；冲突时清除暂存并停止。
+        重新授权提交本次 authorizationId 与原 accountRef、ownerEpoch，确认身份及归属一致且取得有效租约后，才可原子替换凭据。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuthorizationRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/AuthorizationStatus'
+        '201':
+          $ref: '#/components/responses/AuthorizationStatus'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: 授权 ID 与已有请求冲突，或归属版本已过期。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkerError'
+  /internal/v1/authorizations/{authorizationId}:
+    get:
+      operationId: getAuthorization
+      x-status: implemented
+      summary: 查询授权进度，终态清除短时展示信息
+      parameters:
+        - name: authorizationId
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/Identifier'
+      responses:
+        '200':
+          $ref: '#/components/responses/AuthorizationStatus'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      operationId: cancelWorkerAuthorization
+      x-status: implemented
+      summary: 取消未完成的扫码任务并清除节点上的临时数据
+      parameters:
+        - {in: path, name: authorizationId, required: true, schema: {$ref: '#/components/schemas/Identifier'}}
+      responses:
+        '204': {description: 已取消或已进入未授权终态}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {description: 已确认的授权不能取消}
+components:
+  securitySchemes:
+    mutualTls:
+      type: mutualTLS
+      description: WireGuard 私网内的中控与 Worker 双向 TLS 证书认证。
+  responses:
+    InvalidRequest:
+      description: 请求结构或操作类型不合法。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/WorkerError'
+    Forbidden:
+      description: 中控身份未获授权、nodeId 不匹配，或授权范围不足。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/WorkerError'
+    NotFound:
+      description: 本节点未找到记录，或记录已过保留期。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/WorkerError'
+    ExecutionError:
+      description: 本地拒绝、上游异常或超时；以记录和阶段判断结果，禁止自动重发。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/WorkerError'
+    AuthorizationStatus:
+      description: 只返回授权展示信息及进度，禁止包含上游令牌、设备密钥、Cookie 或原始授权响应。
+      headers:
+        Cache-Control:
+          required: true
+          schema:
+            type: string
+            const: no-store
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/AuthorizationProgress'
+  schemas:
+    WorkerHealth:
+      type: object
+      additionalProperties: false
+      required: [nodeId, version, arch, uptimeSeconds]
+      properties:
+        nodeId: {$ref: '#/components/schemas/NodeId'}
+        version: {type: string, pattern: '^[A-Za-z0-9_.+-]{1,64}$', description: Worker 版本}
+        arch: {type: string, pattern: '^[A-Za-z0-9_.+-]{1,64}$', description: 运行时 GOARCH}
+        uptimeSeconds: {type: integer, format: int64, minimum: 0, description: 当前进程运行秒数}
+    NodeId:
+      type: string
+      pattern: '^[a-z][a-z0-9-]{0,39}$'
+    Identifier:
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: '^[a-zA-Z0-9_-]{1,128}$'
+      description: 不透明内部标识，不得包含真实账号、邮箱或凭据。
+    NodeEpoch:
+      type: integer
+      minimum: 1
+      description: 启动握手时分配的节点进程代次，历史执行始终携带原派单的代次。
+    OwnerEpoch:
+      type: integer
+      minimum: 1
+      description: 账号所有权的单调递增版本，Worker 仅接受当前有效版本。
+    Phase:
+      type: string
+      enum: [before_send, sent, streaming, finished]
+      description: before_send 可证实尚未提交；sent 可能已发送；streaming 已开始响应；finished 已完整结束。
+    ExecutionRequest:
+      type: object
+      additionalProperties: false
+      required: [executionId, requestId, nodeId, epoch, accountRef, ownerEpoch, deadline, operation, payload]
+      properties:
+        executionId:
+          $ref: '#/components/schemas/Identifier'
+          description: 中控为本次派发生成的唯一执行 ID。
+        requestId:
+          $ref: '#/components/schemas/Identifier'
+          description: 原始客户端请求的中控追踪 ID。
+        nodeId:
+          $ref: '#/components/schemas/Identifier'
+        epoch:
+          $ref: '#/components/schemas/NodeEpoch'
+        accountRef:
+          $ref: '#/components/schemas/Identifier'
+        ownerEpoch:
+          $ref: '#/components/schemas/OwnerEpoch'
+        deadline:
+          type: string
+          format: date-time
+          description: RFC 3339 绝对截止时间。收到时已过期则在本地拒绝。
+        operation:
+          type: string
+          enum: [chat.completions, responses]
+        payload:
+          type: object
+          description: 仅接受经过中控校验且符合 operation 的模型字段，Worker 必须按同一份协议复核。
+      allOf:
+        - if: {properties: {operation: {const: chat.completions}}}
+          then:
+            properties:
+              payload: {$ref: './inference.openapi.yaml#/components/schemas/ChatRequest'}
+        - if: {properties: {operation: {const: responses}}}
+          then:
+            properties:
+              payload: {$ref: './inference.openapi.yaml#/components/schemas/ResponsesRequest'}
+    ExecutionProgress:
+      type: object
+      additionalProperties: false
+      required: [executionId, requestId, nodeId, epoch, accountRef, ownerEpoch, phase]
+      properties:
+        executionId:
+          $ref: '#/components/schemas/Identifier'
+        requestId:
+          $ref: '#/components/schemas/Identifier'
+        nodeId:
+          $ref: '#/components/schemas/Identifier'
+        epoch:
+          $ref: '#/components/schemas/NodeEpoch'
+        accountRef:
+          $ref: '#/components/schemas/Identifier'
+        ownerEpoch:
+          $ref: '#/components/schemas/OwnerEpoch'
+        phase:
+          type: string
+          enum: [before_send, sent, streaming]
+    ExecutionReceipt:
+      type: object
+      additionalProperties: false
+      description: |
+        成功时 actualAccountRef 必须等于 accountRef；未发送或无法核实时填 null。值不一致时中控隔离异常记录。
+        rejected 表示明确拒绝，failed 表示明确失败，cancelled 仅用于已确认取消；无法判断上游结果用 unknown。
+        phase 保留最后可证实的阶段，不能因生成回执而把断流改记为 finished。
+      required: [executionId, requestId, nodeId, epoch, accountRef, actualAccountRef, ownerEpoch, outcome, phase, usage, finishedAt, errorCode]
+      properties:
+        executionId:
+          $ref: '#/components/schemas/Identifier'
+        requestId:
+          $ref: '#/components/schemas/Identifier'
+        nodeId:
+          $ref: '#/components/schemas/Identifier'
+        epoch:
+          $ref: '#/components/schemas/NodeEpoch'
+        accountRef:
+          $ref: '#/components/schemas/Identifier'
+        actualAccountRef:
+          oneOf:
+            - $ref: '#/components/schemas/Identifier'
+            - type: 'null'
+        ownerEpoch:
+          $ref: '#/components/schemas/OwnerEpoch'
+        outcome:
+          type: string
+          enum: [succeeded, rejected, failed, cancelled, unknown]
+        phase:
+          $ref: '#/components/schemas/Phase'
+        usage:
+          oneOf:
+            - $ref: '#/components/schemas/Usage'
+            - type: 'null'
+        finishedAt:
+          type: string
+          format: date-time
+          description: Worker 结束本次处理的时间，不代表上游已结算。
+        errorCode:
+          type: [string, 'null']
+          minLength: 1
+        retryAfterSeconds:
+          type: integer
+          minimum: 0
+      allOf:
+        - if:
+            properties:
+              outcome:
+                const: succeeded
+          then:
+            properties:
+              actualAccountRef:
+                $ref: '#/components/schemas/Identifier'
+              phase:
+                const: finished
+              errorCode:
+                type: 'null'
+        - if: {properties: {outcome: {const: rejected}}}
+          then: {properties: {phase: {const: before_send}, actualAccountRef: {type: 'null'}, usage: {type: 'null'}, errorCode: {type: string}}}
+        - if: {properties: {phase: {const: before_send}}}
+          then: {properties: {actualAccountRef: {type: 'null'}, usage: {type: 'null'}}}
+    Usage:
+      type: object
+      additionalProperties: false
+      description: 数据未知保留 null，不能用 0 代替。积分按上游实际用量记录，不使用余额差额代替。
+      required: [inputTokens, outputTokens, credits]
+      properties:
+        inputTokens:
+          type: [integer, 'null']
+          minimum: 0
+        outputTokens:
+          type: [integer, 'null']
+          minimum: 0
+        credits:
+          type: [string, 'null']
+          pattern: '^(0|[1-9][0-9]*)(\.[0-9]+)?$'
+          description: 非负十进制字符串，不接受浮点数、负数或科学计数法。
+    WorkerError:
+      type: object
+      additionalProperties: false
+      required: [errorCode, phase, message]
+      properties:
+        errorCode:
+          type: string
+          minLength: 1
+          description: 稳定的错误分类；应区分授权失效、额度不足、上游排队、网络失败和账号受限。duplicateExecution 和 executionConflict 的 phase 只描述重复提交本身，不能推断原执行阶段。
+          examples: [authorizationExpired, quotaExhausted, upstreamQueued, networkError, accountRestricted, staleOwner, accountUnavailable, duplicateExecution, executionConflict, outcomeUnknown]
+        phase:
+          $ref: '#/components/schemas/Phase'
+        message:
+          type: string
+          maxLength: 256
+          description: 脱敏摘要，禁止拼接原始上游报文或请求正文。
+        retryAfterSeconds:
+          type: integer
+          minimum: 0
+    AuthorizationRequest:
+      type: object
+      additionalProperties: false
+      required: [authorizationId, nodeId, epoch]
+      dependentRequired:
+        accountRef: [ownerEpoch]
+        ownerEpoch: [accountRef]
+      properties:
+        authorizationId:
+          $ref: '#/components/schemas/Identifier'
+        nodeId:
+          $ref: '#/components/schemas/Identifier'
+        epoch:
+          $ref: '#/components/schemas/NodeEpoch'
+        accountRef:
+          $ref: '#/components/schemas/Identifier'
+          description: 重新授权时提供，首次授权省略。
+        ownerEpoch:
+          $ref: '#/components/schemas/OwnerEpoch'
+    AuthorizationProgress:
+      type: object
+      additionalProperties: false
+      required: [authorizationId, nodeId, status, expiresAt]
+      properties:
+        authorizationId:
+          $ref: '#/components/schemas/Identifier'
+        nodeId:
+          $ref: '#/components/schemas/Identifier'
+        status:
+          type: string
+          enum: [pending, authorized, denied, expired, failed]
+        expiresAt:
+          type: string
+          format: date-time
+        verificationUri:
+          type: string
+          format: uri
+          pattern: '^https://'
+          description: 上游授权页面的短时展示链接，仅限预设可信域名；不得包含凭据。
+        accountRef:
+          $ref: '#/components/schemas/Identifier'
+          description: 授权成功后返回不透明账号引用。
+        errorCode:
+          type: string
+          minLength: 1
+      allOf:
+        - if:
+            properties:
+              status:
+                const: pending
+          then:
+            required: [verificationUri]
+          else:
+            properties:
+              verificationUri: false
+        - if:
+            properties:
+              status:
+                const: authorized
+          then:
+            required: [accountRef]
+          else:
+            properties:
+              accountRef: false

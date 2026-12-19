@@ -1,0 +1,18 @@
+{
+  "executionId": "exec-001",
+  "requestId": "req-001",
+  "nodeId": "worker-a",
+  "epoch": 2,
+  "accountRef": "acct-a",
+  "actualAccountRef": "acct-a",
+  "ownerEpoch": 3,
+  "outcome": "succeeded",
+  "phase": "finished",
+  "usage": {
+    "inputTokens": 27,
+    "outputTokens": 0,
+    "credits": null
+  },
+  "finishedAt": "2030-01-01T00:00:40Z",
+  "errorCode": null
+}

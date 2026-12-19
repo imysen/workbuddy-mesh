@@ -1,0 +1,260 @@
+// @vitest-environment jsdom
+import {afterEach, beforeEach, describe, it, expect, vi} from 'vitest';
+import {act, render, fireEvent, screen, cleanup, within} from '@testing-library/react';
+import {AddAccountDialog} from './components/AddAccountDialog';
+import Accounts from './views/Accounts';
+import Nodes from './views/Nodes';
+import PolicyPage from './views/Policy';
+import Keys from './views/Keys';
+import {ApiError, center, type MeshNode} from './api/center';
+import type {Authorization, AccountRow, Policy, Execution, Overview} from './api/contracts';
+import {evidenceBlocked, resultOf, settledCost} from './labels';
+import QRCode from 'qrcode';
+const node = {nodeId: 'node-1', name: '测试节点', wireGuardIp: '10.0.0.1', state: 'online'} as MeshNode;
+const qr = 'data:image/png;base64,VGVTdA==';
+function task(id: string, seconds = 60): Authorization {
+  return {
+    authorizationId: id,
+    nodeId: node.nodeId,
+    expiresAt: new Date(Date.now() + seconds * 1000).toISOString(),
+    status: 'pending',
+    verificationUri: `https://www.workbuddy.cn/login?state=${id}`,
+  };
+}
+beforeEach(() => {
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  vi.stubGlobal('matchMedia', () => ({
+    matches: false,
+    addListener() {},
+    removeListener() {},
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  vi.spyOn(center, 'cancelAuthorization').mockResolvedValue(undefined);
+  vi.spyOn(QRCode, 'toDataURL').mockResolvedValue(qr as never);
+});
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  localStorage.clear();
+  history.replaceState(null, '', '/');
+});
+const button = (name: string) => screen.getByRole('button', {name});
+const click = async (name: string) =>
+  act(async () => {
+    fireEvent.click(button(name));
+  });
+const advance = async (ms: number) =>
+  act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+describe('国内扫码授权', () => {
+  beforeEach(() =>
+    vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date']}),
+  );
+  async function begin() {
+    const ui = render(<AddAccountDialog close={() => {}} nodes={[node]} />);
+    await click('获取登录二维码');
+    return ui;
+  }
+  it('只提供扫码，二维码本地生成，成功后结束查询并移除二维码', async () => {
+    const update = vi.fn();
+    window.addEventListener('mesh:updated', update, {once: true});
+    vi.spyOn(center, 'authorize').mockResolvedValue(task('one'));
+    const poll = vi
+      .spyOn(center, 'progress')
+      .mockResolvedValue({...task('one'), status: 'authorized', accountRef: 'a'});
+    await begin();
+    expect(document.querySelector('input')).toBeNull();
+    expect(screen.getByRole('img').getAttribute('src')).toBe(qr);
+    expect(document.body.innerHTML).not.toContain('state=one');
+    await advance(10000);
+    expect(poll).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('img')).toBeNull();
+    expect(screen.getByText('授权完成')).toBeTruthy();
+  });
+  it.each([
+    'https://invalid.example/login?state=bad',
+    'https://www.workbuddy.cn/login?state=a&state=b',
+    'https://copilot.tencent.com/login?state=x&token=unsafe',
+  ])('拒绝非预期的登录地址 %s', async (verificationUri) => {
+    vi.spyOn(center, 'authorize').mockResolvedValue({...task('bad'), status: 'pending', verificationUri});
+    await begin();
+    expect(screen.getByRole('alert').textContent).toContain('登录地址无效');
+    expect(center.cancelAuthorization).toHaveBeenCalledWith('bad');
+    expect(QRCode.toDataURL).not.toHaveBeenCalled();
+  });
+  it('刷新后忽略迟到回复，过期后撤销新任务', async () => {
+    vi.spyOn(center, 'authorize')
+      .mockResolvedValueOnce(task('old'))
+      .mockImplementationOnce(async () => task('new', 2));
+    let resolve!: (a: Authorization) => void;
+    vi.spyOn(center, 'progress').mockImplementation(
+      () =>
+        new Promise((r) => {
+          resolve = r;
+        }),
+    );
+    await begin();
+    await advance(3500);
+    await click('刷新二维码');
+    expect(center.cancelAuthorization).toHaveBeenCalledWith('old');
+    await act(async () => resolve({...task('old'), status: 'authorized', accountRef: 'old'}));
+    expect(screen.queryByText('授权完成')).toBeNull();
+    await advance(2200);
+    expect(screen.getByText('二维码已过期')).toBeTruthy();
+    expect(screen.queryByRole('img')).toBeNull();
+    expect(center.cancelAuthorization).toHaveBeenCalledWith('new');
+  });
+  it('关闭时尚未返回的任务到达后也会撤销', async () => {
+    let resolve!: (a: Authorization) => void;
+    vi.spyOn(center, 'authorize').mockImplementation(
+      () =>
+        new Promise((r) => {
+          resolve = r;
+        }),
+    );
+    const ui = await begin();
+    ui.unmount();
+    await act(async () => resolve(task('late')));
+    expect(center.cancelAuthorization).toHaveBeenCalledWith('late');
+    expect(QRCode.toDataURL).not.toHaveBeenCalled();
+  });
+});
+it('并发更新不覆盖本地草稿，明确点击后读取新版本', async () => {
+  vi.spyOn(center,'releases').mockResolvedValue({centerVersion:'dev',autoEnroll:false,settings:{manifestUrl:''},releases:[]});
+  const original: Policy = {
+    version: 1,
+    strategy: 'earliest_expiry',
+    stickySeconds: 100,
+    snapshotTtlSeconds: 60,
+    quotaTtlSeconds: 600,
+  };
+  vi.spyOn(center, 'policy')
+    .mockResolvedValueOnce(original)
+    .mockResolvedValue({...original, version: 2});
+  vi.spyOn(center, 'updatePolicy').mockRejectedValue(new ApiError(409, 'conflict', 'conflict'));
+  render(<PolicyPage />);
+  const field = (await screen.findByLabelText('会话保持时间')) as HTMLInputElement;
+  fireEvent.change(field, {target: {value: '831'}});
+  await click('保存策略');
+  expect(screen.getByRole('alert').textContent).toContain('策略已被其他会话修改');
+  expect(field.value).toBe('831');
+  expect(button('保存策略').hasAttribute('disabled')).toBe(true);
+  await click('读取最新策略');
+  expect(screen.getByText('版本 2')).toBeTruthy();
+  expect(field.value).toBe('100');
+});
+it('回执冲突或结果未知不允许补录费用', () => {
+  const row = {settlement: 'pending', receipt: {outcome: 'succeeded'}, conflict: true} as Execution;
+  expect(resultOf(row)).toBe('回执冲突');
+  expect(settledCost(row)).toBeNull();
+  expect(evidenceBlocked(row)).toContain('冲突');
+  row.conflict = false;
+  row.receipt!.outcome = 'unknown';
+  expect(evidenceBlocked(row)).toContain('未知');
+});
+it('密钥仅创建成功时展示一次，关闭后仅显示前缀', async () => {
+  const key = {keyId: 'k', name: 'app', models: ['m'], prefix: 'display', isRevoked: false};
+  vi.spyOn(center, 'keys').mockResolvedValueOnce([]).mockResolvedValue([key]);
+  vi.spyOn(center, 'overview').mockResolvedValue({models: ['m']} as Overview);
+  vi.spyOn(center, 'createKey').mockResolvedValue({key, secret: 'mock-private'});
+  render(<Keys />);
+  await screen.findByText('暂无密钥');
+  await click('创建密钥');
+  fireEvent.change(screen.getByLabelText('密钥名称'), {target: {value: 'app'}});
+  fireEvent.click(screen.getByRole('checkbox'));
+  await click('确认签发');
+  expect(screen.getByText('mock-private')).toBeTruthy();
+  await click('我已保存');
+  expect(document.body.innerHTML).not.toContain('mock-private');
+  expect(screen.getByText('display…')).toBeTruthy();
+});
+it('积分保留完整精度，未知排最后，备注修改后可搜索并按状态过滤', async () => {
+  const asset = (accountRef: string, availableCredits: string | null) =>
+    ({
+      account: {accountRef, models: ['demo'], capacity: 1, inFlight: 0, state: 'ready'},
+      nodeId: node.nodeId,
+      label: '',
+      isEnabled: true,
+      availability: 'ready',
+      availableCredits,
+    }) as AccountRow;
+  const list = [
+    asset('unknown', null),
+    asset('one', '1.000000000000000001'),
+    asset('two', '1.000000000000000002'),
+  ];
+  localStorage.setItem('mesh.accounts.sort', 'desc');
+  vi.spyOn(center, 'nodes').mockResolvedValue([node]);
+  vi.spyOn(center, 'accounts').mockImplementation(async () => list.map((a) => ({...a})));
+  vi.spyOn(center, 'packages').mockResolvedValue([]);
+  vi.spyOn(center, 'labelAccount').mockImplementation(async (ref, label) => {
+    list.find((a) => a.account.accountRef === ref)!.label = label;
+  });
+  render(<Accounts />);
+  const table = within(await screen.findByRole('table'));
+  const refs = () => table.getAllByTitle(/^(one|two|unknown)$/).map((x) => x.title);
+  expect(refs()).toEqual(['two', 'one', 'unknown']);
+  await click('降序');
+  expect(refs()).toEqual(['one', 'two', 'unknown']);
+  fireEvent.click(table.getByTitle('one'));
+  fireEvent.change(screen.getByLabelText('账号备注'), {target: {value: '测试备注'}});
+  await click('保存备注');
+  await click('关闭对话框');
+  expect(center.labelAccount).toHaveBeenCalledWith('one', '测试备注');
+  fireEvent.change(screen.getByRole('searchbox'), {target: {value: '测试备注'}});
+  expect(refs()).toEqual(['one']);
+  await click('已停用 0');
+  expect(screen.getByText('没有匹配的账号')).toBeTruthy();
+});
+
+it('授权、节点与积分异常分色，待核验展示复核时间', async () => {
+  const cases = [
+    ['auth_pending','授权待核验','waiting'], ['auth_review','授权需人工确认','review'],
+    ['revoked','凭据已撤销','critical'], ['exhausted','积分耗尽','neutral'],
+    ['clock_skew','节点时间异常','node'], ['ready','可用','good'],
+  ] as const;
+  vi.spyOn(center,'nodes').mockResolvedValue([node]);
+  vi.spyOn(center,'packages').mockResolvedValue([]);
+  vi.spyOn(center,'accounts').mockResolvedValue(cases.map(([availability]) => ({
+    account: {accountRef:availability, models:['demo'], capacity:1, inFlight:0, state:'ready',
+      reviewAt:availability==='auth_pending' ? '2026-12-19T04:00:00Z' : undefined},
+    nodeId:node.nodeId,label:'',isEnabled:true,availability,availableCredits:null,
+  }) as AccountRow));
+  render(<Accounts />);
+  await screen.findByText('凭据已撤销');
+  for (const [, text, tone] of cases) {
+    const badge = within(screen.getByRole('table')).getByText(text);
+    expect(badge.classList.contains(tone)).toBe(true);
+    expect(badge.closest('tr')?.classList.contains(tone)).toBe(true);
+  }
+  expect(screen.getByText(/^复核 /)).toBeTruthy();
+});
+
+it('回滚中控后，兼容的高版本节点保持在线，回退须明确确认', async () => {
+  const newer = {...node, isEnabled:true, protocol:1, version:'v1.2.0', targetVersion:'v1.0.0',
+    targetRelease:'c1.0.1-w1.0.0', updateState:'ahead' as const,
+    ssh:{user:'root',port:22,hostKeySha256:'test',enabled:true,keyAvailable:true}};
+  vi.spyOn(center,'nodes').mockResolvedValue([newer]);
+  const upgrade = vi.spyOn(center,'upgrade').mockResolvedValue({version:'v1.0.0'});
+  render(<Nodes />);
+  expect(await screen.findByText('高于推荐版 · 兼容')).toBeTruthy();
+  await click('管理 测试节点');
+  expect(button('安装推荐版本').hasAttribute('disabled')).toBe(true);
+  fireEvent.click(screen.getByLabelText('确认回退至推荐版'));
+  expect(button('安装推荐版本').hasAttribute('disabled')).toBe(false);
+  fireEvent.change(screen.getByPlaceholderText('中控密码'),{target:{value:'example'}});
+  await click('安装推荐版本');
+  expect(upgrade).toHaveBeenCalledWith('node-1','example',true,'c1.0.1-w1.0.0');
+});

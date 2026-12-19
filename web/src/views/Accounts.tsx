@@ -1,0 +1,681 @@
+import {useEffect, useState} from 'react';
+import {center} from '@/api/center';
+import type {AccountRow} from '@/api/contracts';
+import {amount, hashParam, timestamp} from '@/utils';
+import {accountState, healthClass, healthTone, healthAdvice} from '@/labels';
+import {AddAccountDialog} from '@/components/AddAccountDialog';
+import {Fields, Notice, pushToast, Sheet, useAction, useResource} from '@/components/shared';
+
+const groups = ['全部', '可用', '需处理', '等待中', '已停用'] as const;
+
+function bucket(a: AccountRow) {
+  return !a.isEnabled || a.availability === 'disabled'
+    ? 4
+    : a.availability === 'ready'
+      ? 1
+      : ['busy', 'queued', 'draining', 'auth_pending', 'unknown_quota'].includes(a.availability)
+        ? 3
+        : 2;
+}
+
+const units = (v: string) => {
+  const [whole, part = ''] = v.split('.');
+  return BigInt(whole + part.padEnd(18, '0'));
+};
+
+function compare(a: AccountRow, b: AccountRow, order: string, asc: boolean) {
+  if (order === 'default') return 0;
+  const byTime = order === 'expiry';
+  const x = byTime ? a.nextExpiry : a.availableCredits;
+  const y = byTime ? b.nextExpiry : b.availableCredits;
+  if (x == null || y == null) return Number(x == null) - Number(y == null);
+  return (byTime ? Date.parse(x) - Date.parse(y) : Number(units(x) - units(y))) * (asc ? 1 : -1);
+}
+
+function getSort() {
+  try {
+    return localStorage.getItem('mesh.accounts.sort') ?? 'default';
+  } catch {
+    return 'default';
+  }
+}
+
+export function expiryInfo(date: string | null) {
+  const days = date ? Math.max(0, (Date.parse(date) - Date.now()) / 86400000) : 0;
+  return {
+    days,
+    text: !date
+      ? '到期未知'
+      : days > 1
+        ? days.toFixed(1) + ' 天'
+        : days
+          ? (days * 24).toFixed(1) + ' 小时'
+          : '已到期',
+    cls: !date ? '' : days > 7 ? 'ok' : days > 1 ? 'warn' : 'bad',
+    dotColor: !date ? 'var(--ink-3)' : days > 7 ? 'var(--ok)' : days > 1 ? 'var(--warn)' : 'var(--bad)',
+    width: Math.min(100, (days * 100) / 60) + '%',
+  };
+}
+
+export default function Accounts() {
+  const source = useResource(async () => {
+    const [nodes, list, overview] = await Promise.all([
+      center.nodes(),
+      center.accounts(),
+      center.overview().catch(() => undefined),
+    ]);
+    return {nodes, list, overview};
+  });
+  const {data, loading, error, refresh} = source;
+
+  const [node, setNode] = useState(hashParam('node'));
+  const [q, search] = useState(hashParam('account') || hashParam('model'));
+  const [status, filter] = useState(0);
+  const [expFolded, setExpFolded] = useState(false);
+  const [order, sort] = useState(() =>
+    ['asc', 'desc'].includes(getSort())
+      ? 'credits'
+      : getSort().startsWith('expiry')
+        ? 'expiry'
+        : 'default',
+  );
+  const [asc, ascending] = useState(() => !['desc', 'expiry-desc'].includes(getSort()));
+  const [size, resize] = useState(20);
+  const [page, go] = useState(0);
+  const [dialog, open] = useState<'qr' | 'details' | 'toggle' | ''>(hashParam('authorize') ? 'qr' : '');
+  const [selected, select] = useState<AccountRow>();
+  const [initial, init] = useState(hashParam('authorize') === '1' ? '' : hashParam('authorize'));
+
+  const close = () => {
+    open('');
+    select(undefined);
+    init('');
+    if (hashParam('authorize')) history.replaceState(null, '', '#accounts');
+  };
+
+  const add = () => {
+    select(undefined);
+    init(node);
+    open('qr');
+  };
+
+  useEffect(() => {
+    go(0);
+  }, [q, status, node, size, order, asc]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        'mesh.accounts.sort',
+        order === 'credits'
+          ? asc
+            ? 'asc'
+            : 'desc'
+          : order === 'expiry' && !asc
+            ? 'expiry-desc'
+            : order,
+      );
+    } catch {
+      /* optional */
+    }
+  }, [order, asc]);
+
+  const nodes = data?.nodes ?? [];
+  const allAccounts = data?.list ?? [];
+  const overview = data?.overview;
+  const nodeName = (id: string) => nodes.find((n) => n.nodeId === id)?.name ?? id;
+
+  const pool = allAccounts.filter(
+    (a) =>
+      (!node || node === a.nodeId) &&
+      [a.account.accountRef, a.label, nodeName(a.nodeId), ...a.account.models].some((x) =>
+        x.toLowerCase().includes(q.trim().toLowerCase()),
+      ),
+  );
+  const rows = pool
+    .filter((a) => !status || bucket(a) === status)
+    .sort((a, b) => compare(a, b, order, asc));
+  const counts = groups.map((_, i) => (i ? pool.filter((a) => bucket(a) === i).length : pool.length));
+  const index = Math.max(0, Math.min(page, Math.ceil(rows.length / size) - 1));
+  const batch = rows.slice(index * size, (index + 1) * size);
+
+  const edit = (a: AccountRow, type: typeof dialog) => {
+    select(a);
+    init(a.nodeId);
+    open(type);
+  };
+
+  const readyCount = overview?.readyAccounts ?? allAccounts.filter((a) => a.availability === 'ready').length;
+  const disabledCount = allAccounts.filter((a) => !a.isEnabled || a.availability === 'disabled').length;
+  const attentionCount = allAccounts.length - readyCount - disabledCount;
+  const onlineNodes = overview?.onlineNodes ?? nodes.filter((n) => n.state === 'online').length;
+  const expiringRows = allAccounts
+    .filter((a) => a.nextExpiry && a.isEnabled)
+    .sort((a, b) => Date.parse(a.nextExpiry!) - Date.parse(b.nextExpiry!));
+  const expiringSoon = expiringRows.filter((a) => {
+    const t = Date.parse(a.nextExpiry!);
+    return t > Date.now() && t < Date.now() + 7 * 86400000;
+  }).length;
+
+  return (
+    <div aria-busy={loading}>
+      <Notice error={error} loading={loading && !data} refresh={refresh} />
+
+      {data && (
+        <>
+          {/* 顶部统计条（workbuddy2api-panel 经典观测条） */}
+          <div className="stats">
+            <div className="stat">
+              <div className="v">{allAccounts.length}</div>
+              <div className="k">账号总数</div>
+            </div>
+            <div className="stat good">
+              <div className="v">{readyCount}</div>
+              <div className="k">可用</div>
+            </div>
+            <div className={attentionCount > 0 ? 'stat warn' : 'stat'}>
+              <div className="v">{attentionCount}</div>
+              <div className="k">等待 / 需处理</div>
+            </div>
+            <div className={disabledCount > 0 ? 'stat bad' : 'stat'}>
+              <div className="v">{disabledCount}</div>
+              <div className="k">已停用</div>
+            </div>
+            <div className={expiringSoon > 0 ? 'stat warn' : 'stat'}>
+              <div className="v">{expiringSoon}</div>
+              <div className="k">7 天内到期</div>
+            </div>
+            <div className="stat">
+              <div className="v" title={overview ? amount(overview.knownCredits) : undefined}>
+                {overview ? amount(overview.knownCredits) : '—'}
+              </div>
+              <div className="k">
+                积分余额
+                {overview?.unknownBalances ? `（${overview.unknownBalances} 未知）` : ''}
+              </div>
+            </div>
+            <a className="stat accent" href="#nodes">
+              <div className="v">
+                {onlineNodes} / {nodes.length}
+              </div>
+              <div className="k">在线节点</div>
+            </a>
+          </div>
+
+          {/* 积分到期提醒 */}
+          <div className={expFolded ? 'box collapsed' : 'box'}>
+            <header>
+              <h3>
+                积分到期提醒
+                <span className="hint">按账号最近到期批次排序，中控默认优先消耗临期积分</span>
+              </h3>
+              <span className="grow" />
+              <span className="note">
+                {expiringSoon > 0 ? `${expiringSoon} 个账号 7 天内到期` : `${expiringRows.length} 个账号有到期记录`}
+              </span>
+              <button
+                type="button"
+                className="xs"
+                aria-expanded={!expFolded}
+                onClick={() => setExpFolded((v) => !v)}
+              >
+                {expFolded ? '展开' : '收起'}
+              </button>
+            </header>
+            <div className="pad">
+              {expiringRows.length ? (
+                expiringRows.slice(0, 8).map((a) => {
+                  const info = expiryInfo(a.nextExpiry);
+                  return (
+                    <div className="exp-row" key={a.account.accountRef}>
+                      <span className="exp-dot" style={{background: info.dotColor}} />
+                      <button
+                        type="button"
+                        className="who-btn exp-nm"
+                        onClick={() => edit(a, 'details')}
+                      >
+                        {a.label || a.account.accountRef}
+                      </button>
+                      <div className="exp-main">
+                        节点 <b>{nodeName(a.nodeId)}</b> · 距最近批次到期 <b>{info.text}</b>（
+                        {timestamp(a.nextExpiry)}） · 当前余额 <b>{amount(a.availableCredits)}</b> 积分
+                      </div>
+                    </div>
+                  );
+                })
+              ) : (
+                <div className="hint" style={{marginTop: 0}}>
+                  暂无账号积分到期快照，节点完成积分同步后将在此展示。
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* 账号池主面板 */}
+          <div className="box">
+            <header>
+              <h3>账号池</h3>
+              <span className="grow" />
+              <span className="note">共 {rows.length} 条</span>
+              <select
+                className="xs"
+                aria-label="按归属节点筛选"
+                value={node}
+                onChange={(e) => setNode(e.target.value)}
+              >
+                <option value="">全部节点</option>
+                {nodes.map((n) => (
+                  <option key={n.nodeId} value={n.nodeId}>
+                    {n.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="xs"
+                disabled={loading}
+                onClick={() => refresh()}
+              >
+                刷新快照
+              </button>
+              <button type="button" className="xs primary" onClick={add}>
+                添加账号
+              </button>
+            </header>
+
+            <div className="health-key" aria-label="状态颜色说明">
+              <span className="tag health good">可调度</span>
+              <span className="tag health waiting">等待或限流</span>
+              <span className="tag health review">需核查</span>
+              <span className="tag health critical">授权或账号受限</span>
+              <span className="tag health node">节点异常</span>
+              <span className="tag health neutral">停用或无积分</span>
+            </div>
+            <div className="fbar">
+              <input
+                type="search"
+                aria-label="搜索账号"
+                value={q}
+                onChange={(e) => search(e.target.value)}
+                placeholder="搜索账号 / 节点 / 模型 / 备注"
+              />
+              <span className="chips">
+                {groups.map((g, i) => (
+                  <button
+                    key={g}
+                    type="button"
+                    className={i === status ? 'xs chip on' : 'xs chip'}
+                    aria-pressed={i === status}
+                    aria-label={g + ' ' + counts[i]}
+                    onClick={() => filter(i)}
+                  >
+                    {g}
+                    <span className="cnt">{counts[i]}</span>
+                  </button>
+                ))}
+              </span>
+              <span className="grow" />
+              <select
+                aria-label="账号排序"
+                value={order}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  sort(v);
+                  ascending(v !== 'credits');
+                }}
+              >
+                <option value="default">默认顺序</option>
+                <option value="credits">按积分余额</option>
+                <option value="expiry">按积分到期</option>
+              </select>
+              {order !== 'default' && (
+                <button type="button" className="xs" onClick={() => ascending(!asc)}>
+                  {asc ? '升序' : '降序'}
+                </button>
+              )}
+              <select
+                aria-label="每页条数"
+                value={String(size)}
+                onChange={(e) => resize(Number(e.target.value))}
+              >
+                {[10, 20, 50, 100].map((n) => (
+                  <option key={n} value={String(n)}>
+                    {n} 条
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {batch.length ? (
+              <div className="tbl-wrap">
+                <table className="acc">
+                  <thead>
+                    <tr>
+                      <th className="mark" aria-hidden="true" />
+                      <th>账号</th>
+                      <th>归属节点</th>
+                      <th>状态</th>
+                      <th>积分</th>
+                      <th>在途</th>
+                      <th>积分到期</th>
+                      <th className="c-acts">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {batch.map((a) => {
+                      const info = expiryInfo(a.nextExpiry);
+                      const blocked =
+                        !a.isEnabled || a.availability === 'removing' || a.account.state === 'restricted' ||
+                        nodes.find((n) => n.nodeId === a.nodeId)?.state !== 'online';
+                      const toggleBlocked =
+                        !a.isEnabled &&
+                        (a.availability === 'removing' || a.account.state === 'restricted');
+                      return (
+                        <tr key={a.account.accountRef} className={'health-row ' + healthTone(a.availability)}>
+                          <td className="mark">
+                            <i />
+                          </td>
+                          <td className="who">
+                            <button
+                              type="button"
+                              className="who-btn"
+                              title={a.account.accountRef}
+                              onClick={() => edit(a, 'details')}
+                            >
+                              <div className="nm">
+                                {a.label || a.account.accountRef}
+                                <span className="realm-tag">国内版</span>
+                              </div>
+                              <div className="id">
+                                {a.label ? a.account.accountRef : `${a.account.models.length} 个模型`}
+                              </div>
+                            </button>
+                          </td>
+                          <td data-l="节点">{nodeName(a.nodeId)}</td>
+                          <td data-l="状态">
+                            <span className={healthClass(a.availability)}>{accountState[a.availability]}</span>
+                            {a.account.reviewAt && <div className="sub">复核 {timestamp(a.account.reviewAt).slice(5)}</div>}
+                            {a.account.modelLimits && <div><span className="tag health waiting">部分模型限流</span></div>}
+                          </td>
+                          <td className="cred" data-l="积分">
+                            <div className="n">{amount(a.availableCredits)}</div>
+                            <div className="hint" style={{marginTop: 2}}>
+                              {a.account.quotaObservedAt
+                                ? timestamp(a.account.quotaObservedAt).slice(5)
+                                : '未同步'}
+                            </div>
+                          </td>
+                          <td className="num" data-l="在途">
+                            {a.account.inFlight} / {a.account.capacity}
+                          </td>
+                          <td data-l="到期">
+                            <div className="num" style={{fontSize: 12.5}}>
+                              {info.text}
+                            </div>
+                            {a.nextExpiry && (
+                              <div className="bar" title={timestamp(a.nextExpiry)}>
+                                <i className={info.cls} style={{width: info.width}} />
+                              </div>
+                            )}
+                          </td>
+                          <td className="c-acts">
+                            <div className="acts">
+                              <button
+                                type="button"
+                                className="xs"
+                                onClick={() => edit(a, 'details')}
+                              >
+                                详情
+                              </button>
+                              <button
+                                type="button"
+                                className="xs"
+                                disabled={blocked}
+                                title={blocked ? '请先检查账号限制和归属节点' : '重新扫码授权'}
+                                onClick={() => edit(a, 'qr')}
+                              >
+                                重授
+                              </button>
+                              <button
+                                type="button"
+                                className={a.isEnabled ? 'xs danger' : 'xs'}
+                                disabled={toggleBlocked}
+                                onClick={() => edit(a, 'toggle')}
+                              >
+                                {a.isEnabled ? '停用' : '启用'}
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            ) : allAccounts.length === 0 ? (
+              <div className="empty">
+                <div className="big">暂无账号</div>
+                <div className="sub">
+                  {nodes.some((n) => n.state === 'online')
+                    ? '点击「添加账号」，扫码登录国内版 WorkBuddy。'
+                    : '请先在节点管理中上线一台 Worker 节点，再扫码添加账号。'}
+                </div>
+                <button type="button" className="primary" onClick={add}>
+                  添加账号
+                </button>
+              </div>
+            ) : (
+              <div className="empty">
+                <div className="big">没有匹配的账号</div>
+                <div className="sub">试试切换节点、状态或清空关键词。</div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    filter(0);
+                    search('');
+                    setNode('');
+                  }}
+                >
+                  清除筛选
+                </button>
+              </div>
+            )}
+
+            {rows.length > size && (
+              <div className="pager">
+                <span>
+                  共 {rows.length} 条 · 第 {index + 1} / {Math.ceil(rows.length / size)} 页
+                </span>
+                <div className="acts">
+                  <button
+                    type="button"
+                    className="xs"
+                    disabled={!index}
+                    onClick={() => go(index - 1)}
+                  >
+                    上一页
+                  </button>
+                  <button
+                    type="button"
+                    className="xs"
+                    disabled={(index + 1) * size >= rows.length}
+                    onClick={() => go(index + 1)}
+                  >
+                    下一页
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </>
+      )}
+
+      {dialog === 'qr' && (data || !loading) && (
+        <AddAccountDialog
+          nodes={data?.nodes}
+          accountRef={selected?.account.accountRef}
+          initialNode={initial}
+          close={close}
+        />
+      )}
+      {selected && dialog === 'details' && (
+        <Details a={selected} node={nodeName(selected.nodeId)} close={close} refresh={refresh} />
+      )}
+      {selected && dialog === 'toggle' && (
+        <Toggle a={selected} close={close} refresh={refresh} />
+      )}
+    </div>
+  );
+}
+
+interface Selection {
+  a: AccountRow;
+  close: () => void;
+  refresh: () => Promise<void>;
+}
+
+function Details({a, node, close, refresh}: Selection & {node: string}) {
+  const [value, set] = useState(a.label);
+  const [saved, mark] = useState(a.label);
+  const [removing, setRemoving] = useState(false);
+  const packages = useResource(() => center.packages(a.account.accountRef), 0);
+  const action = useAction();
+
+  return (
+    <Sheet title="账号详情" description={a.account.accountRef} busy={action.busy} close={close}>
+      <form
+        className="inline"
+        style={{alignItems: 'flex-end'}}
+        onSubmit={(e) => {
+          e.preventDefault();
+          void action.run(async () => {
+            await center.labelAccount(a.account.accountRef, value.trim());
+            mark(value.trim());
+            pushToast('备注已保存', 'ok');
+            await refresh();
+          });
+        }}
+      >
+        <label className="fld" style={{flex: 1, marginBottom: 0}}>
+          <span className="lb">账号备注</span>
+          <input
+            value={value}
+            maxLength={48}
+            onChange={(e) => set(e.target.value)}
+            disabled={action.busy}
+            placeholder="添加备注，便于区分账号"
+          />
+        </label>
+        <button
+          type="submit"
+          className="primary"
+          disabled={action.busy || saved === value.trim()}
+        >
+          保存备注
+        </button>
+      </form>
+
+      <Notice error={action.error} />
+
+      <Fields
+        rows={[
+          ['归属节点', node],
+          ['状态', <span className={healthClass(a.availability)}>{accountState[a.availability]}</span>],
+          ['处理建议', healthAdvice[a.availability] ?? '—'],
+          ...(a.account.reviewAt ? [['复核时间', timestamp(a.account.reviewAt)] as [string,string]] : []),
+          ...Object.entries(a.account.modelLimits ?? {}).map(([m, until]): [string,string] => ['模型限流', m + ' · 至 ' + timestamp(until)]),
+          ['积分余额', amount(a.availableCredits)],
+          ['在途请求', `${a.account.inFlight} / ${a.account.capacity}`],
+          ['积分更新时间', timestamp(a.account.quotaObservedAt)],
+          ['节点快照', timestamp(a.generatedAt)],
+          ['可用模型', a.account.models.join('、') || '暂无'],
+        ]}
+      />
+
+      {!a.isEnabled && (!removing ? <button className="danger" onClick={() => setRemoving(true)}>移除账号</button> :
+        <form onSubmit={event => {
+          event.preventDefault();
+          const input = event.currentTarget.elements.namedItem('password') as HTMLInputElement;
+          const password = input.value; input.value = '';
+          void action.run(async () => {
+            await center.removeAccount(a.account.accountRef, a.account.ownerEpoch, password);
+            pushToast('节点已清除凭据，账号已移除', 'ok'); close(); await refresh();
+          });
+        }}>
+          <p>将清除该账号在节点上的凭据并解除绑定，保留历史账单。节点未确认时只能重试移除。</p>
+          <label className="fld">中控密码<input name="password" type="password" required autoComplete="current-password" /></label>
+          <div className="acts"><button type="button" disabled={action.busy} onClick={() => setRemoving(false)}>取消</button><button className="danger" disabled={action.busy}>确认移除账号</button></div>
+        </form>)}
+
+
+      <div>
+        <div style={{fontSize: 13, fontWeight: 600, marginBottom: 8}}>积分批次</div>
+        <Notice {...packages} />
+        {packages.data === null ? (
+          <div className="hint" style={{marginTop: 0}}>
+            积分未知，暂无可核实的额度快照。
+          </div>
+        ) : packages.data?.length === 0 ? (
+          <div className="hint" style={{marginTop: 0}}>
+            暂无积分批次
+          </div>
+        ) : (
+          <div className="pkg-list">
+            {packages.data?.map((p) => (
+              <div className="pkg-item" key={p.packageRef}>
+                <div>
+                  <div>{p.packageRef}</div>
+                  <div className="sub">到期：{timestamp(p.expiresAt)}</div>
+                </div>
+                <b>{amount(p.remainingCredits)} 积分</b>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </Sheet>
+  );
+}
+
+function Toggle({a, close, refresh}: Selection) {
+  const action = useAction();
+  const title = a.isEnabled ? '停用账号' : '启用账号';
+  return (
+    <Sheet
+      title={title}
+      description={a.label || a.account.accountRef}
+      size="sm"
+      close={close}
+      busy={action.busy}
+      footer={
+        <>
+          <button type="button" disabled={action.busy} onClick={close}>
+            取消
+          </button>
+          <button
+            type="button"
+            className={a.isEnabled ? 'danger' : 'primary'}
+            disabled={action.busy}
+            onClick={() =>
+              action.run(async () => {
+                await center.setAccountEnabled(a.account.accountRef, !a.isEnabled);
+                pushToast(a.isEnabled ? '账号已停用' : '账号已启用', 'ok');
+                close();
+                await refresh();
+              })
+            }
+          >
+            {title}
+          </button>
+        </>
+      }
+    >
+      <p style={{fontSize: 13, color: 'var(--ink-2)'}}>
+        {a.isEnabled
+          ? '立即停止新调度，节点下次续租时会停止维护。移除凭据请在停用后打开账号详情。'
+          : '启用不会解除授权异常。若凭据失效，请启用后重新扫码。'}
+      </p>
+      <Notice error={action.error} />
+    </Sheet>
+  );
+}

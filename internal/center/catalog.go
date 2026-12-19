@@ -1,0 +1,136 @@
+package center
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"slices"
+	"time"
+	p "workbuddymesh/internal/protocol"
+)
+
+type catalogView struct {
+	Models    []string   `json:"models"`
+	Source    string     `json:"source"`
+	Partial   bool       `json:"partial"`
+	Cached    bool       `json:"cached"`
+	Attempts  int        `json:"attempts"`
+	UpdatedAt *time.Time `json:"updatedAt"`
+	Stopped   bool       `json:"stopped"`
+}
+
+func (s *server) refreshModels(w http.ResponseWriter, r *http.Request) {
+	out, err := s.catalog(r.Context(), r.Method == http.MethodPost, s.probeCatalog)
+	if err != nil {
+		report(w, err)
+		return
+	}
+	respond(w, 200, out)
+}
+
+type modelProbe func(context.Context, accountView) (p.CatalogResult, bool)
+
+// One cache for the domestic model page. Inference continues to rely on per-account snapshots.
+func (s *server) catalog(ctx context.Context, force bool, probe modelProbe) (catalogView, error) {
+	s.modelRefresh.Lock()
+	defer s.modelRefresh.Unlock()
+	if ctx.Err() != nil {
+		return catalogView{}, ctx.Err()
+	}
+	ttl := 5 * time.Minute
+	if s.catalogCache.Source != "upstream" || s.catalogCache.Partial {
+		ttl = time.Minute
+	}
+	if (!force && time.Since(s.catalogAttempt) < ttl) || (force && time.Since(s.lastManual) < 30*time.Second) || (s.catalogCache.Stopped && time.Since(s.catalogAttempt) < time.Minute) {
+		view := s.catalogCache
+		view.Cached = true
+		view.Attempts = 0
+		return view, nil
+	}
+	pol, err := readPolicy(s.db)
+	if err != nil {
+		return catalogView{}, err
+	}
+	now := time.Now().UTC()
+	rows, err := s.inventory(s.db, pol, now, "")
+	if err != nil {
+		return catalogView{}, err
+	}
+	candidates := []accountView{}
+	for _, a := range rows {
+		expiry := a.Account.CredentialExpiresAt
+		if (a.Availability == "ready" || a.Availability == "unknown_quota") && expiry != nil && expiry.After(now.Add(45*time.Second)) {
+			candidates = append(candidates, a)
+		}
+	}
+	slices.SortStableFunc(candidates, func(a, b accountView) int {
+		return b.Account.CredentialExpiresAt.Compare(*a.Account.CredentialExpiresAt)
+	})
+	view := catalogView{}
+	for _, a := range candidates[:min(1, len(candidates))] {
+		if ctx.Err() != nil {
+			return catalogView{}, ctx.Err()
+		}
+		view.Attempts++
+		result, stop := probe(ctx, a)
+		if stop {
+			view.Stopped = true
+			break
+		}
+		if result.Validate() == nil {
+			at := time.Now().UTC()
+			view.UpdatedAt = &at
+			view.Models = result.Models
+			view.Source = "upstream"
+			view.Partial = result.Partial
+			break
+		}
+	}
+	if ctx.Err() != nil {
+		return catalogView{}, ctx.Err()
+	}
+	if view.Source == "" {
+		if s.catalogCache.UpdatedAt != nil {
+			view.Source = "stale"
+			view.Models = s.catalogCache.Models
+			view.UpdatedAt = s.catalogCache.UpdatedAt
+			view.Partial = s.catalogCache.Partial
+		} else {
+			view.Source = "snapshot"
+			view.Models = modelList(rows, nil)
+		}
+	}
+	s.catalogCache = view
+	s.catalogAttempt = time.Now()
+	if force && view.Attempts > 0 {
+		s.lastManual = s.catalogAttempt
+	}
+	return view, nil
+}
+
+func (s *server) probeCatalog(ctx context.Context, a accountView) (p.CatalogResult, bool) {
+	var out p.CatalogResult
+	ctx, cancel := context.WithTimeout(ctx, 5500*time.Millisecond)
+	defer cancel()
+	res, err := s.call(ctx, node{ID: a.NodeID, IP: a.ip, Pin: a.pin}, "models/refresh", p.CatalogRequest{AccountRef: a.Account.AccountRef, OwnerEpoch: a.Account.OwnerEpoch, Epoch: a.epoch})
+	if err != nil {
+		return out, false
+	}
+	defer res.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err != nil {
+		return out, false
+	}
+	if res.StatusCode != http.StatusOK {
+		var problem p.WorkerError
+		_ = json.Unmarshal(raw, &problem)
+		// Only a credential-specific expiry permits another candidate after a 403.
+		expired := problem.ErrorCode == "authorizationExpired" || problem.ErrorCode == "authorizationRequired" || problem.ErrorCode == "sessionDead"
+		return out, res.StatusCode == 429 || res.StatusCode == 402 || res.StatusCode == 403 && !expired
+	}
+	if p.Decode(raw, &out) != nil {
+		return p.CatalogResult{}, false
+	}
+	return out, false
+}

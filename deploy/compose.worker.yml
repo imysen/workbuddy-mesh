@@ -1,0 +1,40 @@
+name: mesh-worker
+services:
+  worker:
+    image: workbuddy-mesh-worker:local
+    container_name: mesh-worker
+    labels:
+      io.workbuddymesh.managed: worker-v1
+    pull_policy: never
+    network_mode: host
+    user: "10001:10001"
+    restart: unless-stopped
+    stop_grace_period: 20s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges=true"]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=16m,uid=10001,gid=10001,mode=0700
+    volumes:
+      - type: bind
+        source: /etc/mesh-worker/worker.json
+        target: /etc/mesh-worker/worker.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /var/lib/mesh-worker
+        target: /var/lib/mesh-worker
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /etc/ssl/certs/ca-certificates.crt
+        target: /etc/ssl/certs/ca-certificates.crt
+        read_only: true
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

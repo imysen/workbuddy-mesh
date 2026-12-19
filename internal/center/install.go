@@ -1,0 +1,205 @@
+package center
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+)
+
+type installInfo struct {
+	Command        string `json:"command"`
+	UpgradeCommand string `json:"upgradeCommand,omitempty"`
+	Config         string `json:"config"`
+	Ready          bool   `json:"releaseReady"`
+	Version        string `json:"version,omitempty"`
+	WorkerImage    string `json:"workerImage,omitempty"`
+	Detail         string `json:"detail"`
+}
+
+var bucket = regexp.MustCompile(`^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~+-]+)*$`)
+
+type resolvedRelease struct {
+	manifest    ReleaseManifest
+	scriptURL   string
+	baseURL     string
+	workerImage string
+	manifestURL string
+	centerArgs  string
+}
+
+func (s *server) resolveRelease(versionOverride string) (*resolvedRelease, string) {
+	st := s.effectiveSettings()
+	centerArgs := ""
+	if len(s.pair.Certificate) > 0 {
+		cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.pair.Certificate[0]})
+		centerArgs = fmt.Sprintf(" --center-cert '%s' --center-url '%s'", base64.StdEncoding.EncodeToString(cert), st.InternalURL)
+	}
+
+	// 1. 优先使用中控数据库中已同步并确认的发布清单（支持 CNB / 自有桶 / 版本回退）
+	stored, err := s.loadStoredRelease(versionOverride)
+	if err != nil {
+		return nil, "读取中控发布清单失败，请检查数据库。"
+	}
+	if stored != nil {
+		if err := validateReleaseManifest(stored, s.allowLocalSync); err != nil {
+			return nil, "已存清单无效，请重新同步"
+		}
+		if stored.compatible() != nil {
+			return nil, "激活的 Worker 与当前中控不兼容，请重新选择版本"
+		}
+		scriptURL := stored.ScriptURL
+		baseURL := st.ReleaseURL
+		if scriptURL == "" && baseURL != "" {
+			scriptURL = baseURL + "/install.sh"
+		}
+		if scriptURL == "" {
+			return nil, "已同步版本 " + stored.Version + "，但清单未提供 install.sh 地址且未配置发布基址。"
+		}
+		if !validRemoteURL(scriptURL, s.allowLocalSync) {
+			return nil, "发布脚本地址格式无效，请核对版本清单或发布基址。"
+		}
+		if baseURL != "" && !validRemoteURL(baseURL, s.allowLocalSync) {
+			return nil, "发布基址格式无效，请核对系统设置。"
+		}
+		var workerImage string
+		if stored.Docker != nil && stored.Docker.WorkerImage != "" {
+			workerImage = rewriteImageRegistry(stored.Docker.WorkerImage, st.RegistryPrefix)
+		}
+		return &resolvedRelease{
+			manifest: *stored, centerArgs: centerArgs,
+			scriptURL:   scriptURL,
+			baseURL:     baseURL,
+			workerImage: workerImage,
+			manifestURL: st.ManifestURL,
+		}, ""
+	}
+	if st.ManifestURL != "" {
+		return nil, "请先在调度配置同步并激活 CNB 版本。"
+	}
+	if versionOverride != "" {
+		return nil, "未找到已同步的目标版本 " + versionOverride + "。"
+	}
+
+	// 2. 向后兼容旧版：环境变量 MESH_RELEASE_URL + 本地文件 MESH_RELEASE_MANIFEST
+	base := st.ReleaseURL
+	u, err := url.Parse(base)
+	if err != nil || !bucket.MatchString(base) || u.Hostname() == "" {
+		return nil, "请先在系统设置中配置版本清单地址（latest.json）或 MESH_RELEASE_URL。也可下载配置文件手动部署。"
+	}
+	var legacy struct{ Version, Script, AMD64, ARM64 string }
+	raw, err := os.ReadFile(s.cfg.ReleaseManifest)
+	if err != nil || json.Unmarshal(raw, &legacy) != nil || !tag.MatchString(legacy.Version) || !digest.MatchString(legacy.Script) || !digest.MatchString(legacy.AMD64) || !digest.MatchString(legacy.ARM64) {
+		return nil, "中控本地发布清单缺失或格式无效，请同步远端 latest.json 或核对 MESH_RELEASE_MANIFEST。"
+	}
+	if workerIssue(legacy.Version, 1) != "" {
+		return nil, "旧版 Worker 与当前中控不兼容"
+	}
+	return &resolvedRelease{
+		centerArgs: centerArgs, manifest: ReleaseManifest{
+			Version:      legacy.Version,
+			ScriptURL:    base + "/install.sh",
+			ScriptSHA256: legacy.Script,
+			Binary: &BinaryRelease{
+				AMD64SHA256: legacy.AMD64,
+				ARM64SHA256: legacy.ARM64,
+			},
+		},
+		scriptURL:   base + "/install.sh",
+		baseURL:     base,
+		manifestURL: st.ManifestURL,
+	}, ""
+}
+
+func buildShellArgs(rel *resolvedRelease, configB64 string, upgrade bool, mode string) string {
+	var args []string
+	if rel.baseURL != "" {
+		args = append(args, fmt.Sprintf("--base-url '%s'", rel.baseURL))
+	}
+	if rel.manifest.Binary != nil {
+		b := rel.manifest.Binary
+		if b.AMD64SHA256 != "" {
+			args = append(args, fmt.Sprintf("--amd64-sha '%s'", b.AMD64SHA256))
+		}
+		if b.ARM64SHA256 != "" {
+			args = append(args, fmt.Sprintf("--arm64-sha '%s'", b.ARM64SHA256))
+		}
+		if b.AMD64URL != "" {
+			args = append(args, fmt.Sprintf("--amd64-url '%s'", b.AMD64URL))
+		}
+		if b.ARM64URL != "" {
+			args = append(args, fmt.Sprintf("--arm64-url '%s'", b.ARM64URL))
+		}
+	}
+	if rel.workerImage != "" {
+		args = append(args, fmt.Sprintf("--image '%s'", rel.workerImage))
+	}
+	if rel.manifestURL != "" {
+		args = append(args, fmt.Sprintf("--manifest-url '%s'", rel.manifestURL))
+	}
+	if mode == "systemd" || mode == "docker" {
+		args = append(args, fmt.Sprintf("--mode '%s'", mode))
+	}
+	if upgrade {
+		args = append(args, "--upgrade")
+	} else if configB64 != "" {
+		args = append(args, fmt.Sprintf("--config-b64 '%s'", configB64))
+	}
+	return strings.Join(args, " ")
+}
+
+func buildVerifiedCommand(rel *resolvedRelease, configB64 string, upgrade bool, mode string, nonInteractiveSudo bool) string {
+	sudoBranch := `if [ "$(id -u)" = 0 ]; then set -- sh; else set -- sudo sh; fi;`
+	if nonInteractiveSudo {
+		sudoBranch = `if [ "$(id -u)" = 0 ]; then set -- sh; else set -- sudo -n sh; fi;`
+	}
+	extra := buildShellArgs(rel, configB64, upgrade, mode) + rel.centerArgs
+	fallback := "exit 1"
+	if b := rel.manifest.Binary; b != nil && strings.HasPrefix(b.AMD64URL, "https://cnb.cool/") && strings.HasSuffix(b.AMD64URL, "/mesh-worker-linux-amd64.tar.gz") {
+		fallback = fmt.Sprintf(`curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 90 '%s/install.sh' -o "$d/install.sh"; printf '%%s  %%s\n' '%s' "$d/install.sh" | sha256sum -c -`, strings.TrimSuffix(b.AMD64URL, "/mesh-worker-linux-amd64.tar.gz"), rel.manifest.ScriptSHA256)
+	}
+	return fmt.Sprintf(
+		`(set -eu; d=$(mktemp -d); trap 'rm -f "$d/install.sh"; rmdir "$d"' EXIT; if ! curl -fsSL --proto '=https' --proto-redir '=https' --location --max-redirs 3 --connect-timeout 15 --max-time 90 '%s' -o "$d/install.sh" || ! printf '%%s  %%s\n' '%s' "$d/install.sh" | sha256sum -c -; then %s; fi; %s "$@" "$d/install.sh" %s)`,
+		rel.scriptURL, rel.manifest.ScriptSHA256, fallback, sudoBranch, extra,
+	)
+}
+
+func (s *server) install(w http.ResponseWriter, r *http.Request) {
+	n, err := s.getNode(r.PathValue("id"))
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	if !s.allowed(n.IP) {
+		fail(w, 409, "invalid_ip", "该地址不在当前允许的 WireGuard 范围内")
+		return
+	}
+	st := s.effectiveSettings()
+	config, _ := json.MarshalIndent(map[string]string{
+		"nodeId":                  n.ID,
+		"listen":                  fmt.Sprintf("%s:%d", n.IP, st.WorkerPort),
+		"centerUrl":               st.InternalURL,
+		"centerCertificateSha256": s.pin,
+		"stateDir":                "/var/lib/mesh-worker",
+	}, "", "  ")
+	out := installInfo{Config: string(config)}
+	rel, detail := s.resolveRelease("")
+	if rel == nil {
+		out.Detail = detail
+		respond(w, 200, out)
+		return
+	}
+	b64 := base64.StdEncoding.EncodeToString(config)
+	out.Ready = true
+	out.Version = rel.manifest.Version
+	out.WorkerImage = rel.workerImage
+	out.Detail = "发布版本 " + rel.manifest.Version + " · 在目标节点的 Linux 终端运行，脚本和程序/镜像都会先核对 SHA-256。"
+	out.Command = buildVerifiedCommand(rel, b64, false, "", false)
+	out.UpgradeCommand = buildVerifiedCommand(rel, "", true, "", false)
+	respond(w, 200, out)
+}

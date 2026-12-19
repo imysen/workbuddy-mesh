@@ -1,0 +1,200 @@
+openapi: 3.1.0
+info:
+  title: WorkBuddy Mesh · 推理客户端接口
+  version: 0.2.0
+  description: |
+    由 NAS 的 Center 独立提供。兼容 Chat Completions 和 Responses 的有界子集；不要求一门、New API 或 CLIProxyAPI 在线。
+    只接受本系统签发的推理密钥。禁止客户端指定账号、节点、上游地址或上游凭据。仅转发模型请求字段，过滤内部请求头。
+    响应均为 Cache-Control: no-store。服务端生成 X-Request-ID，日志不含请求正文、输出、认证头或原始会话标识。
+security:
+  - inferenceKey: []
+paths:
+  /v1/models:
+    get:
+      operationId: listModels
+      summary: 返回当前密钥获准使用且有有效快照的模型目录
+      description: 不触发远程查询。目录只反映授权及能力，瞬时并发可用性在派发时判断。
+      responses:
+        '200':
+          description: 模型列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [object, data]
+                properties:
+                  object: {const: list}
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, object, created, owned_by]
+                      properties:
+                        id: {type: string}
+                        object: {const: model}
+                        created: {type: integer, minimum: 0}
+                        owned_by: {type: string}
+        '401': {$ref: '#/components/responses/Error'}
+  /v1/chat/completions:
+    post:
+      operationId: createChatCompletion
+      summary: 创建单次对话补全，支持 JSON 与流式响应
+      parameters:
+        - {$ref: '#/components/parameters/Session'}
+        - {$ref: '#/components/parameters/Idempotency'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChatRequest'}
+            example:
+              model: example-model
+              messages: [{role: user, content: Hello}]
+              stream: true
+      responses:
+        '200': {$ref: '#/components/responses/Generation'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+        '504': {$ref: '#/components/responses/Error'}
+  /v1/responses:
+    post:
+      operationId: createResponse
+      summary: 创建无服务器端会话存储的 Responses 请求
+      description: 客户端携带完整输入；不支持 previous_response_id、托管工具或后台任务时显式拒绝，不能静默丢弃参数。
+      parameters:
+        - {$ref: '#/components/parameters/Session'}
+        - {$ref: '#/components/parameters/Idempotency'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResponsesRequest'}
+            example: {model: example-model, input: Hello, stream: false, store: false}
+      responses:
+        '200': {$ref: '#/components/responses/Generation'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+        '504': {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    inferenceKey:
+      type: http
+      scheme: bearer
+      description: 单独签发的推理密钥；不接受管理会话和节点证书代替。
+  parameters:
+    Session:
+      name: X-Session-ID
+      in: header
+      description: 可选的会话亲和提示。按密钥、模型及其摘要隔离，不作为账号选择指令，也不代表保存会话内容。
+      schema: {type: string, minLength: 1, maxLength: 128}
+    Idempotency:
+      name: Idempotency-Key
+      in: header
+      description: 同一推理密钥下 24 小时内不重复执行；幂等键摘要、名额和派单在同一事务落盘。重用返回 409 和原请求 ID，不重放正文。未提供时不能去重客户端独立重试。
+      schema: {type: string, minLength: 1, maxLength: 128}
+  schemas:
+    ChatRequest:
+      type: object
+      unevaluatedProperties: false
+      allOf:
+        - {$ref: '#/components/schemas/Generation'}
+        - type: object
+          required: [messages]
+          not: {required: [max_tokens, max_completion_tokens]}
+          properties:
+            max_tokens: {type: integer, minimum: 1, maximum: 2147483647}
+            max_completion_tokens: {type: integer, minimum: 1, maximum: 2147483647}
+            stop:
+              oneOf:
+                - {type: string, minLength: 1, maxLength: 4096}
+                - {type: array, minItems: 1, maxItems: 4, items: {type: string, minLength: 1, maxLength: 4096}}
+            response_format:
+              type: object
+              additionalProperties: false
+              required: [type]
+              properties:
+                type: {enum: [text, json_object]}
+            messages:
+              type: array
+              minItems: 1
+              items:
+                type: object
+                required: [role]
+                properties:
+                  role: {type: string, enum: [system, developer, user, assistant, tool]}
+    ResponsesRequest:
+      type: object
+      unevaluatedProperties: false
+      allOf:
+        - {$ref: '#/components/schemas/Generation'}
+        - type: object
+          required: [input]
+          properties:
+            max_output_tokens: {type: integer, minimum: 1, maximum: 2147483647}
+            input:
+              oneOf:
+                - {type: string, minLength: 1}
+                - {type: array, minItems: 1, items: {type: object}}
+            store: {const: false, default: false}
+            background: {const: false, default: false}
+            previous_response_id: false
+    Generation:
+      type: object
+      required: [model]
+      description: 未支持参数在分配执行资源前拒绝；Worker 只接收校验后的模型字段。
+      properties:
+        model: {type: string, minLength: 1, maxLength: 160}
+        stream: {type: boolean, default: false}
+        tools: {type: array, items: {type: object}}
+        temperature: {type: number, minimum: 0, maximum: 2}
+        top_p: {type: number, minimum: 0, maximum: 1}
+        nodeId: false
+        accountRef: false
+        ownerEpoch: false
+        upstream: false
+        api_key: false
+        authorization: false
+  responses:
+    Generation:
+      description: |
+        流式时逐事件刷出；Chat 以 [DONE] 表示结束，Responses 采用该协议的终止事件。
+        输出开始后若出错，发协议允许的错误事件或中断连接，不能拼接第二次生成或伪造成功。
+      headers:
+        X-Request-ID: {required: true, schema: {type: string}}
+      content:
+        application/json:
+          schema: {type: object, additionalProperties: true}
+        text/event-stream:
+          schema: {type: string}
+    Error:
+      description: |
+        400 参数不支持；401 密钥无效；403 无模型权限；409 重复键；413 超过请求体上限；
+        429 排队或限流；502 上游错误；503 无可用资源；504 超时。结果不明只查账，不自动重试。
+      headers:
+        X-Request-ID: {required: true, schema: {type: string}}
+        Retry-After: {description: 对新请求建议的等待秒数，不代表允许重放本次请求。, schema: {type: integer, minimum: 0}}
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: object
+                required: [message, type, code]
+                properties:
+                  message: {type: string, maxLength: 256}
+                  type: {type: string}
+                  code: {type: string}

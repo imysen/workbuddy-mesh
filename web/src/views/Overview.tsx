@@ -1,0 +1,240 @@
+import {useState} from 'react';
+import {center} from '@/api/center';
+import type {TrendPoint} from '@/api/contracts';
+import {Notice, useResource} from '@/components/shared';
+import {accountState, healthClass} from '@/labels';
+import {amount, formatTime} from '@/utils';
+import './overview.css';
+
+function Chart({points}: {points: TrendPoint[]}) {
+  const [metric, choose] = useState<'balance' | 'cost'>('balance');
+  const [hover, focus] = useState<number>();
+  const values = points.map((p) => p[metric]);
+  const top = Math.max(1, ...values.map(Number));
+  const x = (i: number) => (i * 960) / (points.length - 1);
+  const y = (v: string) => 162 - (Number(v) * 145) / top;
+  const index = hover ?? values.reduce<number>((last, v, i) => (v == null ? last : i), -1);
+  const p = points[index];
+  return (
+    <div className="plot">
+      <div className="plot-info">
+        <div className="chips">
+          {(['balance', 'cost'] as const).map((k) => (
+            <button key={k} className={'chip xs ' + (metric === k ? 'on' : '')} onClick={() => choose(k)}>
+              {k === 'balance' ? '可调度余额' : '确认消耗'}
+            </button>
+          ))}
+        </div>
+        <span aria-live="polite">
+          {p
+            ? `${formatTime(p.at)} 起 · ${p[metric] == null ? '无记录' : amount(p[metric]) + ' 积分'}${metric === 'balance' && p.unknown ? ' · 未计入 ' + p.unknown + ' 个账号' : ''}`
+            : '暂无采样记录'}
+        </span>
+      </div>
+      <div className="plot-area">
+        <div className="axis">
+          <span>{amount(top)}</span>
+          <span>{amount(top / 2)}</span>
+          <span>0</span>
+        </div>
+        <div className="graph">
+          <svg viewBox="0 0 960 174" preserveAspectRatio="none" aria-label="按时间分桶的积分趋势">
+            {[17, 89.5, 162].map((v) => (
+              <path key={v} d={`M0 ${v} H960`} stroke="var(--line)" strokeDasharray="4 4" />
+            ))}
+            {values.map((v, i) =>
+              v == null ? null : (
+                <g key={i} fill="var(--accent)">
+                  {metric === 'cost' ? (
+                    <rect x={x(i) - 9} y={y(v)} width="18" height={Math.max(1, 162 - y(v))} rx="3" />
+                  ) : (
+                    <>
+                      {i > 0 && values[i - 1] != null && (
+                        <line
+                          x1={x(i - 1)}
+                          y1={y(values[i - 1]!)}
+                          x2={x(i)}
+                          y2={y(v)}
+                          stroke="var(--accent)"
+                          strokeWidth="2"
+                        />
+                      )}
+                      <circle cx={x(i)} cy={y(v)} r={i === index ? 5 : 2.5} />
+                    </>
+                  )}
+                </g>
+              ),
+            )}
+            {p && <path d={`M${x(index)} 5 V162`} stroke="var(--accent)" opacity=".45" />}
+          </svg>
+          <input
+            aria-label="查看时间点"
+            type="range"
+            min={0}
+            max={points.length - 1}
+            value={Math.max(0, index)}
+            onChange={(e) => focus(+e.target.value)}
+            onPointerMove={(e) => {
+              const box = e.currentTarget.getBoundingClientRect();
+              focus(
+                Math.max(
+                  0,
+                  Math.min(
+                    points.length - 1,
+                    Math.round(((e.clientX - box.left) / box.width) * (points.length - 1)),
+                  ),
+                ),
+              );
+            }}
+            onPointerLeave={() => focus(undefined)}
+          />
+          <div className="ticks">
+            {[0, 0.33, 0.66, 1].map((n) => {
+              const d = new Date(points[Math.round((points.length - 1) * n)]!.at);
+              return (
+                <span key={n}>
+                  {points.length === 24
+                    ? d.toTimeString().slice(0, 5)
+                    : `${d.getMonth() + 1}/${d.getDate()}`}
+                </span>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+      <div className="hint">
+        {metric === 'balance'
+          ? '每段最后一次采样，缺少采样时断开。'
+          : '按请求时间汇总，未计入待核对和冲突回执。'}
+      </div>
+    </div>
+  );
+}
+function Details({range}: {range: string}) {
+  const t = useResource(() => center.trend(range));
+  return (
+    <>
+      <Notice {...t} loading={!t.data && t.loading} />
+      {t.data && (
+        <>
+          {!!t.data.points.length && <Chart points={t.data.points} />}
+          <div className="issue-title">
+            限流中的请求模型 <span className="tag warn">{t.data.limits.length}</span>
+          </div>
+          {t.data.limits.map((l) => (
+            <a
+              className="issue"
+              key={JSON.stringify(l)}
+              href={`#logs?model=${encodeURIComponent(l.model)}&account=${encodeURIComponent(l.accountRef)}`}
+            >
+              <strong>{l.model}</strong>
+              <span>
+                {l.nodeId} / {l.accountRef}
+              </span>
+              <span>冷却至 {formatTime(l.until)}</span>
+            </a>
+          ))}
+          {!t.data.limits.length && <div className="issue hint">暂无处于冷却期的限流回执</div>}
+        </>
+      )}
+    </>
+  );
+}
+export default function Overview() {
+  const [range, set] = useState('24h');
+  const s = useResource(() => Promise.all([center.overview(), center.nodes(), center.accounts()]));
+  if (!s.data) return <Notice {...s} />;
+  const [o, nodes, accounts] = s.data;
+  const bad = nodes.filter((n) => n.state !== 'online');
+  const unavailable = accounts.filter((a) => a.availability !== 'ready');
+  return (
+    <>
+      <Notice error={s.error} />
+      <div className="stats s4">
+        <a href="#nodes" className="stat accent">
+          <div className="v">
+            {o.onlineNodes} / {nodes.length}
+          </div>
+          <div className="k">在线节点</div>
+        </a>
+        <a href="#accounts" className="stat good">
+          <div className="v">
+            {o.readyAccounts} / {accounts.length}
+          </div>
+          <div className="k">可用账号</div>
+        </a>
+        <a href="#usage" className="stat">
+          <div className="v">{amount(o.knownCredits)}</div>
+          <div className="k">可调度积分 · {o.unknownBalances} 个余额未知</div>
+        </a>
+        <a href="#models" className="stat">
+          <div className="v">{o.models.length}</div>
+          <div className="k">可用模型</div>
+        </a>
+      </div>
+      <div className="box">
+        <header>
+          <h3>积分走势</h3>
+          <span className="grow" />
+          {['24h', '7d'].map((k) => (
+            <button key={k} className={'xs ' + (range === k ? 'primary' : '')} onClick={() => set(k)}>
+              {k === '24h' ? '24 小时' : '7 天'}
+            </button>
+          ))}
+        </header>
+        <Details key={range} range={range} />
+      </div>
+      <div className="issues">
+        <div className="box">
+          <header>
+            <h3>不可用账号 · {unavailable.length}</h3>
+            <span className="grow" />
+            <a href="#accounts">账号池 →</a>
+          </header>
+          {unavailable.map((a) => (
+            <a
+              className="issue"
+              key={a.account.accountRef}
+              href={`#accounts?account=${encodeURIComponent(a.account.accountRef)}`}
+            >
+              <strong>{a.label || a.account.accountRef}</strong>
+              <span>{a.nodeId}</span>
+              <span className={healthClass(a.availability)}>{accountState[a.availability] || a.availability}</span>
+            </a>
+          ))}
+          {!unavailable.length && (
+            <div className="issue hint">{accounts.length ? '所有账号均可用' : '还没有添加账号'}</div>
+          )}
+        </div>
+        <div className="box">
+          <header>
+            <h3>不可用节点 · {bad.length}</h3>
+            <span className="grow" />
+            <a href="#nodes">节点管理 →</a>
+          </header>
+          {bad.map((n) => (
+            <a className="issue" key={n.nodeId} href="#nodes">
+              <strong>{n.name}</strong>
+              <span>{n.wireGuardIp}</span>
+              <span className={n.state === 'disabled' ? 'tag health neutral' : 'tag health node'}>
+                {
+                  {
+                    clock_skew: '时间异常',
+                    pending: '待确认指纹',
+                    disabled: '已停用',
+                    version_low: '版本过低 ' + n.version, protocol_incompatible: '协议不兼容 · P' + n.protocol, version_invalid: '版本无效',
+                    offline: '离线',
+                    online: '在线',
+                  }[n.state]
+                }
+              </span>
+            </a>
+          ))}
+          {!bad.length && (
+            <div className="issue hint">{nodes.length ? '所有节点均在线' : '还没有登记节点'}</div>
+          )}
+        </div>
+      </div>
+    </>
+  );
+}
