@@ -39,6 +39,39 @@ class ReleaseTest(unittest.TestCase):
         self.addCleanup(policy.stop)
         self.opts = argparse.Namespace(remote=False, env_file=self.env)
 
+    def test_upyun_isolation(self):
+        cfg = dict(MESH_STORAGE='upyun', BUCKET_PUBLIC_URL='https://cdn.example.org/mesh', PUBLISH_WEB_ASSETS='1')
+        with patch.dict(os.environ, {**CNB, **cfg}, clear=True):
+            release.cmd_preflight(self.opts)
+            plan = self.env.with_suffix('.plan.json')
+            os.environ['RELEASE_PLAN'] = str(plan)
+            manifest = json.loads(plan.read_bytes())['manifest']
+            script = self.root/'install.sh'
+            script.write_bytes(b'installer')
+            manifest.update(scriptUrl=cfg['BUCKET_PUBLIC_URL']+'/install.sh', scriptSha256=release.sha256_file(script))
+            (self.root/'latest.json').write_text(json.dumps(manifest))
+            dist = self.root/'web/dist/assets'
+            dist.mkdir(parents=True)
+            for name in ('index-aBCDE_12.js','key.pem','raw.js','index-abcdefgh.html','app-11223344.js.map'):
+                (dist/name).write_bytes(b'chunk')
+            args = argparse.Namespace(publish_dir=self.root)
+            with self.assertRaises(SystemExit):
+                release.cmd_upyun(args)
+            secret = dict(UPYUN_OPERATOR='demo',UPYUN_BUCKET='example',UPYUN_SIGNING_KEY='a'*32)
+            self.assertNotIn(secret['UPYUN_SIGNING_KEY'], self.env.read_text()+plan.read_text())
+            os.environ.update(secret)
+            with patch.object(release, 'upyun_request', side_effect=[(404,b''),(201,b''),(200,b'installer')]) as api, patch.object(release,'check_cdn') as read:
+                release.cmd_upyun(args)
+                self.assertEqual([call.args[:2] for call in api.call_args_list], [
+                    ('GET','/example/mesh/web/assets/index-aBCDE_12.js'),
+                    ('PUT','/example/mesh/web/assets/index-aBCDE_12.js'),('GET','/example/mesh/install.sh')])
+                self.assertEqual(read.call_count, 2)
+                self.assertFalse(set(secret) & set(os.environ))
+            os.environ.update(secret)
+            with patch.object(release,'upyun_request', return_value=(200,b'unrelated')) as api, self.assertRaises(SystemExit):
+                release.cmd_upyun(args)
+            self.assertEqual(api.call_count, 1)
+
     def test_independent_versions(self):
         first = release.make_plan({},HASHES)['manifest']
         self.assertEqual(first['release'],VERSION)

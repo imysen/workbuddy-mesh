@@ -20,3 +20,5 @@ __pycache__/
 /mesh-s3.yaml
 /TASK_PLAN.md
 /.cnb-release.plan.json
+/mesh-upyun.yml
+/mesh-upyun.yaml

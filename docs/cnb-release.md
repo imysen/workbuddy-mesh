@@ -1,6 +1,6 @@
 # WorkBuddy Mesh · 单个公开仓库发版
 
-CNB 在一个公开代码仓内保留源码、Release、版本清单和 Docker 制品。默认不使用存储桶，不需要额外的产物仓、密钥仓或手工配置发布令牌。NAS 只读版本清单，不负责上传。
+CNB 在一个公开代码仓内保留源码、Release、版本清单和 Docker 制品。又拍云上传凭证由独立 CNB 密钥仓管理。NAS 只读版本清单，不负责上传。
 
 ## 一、建立仓库
 
@@ -8,9 +8,13 @@ CNB 在一个公开代码仓内保留源码、Release、版本清单和 Docker �
 2. 本地 Git 使用 HTTPS 仓库地址。凭据对话框中用户名为 `cnb`，密码为本人的 CNB 访问令牌（推送代码需 `repo-code:rw`）。交给 Git Credential Manager 记忆即可。不要将令牌写入远程地址、脚本或流水线配置。
 3. 可信发布事件中流水线使用平台注入的 `CNB_REPO_SLUG_LOWERCASE` 和 `CNB_TOKEN`，自动确定当前仓库并以临时令牌发布。无需设置 `RELEASE_REPO`、`RELEASE_TOKEN`。普通 main push 只检查。
 
-## 二、可选的 S3 和 CDN
+## 二、又拍云和 CDN
 
-未接入 S3 时无需填写模板。使用桶时，将 [桶变量模板](cnb-secret.example.yml) 内的 S3、AWS、公共 URL 和前端开关注入预检及发布任务。官方支持复用组织的密钥仓：在 Web 端填写密钥文件，把 `.cnb.yml` 中两处 `# imports:` 改为实际引用并取消注释。模板的 `allow_*` 仅用于密钥仓授权。若已有可安全注入变量的环境，可直接提供相同的环境变量。不要把凭证放在公开 YAML 或普通手动构建表单里。支持 OIDC 的云厂商也可另行接入临时授权，当前未配置换证。
+只有 `upload-upyun` 任务通过 `imports` 读取密钥仓的 `mesh-upyun.yml`。在 CNB 密钥仓网页填写 `UPYUN_BUCKET`、`UPYUN_OPERATOR` 和 `UPYUN_SIGNING_KEY`（又拍云 REST 约定的操作员密码 MD5 小写十六进制，等同于上传凭据，禁止公开）。用 `allow_slugs` 限定本仓、`allow_events` 限定发布事件，`allow_branches` 限定发布来源。禁止向其他仓库、PR 或常规 push 开放。不要在手动构建表单中填写凭据。
+
+流水线公开参数为 `MESH_STORAGE=upyun`、`BUCKET_PUBLIC_URL=https://<CDN 域名>/mesh` 和 `PUBLISH_WEB_ASSETS=1`。操作员需要读取和写入对象的权限。仅上传哈希资源和安装脚本，遇到同名不同内容时中止（安装脚本只允许升级上一版已知的内容）。发布前从 CDN 匿名回读校验，静态文件必须允许跨域 GET 并返回正确 MIME。CDN 缓存期限还需在服务商侧核对。
+
+如需关闭桶，请移除发布流水线的上述三个变量及整个又拍云上传阶段。改用 S3 时在此基础上按 [桶变量模板](cnb-secret.example.yml) 将 S3 变量通过密钥仓注入预检和 CNB 发布阶段。
 
 - `S3_ENDPOINT` 只填 S3 服务 API 地址，不含桶名；`S3_BUCKET` 独立填写。`S3_PREFIX` 默认 `mesh`。`S3_ADDRESSING_STYLE` 默认 `auto`，可强制 `virtual`（桶名在主机名）或 `path`（桶名在路径）。`AWS_DEFAULT_REGION` 按桶所在区域填写。流水线对入口脚本和前端使用同一临时 AWS CLI 配置，不修改机器默认配置。
 - `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY` 仅用于上传；短期凭证还需要 `AWS_SESSION_TOKEN`。`BUCKET_PUBLIC_URL` 填能匿名下载 `install.sh` 的 HTTPS 父目录，和 S3 的寻址风格无关。`PUBLISH_WEB_ASSETS=1` 额外上传静态资源，默认关闭。

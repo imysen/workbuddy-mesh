@@ -1,5 +1,5 @@
 # main 常规推送只测试。c*-w* 组合标签或 main 手动 release 才能发布。
-# 同仓使用 CNB_TOKEN。默认不接桶；如用共享密钥仓，取消两处 imports 注释并替换地址。
+# Production storage credentials are only imported in the dedicated upload stage.
 main:
   push:
     - runner: {cpus: 4}
@@ -37,11 +37,14 @@ main:
       lock: {key: mesh-release, wait: true}
       docker: {image: 'golang:1.27.3-bookworm'}
       services: [docker]
+      env:
+        MESH_STORAGE: upyun
+        BUCKET_PUBLIC_URL: https://cdn.example.invalid/mesh
+        PUBLISH_WEB_ASSETS: '1'
       stages:
         - *tools
         - *quality
         - name: 校验源码标签、同仓 Release 和可选桶配置
-          # imports: https://cnb.cool/your-org/secrets/-/blob/main/mesh-s3.yml
           script: |
             set -eu
             python3 scripts/cnb-release.py preflight --remote --env-file .cnb-release.env
@@ -108,8 +111,15 @@ main:
               --out .cnb-stage/publish
             python3 scripts/cnb-release.py verify --manifest .cnb-stage/publish/latest.json --check-files
 
-        - name: 发布 CNB 附件、同步可选桶文件，校验后更新 main
-          # imports: https://cnb.cool/your-org/secrets/-/blob/main/mesh-s3.yml
+        - name: Verify and upload public assets to UPYUN
+          imports:
+            - https://cnb.cool/imysen/workbuddy-mesh-secrets/-/blob/main/mesh-upyun.yml
+          script: |
+            set -eu
+            . ./.cnb-release.env
+            python3 -I -B scripts/cnb-release.py upload-upyun --publish-dir .cnb-stage/publish
+
+        - name: Publish and verify CNB release, then update main
           script: |
             set -eu
             . ./.cnb-release.env

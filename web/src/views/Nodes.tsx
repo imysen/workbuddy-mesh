@@ -170,7 +170,7 @@ export default function Nodes() {
                             <span className={nodeTagClass(n.state)}>{states[n.state]}</span>
                           </td>
                           <td className="num" data-l="版本">
-                            {[n.version, n.arch, n.lastSeenAt && n.protocol && `P${n.protocol}`].filter(Boolean).join(' / ') || '—'}
+                            {[n.version, n.arch, n.state === 'protocol_incompatible' && n.protocol && `P${n.protocol}`].filter(Boolean).join(' / ') || '—'}
                             {n.updateState && <div><span className={'tag ' + updates[n.updateState][0]}>
                               {updates[n.updateState][1]}{n.updateState === 'available' && ` → ${n.targetVersion}`}
                             </span></div>}

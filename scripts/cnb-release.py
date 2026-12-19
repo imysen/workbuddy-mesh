@@ -6,6 +6,11 @@ import shlex
 import sys
 import datetime
 import gzip
+import email.utils
+import hmac
+import http.client
+import time
+import urllib.parse
 import hashlib
 import io
 import json
@@ -37,6 +42,14 @@ def bucket_config():
     enabled = env.get('PUBLISH_WEB_ASSETS', '0')
     if enabled not in ('0', '1'):
         raise SystemExit('PUBLISH_WEB_ASSETS must be 0 or 1')
+    provider = env.get('MESH_STORAGE', 's3')
+    if provider == 'upyun':
+        public = env.get('BUCKET_PUBLIC_URL', '').rstrip('/')
+        if not re.fullmatch(r'https://[a-zA-Z0-9.-]+/mesh', public) or '..' in public:
+            raise SystemExit('UPYUN needs an HTTPS public URL ending in /mesh')
+        return 'upyun', 'mesh', public, enabled == '1'
+    if provider != 's3':
+        raise SystemExit('Unknown storage provider')
     required = ('S3_ENDPOINT', 'S3_BUCKET', 'BUCKET_PUBLIC_URL', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY')
     if not any(env.get(k) for k in required) and enabled == '0':
         return None
@@ -247,6 +260,8 @@ def publish_bucket(pub, previous=None):
     if not config:
         return
     endpoint, dest, public, web = config
+    if endpoint == 'upyun':
+        raise SystemExit('Use the isolated upload stage for UPYUN')
     with tempfile.TemporaryDirectory() as tmp:
         # Both the asset uploader and install.sh use the same isolated CLI profile.
         profile = Path(tmp) / 'config'
@@ -266,6 +281,109 @@ def publish_bucket(pub, previous=None):
                         '--content-type', 'text/plain; charset=utf-8', '--cache-control', 'no-cache, no-store, must-revalidate'],
                        check=True, env=upload_env)
     verify_public(public + '/install.sh', script)
+
+
+ASSET_MIME = {'js':'text/javascript', 'css':'text/css', 'woff2':'font/woff2',
+              'svg':'image/svg+xml', 'png':'image/png', 'webp':'image/webp'}
+
+
+def upyun_request(method, uri, operator, signing_key, data=None, mime=None):
+    # Use a fixed TLS origin, never follow redirects or include credentials in errors.
+    date = email.utils.formatdate(usegmt=True)
+    fields = [method, uri, date]
+    headers = {'Date': date}
+    if data is not None:
+        md5 = hashlib.md5(data).hexdigest()
+        fields.append(md5)
+        headers.update({'Content-MD5': md5, 'Content-Type': mime,
+                        'Cache-Control': 'no-cache, no-store' if uri.endswith('/install.sh')
+                                         else 'public, max-age=31536000, immutable'})
+    signature = base64.b64encode(hmac.digest(signing_key, '&'.join(fields).encode(), 'sha1')).decode()
+    headers['Authorization'] = f'UPYUN {operator}:{signature}'
+    conn = http.client.HTTPSConnection('v0.api.upyun.com', timeout=45)
+    try:
+        conn.request(method, uri, body=data, headers=headers)
+        res = conn.getresponse()
+        return res.status, res.read(32 * 1024 * 1024) if method == 'GET' and res.status == 200 else b''
+    except (OSError, http.client.HTTPException):
+        raise SystemExit('UPYUN transport failed') from None
+    finally:
+        conn.close()
+
+
+def check_cdn(public, rel, data, mime):
+    for delay in (0, 2, 5, 10):
+        if delay:
+            time.sleep(delay)
+        conn = http.client.HTTPSConnection(urllib.parse.urlsplit(public).hostname, timeout=30)
+        try:
+            conn.request('GET', '/mesh/' + rel, headers={'Origin':'https://example.org'})
+            res = conn.getresponse()
+            if res.status != 200 or res.read(len(data)+1) != data:
+                continue
+            if rel.startswith('web/'):
+                valid = {mime, 'application/javascript'} if mime == 'text/javascript' else {mime}
+                if res.headers.get_content_type() not in valid:
+                    raise SystemExit('Unexpected CDN content type: ' + rel)
+                if res.getheader('Access-Control-Allow-Origin') not in ('*', 'https://example.org'):
+                    raise SystemExit('Missing CDN CORS: ' + rel)
+            return
+        except (OSError, http.client.HTTPException):
+            continue
+        finally:
+            conn.close()
+    raise SystemExit('Public CDN verification failed: ' + rel)
+
+
+def cmd_upyun(args):
+    config = bucket_config()
+    if not config or config[0] != 'upyun':
+        raise SystemExit('Missing UPYUN configuration')
+    _, _, public, web = config
+    bucket, operator, key = (os.environ.pop('UPYUN_' + k, '') for k in ('BUCKET', 'OPERATOR', 'SIGNING_KEY'))
+    if not (re.fullmatch(r'[A-Za-z0-9_-]+', bucket) and re.fullmatch(r'[A-Za-z0-9_-]+', operator)
+            and re.fullmatch(r'[a-f0-9]{32}', key)):
+        raise SystemExit('Invalid UPYUN credentials')
+    pub = Path(args.publish_dir)
+    current = json.loads((pub/'latest.json').read_bytes())
+    previous = load_plan(current['release'])['previous']
+    if current['scriptUrl'] != public + '/install.sh' or current.get('assetBase') != (public if web else ''):
+        raise SystemExit('Unexpected bucket target')
+    files = []
+    if web and (previous.get('assetBase') != public or previous.get('inputs',{}).get('web') != current['inputs']['web']):
+        dist = ROOT/'web/dist'
+        assets = dist/'assets'
+        if assets.is_symlink() or dist.is_symlink() or not assets.is_dir():
+            raise SystemExit('Missing regular Vite assets directory')
+        for path in sorted(assets.iterdir()):
+            ext = path.suffix[1:]
+            if (ext in ASSET_MIME and path.is_file() and not path.is_symlink()
+                    and re.fullmatch(r'[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8}\.[a-z0-9]+', path.name)):
+                files.append(('web/assets/' + path.name, path, ASSET_MIME[ext]))
+        if not any(path.suffix == '.js' for _,path,_ in files):
+            raise SystemExit('Missing Vite JS build')
+    script = pub/'install.sh'
+    if script.is_symlink() or sha256_file(script) != current['scriptSha256']:
+        raise SystemExit('Invalid installer')
+    if previous.get('scriptUrl') != current['scriptUrl'] or previous.get('scriptSha256') != current['scriptSha256']:
+        files.append(('install.sh', script, 'text/plain; charset=utf-8'))
+    for rel,path,mime in files:
+        uri = f'/{bucket}/mesh/{rel}'
+        data = path.read_bytes()
+        status, old = upyun_request('GET', uri, operator, key.encode())
+        if status not in (200, 404):
+            raise SystemExit(f'UPYUN read failed: HTTP {status}')
+        if status == 200 and old != data:
+            if not (rel == 'install.sh' and previous.get('scriptUrl') == current['scriptUrl']
+                    and hashlib.sha256(old).hexdigest() == previous.get('scriptSha256')):
+                raise SystemExit('Refusing to replace a different object: ' + rel)
+        if status == 404 or old != data:
+            status, _ = upyun_request('PUT', uri, operator, key.encode(), data, mime)
+            if status not in (200, 201, 204):
+                raise SystemExit(f'UPYUN upload failed: HTTP {status}')
+        check_cdn(public, rel, data, mime)
+        print('Verified CDN object:', rel)
+    print('Verified CDN objects:', len(files))
 
 
 def verify_public(url, path):
@@ -619,7 +737,8 @@ def cmd_publish_cnb(args):
             verify_public(base + '/' + filename, fpath)
             print(f'Uploaded {filename} to CNB Release {version}')
 
-        publish_bucket(pub,plan['previous'])
+        if not config or config[0] != 'upyun':
+            publish_bucket(pub,plan['previous'])
         subprocess.run(['git', 'push', 'origin', 'HEAD:main'], cwd=clone_dir, env=git_env, check=True)
 
 
@@ -650,6 +769,10 @@ def main():
     p_ver.add_argument('--manifest', required=True)
     p_ver.add_argument('--check-files', action='store_true')
     p_ver.set_defaults(func=cmd_verify)
+
+    cdn = sub.add_parser('upload-upyun')
+    cdn.add_argument('--publish-dir', required=True)
+    cdn.set_defaults(func=cmd_upyun)
 
     p_pub = sub.add_parser('publish-cnb')
     p_pub.add_argument('--repo', required=True)
