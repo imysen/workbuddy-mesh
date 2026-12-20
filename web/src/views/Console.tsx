@@ -125,7 +125,9 @@ export default function Console({logout}: {logout: () => Promise<void>}) {
           </div>
           <div className="sig-actions">
             <span>主题：{theme.label}</span>
-            {confirmLogout ? (
+            {center.gatewayManaged() ? (
+              <span>由一门管理登录</span>
+            ) : confirmLogout ? (
               <button
                 type="button"
                 className="xs danger"

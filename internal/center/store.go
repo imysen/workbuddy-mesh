@@ -70,6 +70,35 @@ func openDB(dir string) (*sql.DB, error) {
 	return db, nil
 }
 func InitAdmin(dir string, password []byte) error {
+	db, err := openDB(dir)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	return insertAdmin(db, password, false)
+}
+
+// Never reset an existing admin when a container is recreated with an old environment.
+func bootstrapAdmin(db *sql.DB) error {
+	password := []byte(os.Getenv("MESH_ADMIN_PASSWORD"))
+	if len(password) == 0 {
+		return nil
+	}
+	defer clear(password)
+	if err := os.Unsetenv("MESH_ADMIN_PASSWORD"); err != nil {
+		return err
+	}
+	var initialized bool
+	if err := db.QueryRow(`SELECT EXISTS (SELECT 1 FROM admin WHERE id=1)`).Scan(&initialized); err != nil {
+		return err
+	}
+	if initialized {
+		return nil
+	}
+	return insertAdmin(db, password, true)
+}
+
+func insertAdmin(db *sql.DB, password []byte, allowExisting bool) error {
 	if len(password) < 12 || len(password) > 72 {
 		return errors.New("管理员密码须为 12–72 字节")
 	}
@@ -77,16 +106,13 @@ func InitAdmin(dir string, password []byte) error {
 	if err != nil {
 		return err
 	}
-	db, err := openDB(dir)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
 	res, err := db.Exec(`INSERT OR IGNORE INTO admin VALUES (1,?)`, hash)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 && !allowExisting {
 		return errors.New("管理员已经初始化，不能覆盖")
 	}
 	return nil

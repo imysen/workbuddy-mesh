@@ -3,15 +3,38 @@ package center
 import (
 	"context"
 	"errors"
+	"html"
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 )
+
+func (s *server) registerInference(mux *http.ServeMux) {
+	mux.HandleFunc("GET /v1/models", s.infer)
+	mux.HandleFunc("POST /v1/chat/completions", s.infer)
+	mux.HandleFunc("POST /v1/responses", s.infer)
+}
+
+// A dedicated listener never serves the console. Only trust the TCP peer, not forwarded headers.
+func (s *server) lanAPI() http.Handler {
+	mux := http.NewServeMux()
+	s.registerInference(mux)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		addr, err := netip.ParseAddrPort(r.RemoteAddr)
+		ip := addr.Addr().Unmap()
+		if err != nil || (!ip.IsPrivate() && !ip.IsLoopback()) {
+			http.NotFound(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
 
 func (s *server) web() http.Handler {
 	api := http.NewServeMux()
@@ -33,9 +56,9 @@ func (s *server) web() http.Handler {
 	api.HandleFunc("GET /api/v1/audit", s.history)
 	s.management(api)
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/models", s.infer)
-	mux.HandleFunc("POST /v1/chat/completions", s.infer)
-	mux.HandleFunc("POST /v1/responses", s.infer)
+	if s.cfg.APIListen == "" {
+		s.registerInference(mux)
+	}
 	mux.Handle("/api/v1/", s.guard(api))
 	files := http.FileServer(http.Dir(s.cfg.WebDir))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -50,14 +73,22 @@ func (s *server) web() http.Handler {
 		}
 		if path == "/" {
 			w.Header().Set("Cache-Control", "no-store")
-			if s.cfg.CDN != "" && r.URL.Query().Get("local") != "1" {
+			useCDN := s.cfg.CDN != "" && r.URL.Query().Get("local") != "1"
+			if useCDN || s.cfg.APIBaseURL != "" {
 				data, err := os.ReadFile(filepath.Join(s.cfg.WebDir, "index.html"))
 				if err != nil {
 					http.NotFound(w, r)
 					return
 				}
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
-				_, _ = w.Write([]byte(strings.NewReplacer(`"./assets/favicon-32x32.png"`, `"./assets/favicon-32x32.png"`, `"./assets/`, `"`+s.cfg.CDN+`/assets/`).Replace(string(data))))
+				page := string(data)
+				if useCDN {
+					page = strings.NewReplacer(`"./assets/favicon-32x32.png"`, `"./assets/favicon-32x32.png"`, `"./assets/`, `"`+s.cfg.CDN+`/assets/`).Replace(page)
+				}
+				if s.cfg.APIBaseURL != "" {
+					page = strings.Replace(page, "</head>", `<meta name="mesh-api-base" content="`+html.EscapeString(s.cfg.APIBaseURL)+`"></head>`, 1)
+				}
+				_, _ = w.Write([]byte(page))
 				return
 			}
 			http.ServeFile(w, r, filepath.Join(s.cfg.WebDir, "index.html"))
@@ -99,6 +130,9 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer db.Close()
+	if err = bootstrapAdmin(db); err != nil {
+		return err
+	}
 	pair, err := centerIdentity(cfg)
 	if err != nil {
 		return err
@@ -120,6 +154,16 @@ func Run(ctx context.Context, cfg Config) error {
 	defer link.Close()
 	admin := &http.Server{Handler: s.web(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
 	internal := &http.Server{Handler: s.internal(), TLSConfig: s.tlsConfig(pair), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 25 * time.Second, MaxHeaderBytes: 16 << 10}
+	var api *http.Server
+	var lan net.Listener
+	if cfg.APIListen != "" {
+		lan, err = net.Listen("tcp", cfg.APIListen)
+		if err != nil {
+			return err
+		}
+		defer lan.Close()
+		api = &http.Server{Handler: s.lanAPI(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
+	}
 	runCtx, cancelRun := context.WithCancel(ctx)
 	admin.BaseContext = func(net.Listener) context.Context { return runCtx }
 	reconciled := make(chan struct{})
@@ -139,7 +183,12 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 	}()
 	defer func() { cancelRun(); <-reconciled; <-catalogDone }()
-	done := make(chan error, 2)
+	done := make(chan error, 3)
+	if api != nil {
+		api.BaseContext = admin.BaseContext
+		go func() { done <- api.Serve(lan) }()
+		log.Printf("内网 API 就绪 %s", lan.Addr())
+	}
 	go func() { done <- admin.Serve(web) }()
 	go func() { done <- internal.ServeTLS(link, "", "") }()
 	log.Printf("Mesh 中控就绪 管理=%s 内部=%s", web.Addr(), link.Addr())
@@ -165,5 +214,8 @@ func Run(ctx context.Context, cfg Config) error {
 	stop, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	s.closeTerminals()
+	if api != nil {
+		err = errors.Join(err, api.Shutdown(stop))
+	}
 	return errors.Join(err, admin.Shutdown(stop), internal.Shutdown(stop))
 }

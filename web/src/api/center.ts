@@ -82,6 +82,7 @@ export interface AuditEvent {
 }
 
 interface Session {
+  gatewayManaged?: boolean;
   isAuthenticated: boolean;
   csrfToken: string;
 }
@@ -90,6 +91,7 @@ const base = '/api/v1';
 const nodePath = (id: string) => `/nodes/${encodeURIComponent(id)}`;
 let csrfToken = '';
 let sessionRequest = 0;
+let gatewayManaged = false;
 
 export const errorText = (error: unknown) =>
   error instanceof Error ? error.message : '操作失败，请重试。';
@@ -138,11 +140,15 @@ async function session(password?: string) {
     password === undefined
       ? await request<Session>('/session')
       : await request<Session>('/session', 'POST', {password});
-  if (revision === sessionRequest) csrfToken = result.csrfToken;
+  if (revision === sessionRequest) {
+    csrfToken = result.csrfToken;
+    gatewayManaged = result.gatewayManaged === true;
+  }
   return result.isAuthenticated;
 }
 
 export const center = {
+  gatewayManaged: () => gatewayManaged,
   session,
   logout: () => request<void>('/session', 'DELETE'),
   nodes: () => request<MeshNode[]>('/nodes'),

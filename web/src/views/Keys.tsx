@@ -14,7 +14,7 @@ export default function Keys() {
     hashParam('model') || hashParam('create') ? 'create' : undefined,
   );
   const [initial, init] = useState(hashParam('model'));
-  const base = location.origin + '/v1';
+  const base = document.querySelector<HTMLMetaElement>('meta[name="mesh-api-base"]')?.content || location.origin + '/v1';
 
   const close = () => {
     show(undefined);

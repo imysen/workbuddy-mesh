@@ -13,6 +13,7 @@ import (
 var DefaultRepo string
 
 type Config struct {
+	APIListen, APIBaseURL                          string
 	WGSocket, WGEndpoint, CDN                      string
 	DataDir, WebDir, SSHDir                        string
 	Origin, WebListen, InternalListen, InternalURL string
@@ -36,6 +37,16 @@ func FromEnv() (Config, error) {
 		Origin: os.Getenv("MESH_PUBLIC_ORIGIN"), WebListen: env("WEB_LISTEN", "127.0.0.1:18780"), InternalListen: env("INTERNAL_LISTEN", "10.77.61.1:18781"),
 		InternalURL: env("INTERNAL_URL", "https://10.77.61.1:18781"), ReleaseURL: strings.TrimSuffix(os.Getenv("MESH_RELEASE_URL"), "/"), ReleaseManifest: env("RELEASE_MANIFEST", "/app/release.json"),
 		ManifestURL: strings.TrimSpace(os.Getenv("MESH_MANIFEST_URL")), RegistryPrefix: strings.TrimSuffix(strings.TrimSpace(os.Getenv("MESH_REGISTRY_PREFIX")), "/")}
+	c.APIListen, c.APIBaseURL = env("API_LISTEN", ""), env("API_BASE_URL", "")
+	if c.APIListen != "" && c.APIBaseURL == "" {
+		return c, errors.New("独立 API 端口须配置 MESH_API_BASE_URL")
+	}
+	if c.APIBaseURL != "" {
+		u, err := url.Parse(c.APIBaseURL)
+		if err != nil || u.Hostname() == "" || c.APIBaseURL != u.Scheme+"://"+u.Host+"/v1" || (u.Scheme != "https" && u.Scheme != "http") {
+			return c, errors.New("MESH_API_BASE_URL 必须为 http(s)://主机[:端口]/v1")
+		}
+	}
 	if c.CDN != "" && (!validRemoteURL(c.CDN, false) || strings.Contains(c.CDN, "..")) {
 		return c, errors.New("MESH_ASSET_CDN 必须是可信 HTTPS 基址")
 	}

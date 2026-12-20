@@ -42,12 +42,17 @@ MESH_SSH_DIR=/etc/workbuddy-mesh/ssh-keys
 docker compose -f compose.center.yml config --quiet
 docker compose -f compose.center.yml build center
 docker compose -f compose.center.yml up -d --no-build --pull never
+# 仅在未设置 MESH_ADMIN_PASSWORD 且尚未初始化时执行：
 docker compose -f compose.center.yml exec center /app/mesh-center admin init
 ```
 
-首次密码由交互终端隐藏输入，两次一致，12–72 字节。镜像为 `scratch`，直接执行中控命令，没有容器内 shell。未初始化时禁止登录；重复 `init` 不覆盖管理员。管理站只使用自己的管理员账号。镜像内进程使用 UID/GID `10001:10001`，`center_data` 卷保存数据库和中控私有身份。
+首次启动可在私有编排的 `environment` 里直接设置 `MESH_ADMIN_PASSWORD`（12–72 字节），跳过 `admin init`。已存在管理员时不会覆盖密码。不要把包含密码的编排提交到仓库。未配置时仍可使用交互终端隐藏输入两次。镜像为 `scratch`，直接执行中控命令，没有容器内 shell。未初始化时禁止登录；重复 `init` 不覆盖管理员。管理站只使用自己的管理员账号。镜像内进程使用 UID/GID `10001:10001`，`center_data` 卷保存数据库和中控私有身份。
 
-将独立管理域名通过 HTTPS 反向代理到 `http://127.0.0.1:18780`。保持根路径和原始 Origin，允许 WebSocket，不缓存管理 API，不记录 Cookie 和 `Sec-WebSocket-Protocol`。例如宿主机 Nginx 的 HTTPS 站点内：
+**接入一门、推理只走内网**：需要带 Mesh 适配的一门和支持独立监听的中控。中控加入一门所在的外部 Docker 网络，设置网络别名 `mesh-center`，保留 `MESH_WEB_LISTEN=:8080`，移除管理口的主机映射。`MESH_PUBLIC_ORIGIN` 填一门的 HTTPS 来源，不含入口路径。一门设置中启用 WorkBuddy Mesh，管理地址填 `http://mesh-center:8080`，服务密码填首次初始化的管理员密码。此模式不需要下面的独立站点配置。
+
+在中控 `environment` 同时设置 `MESH_API_LISTEN=:8081` 和 `MESH_API_BASE_URL=http://192.168.1.10:18780/v1`，并用 `192.168.1.10:18780:8081/tcp` 映射推理端口（示例 IP 换成 NAS 的 LAN 地址）。保留 WireGuard 端口映射。独立推理口只接受来自私网或回环地址的客户端，仍需 Mesh API Key；不提供管理站，管理口也不再提供 `/v1`。无独立监听配置时沿用同端口模式。
+
+**独立站点模式**：将独立管理域名通过 HTTPS 反向代理到 `http://127.0.0.1:18780`。保持根路径和原始 Origin，允许 WebSocket，不缓存管理 API，不记录 Cookie 和 `Sec-WebSocket-Protocol`。例如宿主机 Nginx 的 HTTPS 站点内：
 
 ```nginx
 location ^~ /v1/ {

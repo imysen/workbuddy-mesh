@@ -1,6 +1,6 @@
 # WorkBuddy Mesh 国内版
 
-> v0.3.0-rc.4：中控与 Worker 独立发版，兼容性按最低 Worker 版本和协议判断。国内模型目录按需查询、DDNS 换址恢复、自动节点接入、激活版本、总览、日志和公共 CDN 见 [运维说明](docs/mesh-operations.md)。首次上线请使用 [CNB 发布指南](docs/cnb-release.md) 与可选的 [S3 模板](docs/cnb-secret.example.yml)。下文离线打包的四文件桶目录不适用于 CNB。
+> v1.0.0：支持通过 Compose 首次初始化管理员密码、接入一门及独立内网推理端口。中控与 Worker 独立发版，兼容性按最低 Worker 版本和协议判断。国内模型目录按需查询、DDNS 换址恢复、自动节点接入、激活版本、总览、日志和公共 CDN 见 [运维说明](docs/mesh-operations.md)。首次上线请使用 [CNB 发布指南](docs/cnb-release.md) 与可选的 [S3 模板](docs/cnb-secret.example.yml)。下文离线打包的四文件桶目录不适用于 CNB。
 
 
 NAS 上运行一个调度中心和独立构建的 React 管理站。边缘节点只运行 Worker。用同一条安装命令，选 `1` 安装二进制 + systemd，选 `2` 部署 Docker Compose 容器。两个发行包可以分别更新，不需要部署一门、WorkBuddy Manager 或旧面板。

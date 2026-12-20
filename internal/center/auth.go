@@ -164,7 +164,7 @@ func (s *server) verify(w http.ResponseWriter, password, action, id string, ss s
 	var hash []byte
 	err := s.db.QueryRow(`SELECT hash FROM admin WHERE id=1`).Scan(&hash)
 	if errors.Is(err, sql.ErrNoRows) {
-		fail(w, 503, "not_initialized", "请先在中控终端执行 mesh-center admin init")
+		fail(w, 503, "not_initialized", "请配置 MESH_ADMIN_PASSWORD 并重启，或在中控终端执行 mesh-center admin init")
 		return false
 	}
 	if err != nil {

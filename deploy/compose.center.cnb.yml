@@ -13,6 +13,8 @@ services:
       - "127.0.0.1:18780:8080/tcp"
       - "10.77.61.1:18781:8443/tcp"
     environment:
+      # 仅首次初始化，已有数据卷不会覆盖管理员密码。
+      MESH_ADMIN_PASSWORD: "${MESH_ADMIN_PASSWORD:-}"
       MESH_ASSET_CDN: "${MESH_ASSET_CDN:-}"
       MESH_RELEASE_REPO: "${MESH_RELEASE_REPO:-}"
       MESH_PUBLIC_ORIGIN: "${MESH_PUBLIC_ORIGIN:?请设置管理后台 HTTPS 来源}"
