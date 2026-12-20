@@ -20,6 +20,7 @@ import (
 )
 
 type session struct {
+	lan     bool
 	Auth    bool   `json:"isAuthenticated"`
 	CSRF    string `json:"csrfToken"`
 	id      string
@@ -94,7 +95,10 @@ func token() string {
 	rand.Read(b[:])
 	return base64.RawURLEncoding.EncodeToString(b[:])
 }
-func (s *server) cookie() *http.Cookie {
+func (s *server) cookie(lan bool) *http.Cookie {
+	if lan {
+		return &http.Cookie{Name: "meshLANAdmin", Path: "/api/v1/", SameSite: http.SameSiteStrictMode, HttpOnly: true}
+	}
 	c := &http.Cookie{Name: "__Host-meshAdmin", Path: "/", SameSite: http.SameSiteStrictMode, HttpOnly: true, Secure: true}
 	if strings.HasPrefix(s.cfg.Origin, "http://") {
 		c.Name = "meshLocalAdmin"
@@ -130,14 +134,14 @@ func (s *server) pruneLocked() {
 		}
 	}
 }
-func (s *server) newSessionLocked(w http.ResponseWriter, auth bool) session {
+func (s *server) newSessionLocked(w http.ResponseWriter, auth, lan bool) session {
 	ttl := 10 * time.Minute
 	if auth {
 		ttl = 8 * time.Hour
 	}
-	ss := session{Auth: auth, CSRF: token(), id: token(), expires: time.Now().Add(ttl)}
+	ss := session{lan: lan, Auth: auth, CSRF: token(), id: token(), expires: time.Now().Add(ttl)}
 	s.sessions[ss.id] = ss
-	c := s.cookie()
+	c := s.cookie(ss.lan)
 	c.Value = ss.id
 	c.MaxAge = int(ttl.Seconds())
 	http.SetCookie(w, c)
@@ -202,12 +206,12 @@ func (s *server) account(w http.ResponseWriter, r *http.Request, ss session) {
 		}
 		s.revokeLocked(ss.id, "")
 		s.audit("login", "", "success")
-		respond(w, 200, s.newSessionLocked(w, true))
+		respond(w, 200, s.newSessionLocked(w, true, ss.lan))
 	case http.MethodDelete:
 		s.mu.Lock()
 		s.revokeLocked(ss.id, "")
 		s.mu.Unlock()
-		c := s.cookie()
+		c := s.cookie(ss.lan)
 		c.MaxAge = -1
 		http.SetCookie(w, c)
 		s.audit("logout", "", "success")
@@ -217,24 +221,31 @@ func (s *server) account(w http.ResponseWriter, r *http.Request, ss session) {
 	}
 }
 func expired(w http.ResponseWriter) { fail(w, 401, "unauthorized", "请重新登录") }
-func (s *server) guard(next http.Handler) http.HandlerFunc {
+func (s *server) consoleOrigin(lan bool) string {
+	if lan {
+		return s.cfg.LANOrigin
+	}
+	return s.cfg.Origin
+}
+func (s *server) guard(next http.Handler, lan bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		isSession := r.URL.Path == "/api/v1/session"
 		write := r.Method != "GET" && r.Method != "HEAD"
-		if (write || r.Header.Get("Origin") != "") && r.Header.Get("Origin") != s.cfg.Origin {
+		if origins := r.Header.Values("Origin"); (write || len(origins) > 0) && (len(origins) != 1 || origins[0] != s.consoleOrigin(lan)) {
 			fail(w, 403, "origin", "请求来源不匹配")
 			return
 		}
 		var sid string
-		if c, e := r.Cookie(s.cookie().Name); e == nil {
+		if c, e := r.Cookie(s.cookie(lan).Name); e == nil {
 			sid = c.Value
 		}
 		s.mu.Lock()
 		s.pruneLocked()
 		ss, ok := s.sessions[sid]
+		ok = ok && ss.lan == lan
 		if !ok && isSession && r.Method == "GET" && len(s.sessions) < 4096 {
-			ss = s.newSessionLocked(w, false)
+			ss = s.newSessionLocked(w, false, lan)
 			ok = true
 		}
 		s.mu.Unlock()

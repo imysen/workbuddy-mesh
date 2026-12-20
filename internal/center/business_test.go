@@ -198,7 +198,7 @@ func TestSnapshotsAtomicReservationAndReceiptQuarantine(t *testing.T) {
 func TestQRClaimRequiresLiveInitiator(t *testing.T) {
 	s := fixture(t)
 	start := func() session {
-		ss := s.newSessionLocked(httptest.NewRecorder(), true)
+		ss := s.newSessionLocked(httptest.NewRecorder(), true, false)
 		runSQL(t, s, `UPDATE auth_tasks SET admin_hash=? WHERE id='west'`, hashText(ss.id))
 		return ss
 	}
@@ -216,7 +216,7 @@ func TestQRClaimRequiresLiveInitiator(t *testing.T) {
 	}
 	ss := start()
 	s.revokeLocked(ss.id, "")
-	s.newSessionLocked(httptest.NewRecorder(), true) // another tab cannot revive it
+	s.newSessionLocked(httptest.NewRecorder(), true, false) // another tab cannot revive it
 	post(409)
 	ss = start()
 	ss.expires = time.Now().Add(-time.Second)

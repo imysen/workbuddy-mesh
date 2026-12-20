@@ -184,3 +184,18 @@ unshare -Urn python3 scripts/smoke-linux.py /path/to/center/mesh-center /path/to
 ```
 
 该检查要求 iproute2 和非特权用户 / 网络命名空间。它只在隔离网络内配置回环地址，使用临时密码、证书和数据，完成网页静态资源、管理员登录、登记、配对、心跳和正常退出检查，不依赖真实 WireGuard、账号或外部 SSH 服务。
+
+
+### 局域网独立登录
+
+中控 v1.0.1 起可在一门之外启用内网管理。默认关闭。将下列项合并进 `services.center`，保留原来的端口和 `MESH_PUBLIC_ORIGIN`，替换示例 IP 和网段。无需升级 Worker。
+
+```yaml
+ports:
+  - "192.168.1.20:18783:8082/tcp"
+environment:
+  MESH_LAN_ORIGIN: "http://192.168.1.20:18783"
+  MESH_LAN_CIDR: "192.168.1.0/24"
+```
+
+用浏览器直接打开 `MESH_LAN_ORIGIN`，使用现有 Mesh 管理员密码。该地址限私网 IPv4 加显式非 80 端口，不带末尾斜杠。容器监听 `MESH_LAN_LISTEN`（默认 `:8082`），仅允许指定网段的 TCP 对端，默认是管理地址所在的 `/24`。必须保留真实源 IP；不信任转发头。此端口使用明文 HTTP，仅绑定可信局域网地址，勿做公网端口映射。该入口仅提供管理页面与管理接口，静态资源从本地加载，登录会话和一门隔离。移除 `MESH_LAN_ORIGIN` 及对应端口映射即可关闭。

@@ -13,6 +13,8 @@ import (
 var DefaultRepo string
 
 type Config struct {
+	LANOrigin, LANListen                           string
+	LANClients                                     netip.Prefix
 	APIListen, APIBaseURL                          string
 	WGSocket, WGEndpoint, CDN                      string
 	DataDir, WebDir, SSHDir                        string
@@ -62,6 +64,20 @@ func FromEnv() (Config, error) {
 	if err != nil || u.Hostname() == "" || c.Origin != u.Scheme+"://"+u.Host || (u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost" || u.Hostname() == "::1"))) {
 		return c, errors.New("MESH_PUBLIC_ORIGIN 必须是完整 HTTPS 来源且不含路径，本地调试可用 http://127.0.0.1:18780")
 	}
+	c.LANOrigin = env("LAN_ORIGIN", "")
+	if c.LANOrigin != "" {
+		host, err := netip.ParseAddrPort(strings.TrimPrefix(c.LANOrigin, "http://"))
+		if err != nil || !host.Addr().Is4() || !host.Addr().IsPrivate() || host.Port() == 0 || host.Port() == 80 || c.LANOrigin != "http://"+host.String() {
+			return c, errors.New("MESH_LAN_ORIGIN 必须为 http://私网IPv4:非默认端口")
+		}
+		c.LANListen = env("LAN_LISTEN", ":8082")
+		subnet := netip.PrefixFrom(host.Addr(), 24).Masked()
+		clients, err := netip.ParsePrefix(env("LAN_CIDR", subnet.String()))
+		if err != nil || !clients.Addr().Is4() || !privateSubnet(clients) || !clients.Contains(host.Addr()) {
+			return c, errors.New("MESH_LAN_CIDR 必须是包含管理地址的私网 IPv4 网段")
+		}
+		c.LANClients = clients.Masked()
+	}
 	addr, err := netip.ParseAddrPort(strings.TrimPrefix(c.InternalURL, "https://"))
 	if err != nil || !strings.HasPrefix(c.InternalURL, "https://") || !addr.Addr().Is4() || !addr.Addr().IsPrivate() || addr.Port() == 0 {
 		return c, errors.New("MESH_INTERNAL_URL 必须为 https://私网IPv4:端口")
@@ -87,6 +103,16 @@ func (c Config) allowed(host string) bool {
 	}
 	for _, p := range c.Workers {
 		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func privateSubnet(p netip.Prefix) bool {
+	for _, block := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
+		network := netip.MustParsePrefix(block)
+		if network.Contains(p.Addr()) && p.Bits() >= network.Bits() {
 			return true
 		}
 	}

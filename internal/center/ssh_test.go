@@ -47,8 +47,8 @@ func sshTestSetup(t *testing.T) *sshTestSite {
 			t.Fatal(err)
 		}
 	}
-	s.first = s.newSessionLocked(httptest.NewRecorder(), true)
-	s.second = s.newSessionLocked(httptest.NewRecorder(), true)
+	s.first = s.newSessionLocked(httptest.NewRecorder(), true, false)
+	s.second = s.newSessionLocked(httptest.NewRecorder(), true, false)
 	return s
 }
 
@@ -62,7 +62,7 @@ func (s *sshTestSite) sshTestHTTP(t *testing.T, ss session, method, path string,
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Origin", s.cfg.Origin)
 	r.Header.Set("X-CSRF-Token", ss.CSRF)
-	c := s.cookie()
+	c := s.cookie(false)
 	c.Value = ss.id
 	r.AddCookie(c)
 	w := httptest.NewRecorder()
@@ -121,7 +121,7 @@ func TestSSHConfigureAndReauthenticate(t *testing.T) {
 		t.Fatal("SSH settings were not persisted")
 	}
 	s.sshTestHTTP(t, s.first, "POST", "nodes/alpha/terminal", map[string]string{"password": "incorrect"}, 403)
-	anonymous := s.newSessionLocked(httptest.NewRecorder(), false)
+	anonymous := s.newSessionLocked(httptest.NewRecorder(), false, false)
 	s.sshTestHTTP(t, anonymous, "POST", "nodes/alpha/terminal", map[string]string{"password": s.password}, 401)
 	if len(s.tickets) != 0 {
 		t.Fatal("failed authentication still issued a ticket")

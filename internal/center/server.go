@@ -36,7 +36,11 @@ func (s *server) lanAPI() http.Handler {
 	})
 }
 
-func (s *server) web() http.Handler {
+func (s *server) web() http.Handler { return s.console(false) }
+
+// The listener selects the security boundary; never choose it from proxy headers.
+func (s *server) console(lan bool) http.Handler {
+	origin := s.consoleOrigin(lan)
 	api := http.NewServeMux()
 	api.HandleFunc("POST /api/v1/nodes/{id}/pair", s.pairHost)
 	api.HandleFunc("GET /api/v1/nodes", s.nodes)
@@ -56,10 +60,10 @@ func (s *server) web() http.Handler {
 	api.HandleFunc("GET /api/v1/audit", s.history)
 	s.management(api)
 	mux := http.NewServeMux()
-	if s.cfg.APIListen == "" {
+	if !lan && s.cfg.APIListen == "" {
 		s.registerInference(mux)
 	}
-	mux.Handle("/api/v1/", s.guard(api))
+	mux.Handle("/api/v1/", s.guard(api, lan))
 	files := http.FileServer(http.Dir(s.cfg.WebDir))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" && r.Method != "HEAD" {
@@ -73,7 +77,7 @@ func (s *server) web() http.Handler {
 		}
 		if path == "/" {
 			w.Header().Set("Cache-Control", "no-store")
-			useCDN := s.cfg.CDN != "" && r.URL.Query().Get("local") != "1"
+			useCDN := !lan && s.cfg.CDN != "" && r.URL.Query().Get("local") != "1"
 			if useCDN || s.cfg.APIBaseURL != "" {
 				data, err := os.ReadFile(filepath.Join(s.cfg.WebDir, "index.html"))
 				if err != nil {
@@ -96,15 +100,22 @@ func (s *server) web() http.Handler {
 		}
 		files.ServeHTTP(w, r)
 	})
-	socket := "wss://" + strings.TrimPrefix(s.cfg.Origin, "https://")
-	if strings.HasPrefix(s.cfg.Origin, "http://") {
-		socket = "ws://" + strings.TrimPrefix(s.cfg.Origin, "http://")
+	socket := "wss://" + strings.TrimPrefix(origin, "https://")
+	if strings.HasPrefix(origin, "http://") {
+		socket = "ws://" + strings.TrimPrefix(origin, "http://")
 	}
 	cdn := ""
-	if u, err := url.Parse(s.cfg.CDN); err == nil && u.Scheme == "https" {
+	if u, err := url.Parse(s.cfg.CDN); !lan && err == nil && u.Scheme == "https" {
 		cdn = " https://" + u.Host
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if lan {
+			peer, err := netip.ParseAddrPort(r.RemoteAddr)
+			if err != nil || !s.cfg.LANClients.Contains(peer.Addr().Unmap()) || "http://"+r.Host != origin {
+				http.NotFound(w, r)
+				return
+			}
+		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Frame-Options", "DENY")
@@ -152,7 +163,20 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer link.Close()
-	admin := &http.Server{Handler: s.web(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
+	newConsole := func(lan bool) *http.Server {
+		return &http.Server{Handler: s.console(lan), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
+	}
+	admin := newConsole(false)
+	var direct *http.Server
+	var directListener net.Listener
+	if cfg.LANOrigin != "" {
+		directListener, err = net.Listen("tcp4", cfg.LANListen)
+		if err != nil {
+			return err
+		}
+		defer directListener.Close()
+		direct = newConsole(true)
+	}
 	internal := &http.Server{Handler: s.internal(), TLSConfig: s.tlsConfig(pair), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 25 * time.Second, MaxHeaderBytes: 16 << 10}
 	var api *http.Server
 	var lan net.Listener
@@ -183,7 +207,12 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 	}()
 	defer func() { cancelRun(); <-reconciled; <-catalogDone }()
-	done := make(chan error, 3)
+	done := make(chan error, 4)
+	if direct != nil {
+		direct.BaseContext = admin.BaseContext
+		go func() { done <- direct.Serve(directListener) }()
+		log.Printf("内网管理就绪 %s", directListener.Addr())
+	}
 	if api != nil {
 		api.BaseContext = admin.BaseContext
 		go func() { done <- api.Serve(lan) }()
@@ -214,6 +243,9 @@ func Run(ctx context.Context, cfg Config) error {
 	stop, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	s.closeTerminals()
+	if direct != nil {
+		err = errors.Join(err, direct.Shutdown(stop))
+	}
 	if api != nil {
 		err = errors.Join(err, api.Shutdown(stop))
 	}

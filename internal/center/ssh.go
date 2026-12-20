@@ -92,8 +92,9 @@ func (s *server) consume(w http.ResponseWriter, ss session, id, key string) (nod
 	return n, ctx, func() { cancel(); s.mu.Lock(); delete(s.terminals, key); s.mu.Unlock(); s.terminalWG.Done() }, true
 }
 func (s *server) connect(w http.ResponseWriter, r *http.Request) {
+	origin := s.consoleOrigin(current(r).lan)
 	protocols := websocket.Subprotocols(r)
-	if r.Method != "GET" || !websocket.IsWebSocketUpgrade(r) || r.URL.RawQuery != "" || r.Header.Get("Origin") != s.cfg.Origin || len(protocols) != 2 || !slices.Contains(protocols, "mesh.ssh.v1") {
+	if r.Method != "GET" || !websocket.IsWebSocketUpgrade(r) || r.URL.RawQuery != "" || r.Header.Get("Origin") != origin || len(protocols) != 2 || !slices.Contains(protocols, "mesh.ssh.v1") {
 		fail(w, 403, "protocol", "无效的终端请求")
 		return
 	}
@@ -112,7 +113,7 @@ func (s *server) connect(w http.ResponseWriter, r *http.Request) {
 	var connected atomic.Bool
 	target := terminal.Target{Address: net.JoinHostPort(n.IP, strconv.Itoa(n.SSH.Port)), User: n.SSH.User, HostKeySHA256: n.SSH.HostKey, KeyPath: s.nodeKey(n), OnReady: func() { connected.Store(true); s.audit("ssh.open", id, "success") }}
 	r.Header.Set("Sec-WebSocket-Protocol", "mesh.ssh.v1")
-	err := terminal.Serve(ctx, w, r, target, s.cfg.Origin)
+	err := terminal.Serve(ctx, w, r, target, origin)
 	if !connected.Load() {
 		s.audit("ssh.open", id, "failure")
 		return
