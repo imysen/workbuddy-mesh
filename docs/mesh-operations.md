@@ -36,7 +36,8 @@ getent group mesh-wg
 
 ## 前端公共 CDN
 
-- 在 CNB 配置 `S3_ENDPOINT`、`S3_BUCKET`、`S3_PREFIX=mesh` 和上传凭证。`BUCKET_PUBLIC_URL=https://static.example.org/mesh` 指向固定 install.sh 的父目录；不使用桶时去掉整组桶配置，安装脚本直接用 CNB。参见 [CNB 密钥模板](cnb-secret.example.yml)。`PUBLISH_WEB_ASSETS=1` 额外发布到 `mesh/web/assets/`。无凭证时可仅预演：
+- CNB 发版的域名和存储设置只放密钥仓，保留最近 10 套不同的前端资源，见 [发布指南](cnb-release.md)。以下是可选 S3 独立上传示例。
+- 在密钥仓配置 `S3_ENDPOINT`、`S3_BUCKET`、`S3_PREFIX=mesh` 和上传凭证。`BUCKET_PUBLIC_URL=https://static.example.org/mesh` 指向固定 install.sh 的父目录；不使用桶时去掉整组桶配置，安装脚本直接用 CNB。参见 [CNB 密钥模板](cnb-secret.example.yml)。`PUBLISH_WEB_ASSETS=1` 额外发布到 `mesh/web/assets/`。无凭证时可仅预演：
 
 ```sh
 pnpm --dir web build

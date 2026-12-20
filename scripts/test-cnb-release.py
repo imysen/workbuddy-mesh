@@ -49,13 +49,17 @@ class ReleaseTest(unittest.TestCase):
             script = self.root/'install.sh'
             script.write_bytes(b'installer')
             digest = release.sha256_file(script)
-            manifest.update(scriptUrl=cfg['BUCKET_PUBLIC_URL']+f'/install/{digest}/install.sh', scriptSha256=digest)
-            (self.root/'latest.json').write_text(json.dumps(manifest))
+            manifest.update(scriptUrl=f'https://cnb.cool/{REPO}/-/releases/download/{VERSION}/install.sh', scriptSha256=digest)
+            pub = self.root/'publish'
+            pub.mkdir()
+            script.rename(pub/'install.sh')
             dist = self.root/'web/dist/assets'
             dist.mkdir(parents=True)
             for name in ('index-aBCDE_12.js','key.pem','raw.js','index-abcdefgh.html','app-11223344.js.map'):
                 (dist/name).write_bytes(b'chunk')
-            args = argparse.Namespace(publish_dir=self.root)
+            manifest['inputs']['web'] = release.web_fingerprint(dist.parent)
+            (pub/'latest.json').write_text(json.dumps(manifest))
+            args = argparse.Namespace(publish_dir=pub, cmd='sync-assets')
             with self.assertRaises(SystemExit):
                 release.cmd_upyun(args)
             secret = dict(UPYUN_OPERATOR='demo',UPYUN_BUCKET='example',UPYUN_SIGNING_KEY='a'*32)
@@ -72,6 +76,71 @@ class ReleaseTest(unittest.TestCase):
             with patch.object(release,'upyun_request', return_value=(200,b'unrelated')) as api, self.assertRaises(SystemExit):
                 release.cmd_upyun(args)
             self.assertEqual(api.call_count, 1)
+            (self.root/'latest.json').write_text(json.dumps(manifest))
+            os.environ.update(secret)
+            with patch.object(release,'upyun_request',return_value=(200,b'installer')) as api, patch.object(release,'check_cdn'):
+                release.cmd_assets(args)
+                self.assertEqual(api.call_count,1)
+                self.assertTrue(api.call_args.args[1].endswith('/install.sh'))
+
+    def test_retention_reuse_rollback_and_retries(self):
+        shared = 'vendor-12345678.js'
+        def version(i):
+            return {shared: 'a'*64, f'index-{i:08}.js': release.hashlib.sha256(str(i).encode()).hexdigest()}
+        index = '_meta/web-history-v1.json'
+        state = dict(schema=1, versions=[version(i) for i in range(10,0,-1)], pending={})
+        objects = {index:json.dumps(state).encode(), 'web/assets/index-00000001.js':b'1',
+                   'web/assets/index-00000002.js':b'changed', 'web/assets/other-12345678.js':b'unknown'}
+        deletes = []
+        def request(method, rel, body=None, mime=None):
+            if method == 'GET':
+                return (200,objects[rel]) if rel in objects else (404,b'')
+            if method == 'PUT':
+                self.assertEqual((rel,mime),(index,'application/json'))
+                objects[rel] = body
+                return 200,b''
+            self.assertEqual(method,'DELETE')
+            self.assertIn(rel.split('/')[-1],json.loads(objects[index])['pending'])
+            deletes.append(rel)
+            if len(deletes) == 1:
+                return 403,b''
+            del objects[rel]
+            return 200,b''
+        release.retain_assets(request,version(10),10)
+        self.assertEqual(deletes,[])
+        release.retain_assets(request,version(11),10)
+        self.assertEqual(len(json.loads(objects[index])['versions']),10)
+        release.retain_assets(request,version(1),10)  # rollback rescues a queued asset
+        self.assertEqual(len(deletes),1)
+        self.assertEqual(list(json.loads(objects[index])['pending']),['index-00000002.js'])
+        release.retain_assets(request,version(12),10)
+        self.assertEqual(len(deletes),1)
+        objects['web/assets/index-00000002.js']=b'2'
+        release.retain_assets(request,version(12),10)
+        self.assertEqual(deletes,['web/assets/index-00000001.js','web/assets/index-00000002.js'])
+        self.assertEqual(json.loads(objects[index])['pending'],{})
+        self.assertIn('web/assets/other-12345678.js',objects)
+
+    def test_inventory_integrity_and_paths(self):
+        current = {'index-abcdefgh.js':'a'*64}
+        for bad in ['../evil-12345678.js','install.sh','index.html','a.js.map','key.pem','web/assets/index-abcdefgh.js']:
+            with self.assertRaises(ValueError):
+                release.retention_plan(dict(schema=1,versions=[],pending={bad:'b'*64}),current,10)
+        with self.assertRaises(ValueError):
+            release.retention_plan(dict(schema=1,versions=[],pending={'index-abcdefgh.js':'b'*64}),current,10)
+        old = dict(schema=1,versions=[{'old-12345678.js':'a'*64}],pending={})
+        with patch.object(release,'upyun_request',side_effect=[(200,json.dumps(old).encode()),(200,b''),(200,b'corrupt')]) as req:
+            with self.assertRaises(ValueError):
+                release.retain_assets(req,current,1)
+            self.assertEqual([c.args[0] for c in req.call_args_list],['GET','PUT','GET'])
+
+    @patch.dict(os.environ, BUCKET, clear=True)
+    def test_no_storage_details_in_ci_errors(self):
+        args = argparse.Namespace(publish_dir=self.root,cmd='sync-assets')
+        with patch.object(release,'publish_bucket',side_effect=RuntimeError(str(BUCKET))), self.assertRaises(SystemExit) as err:
+            release.cmd_assets(args)
+        for name in ('S3_ENDPOINT','BUCKET_PUBLIC_URL','AWS_SECRET_ACCESS_KEY'):
+            self.assertNotIn(BUCKET[name],str(err.exception))
 
     def test_independent_versions(self):
         first = release.make_plan({},HASHES)['manifest']
@@ -139,10 +208,11 @@ class ReleaseTest(unittest.TestCase):
                 text = self.env.read_text()
                 self.assertIn(VERSION, text)
                 self.assertNotIn('test-', text)
-                self.assertEqual('https://cdn.example.org/mesh' in text, bool(settings))
+                self.assertNotIn('https://cdn.example.org/mesh', text + self.env.with_suffix('.plan.json').read_text())
         for override in ({'CNB_REPO_SLUG_LOWERCASE': ''}, {'CNB_TOKEN': ''}, {'S3_ADDRESSING_STYLE': 'bad'}, {'CNB_BRANCH': 'v1;echo'},
                          {'S3_BUCKET': 'example'}, {'PUBLISH_WEB_ASSETS': '1'}, {**BUCKET, 'S3_PREFIX': '../bad'}):
             with patch.dict(os.environ, {**CNB, **override}, clear=True), self.assertRaises(SystemExit):
+                release.bucket_config()
                 release.cmd_preflight(self.opts)
 
     @patch.dict(os.environ, CNB, clear=True)
@@ -207,7 +277,10 @@ class ReleaseTest(unittest.TestCase):
             if url == failure:
                 raise SystemExit('Public object unavailable')
         meta = dict(id='mock', upload_url='https://storage.example.org/test', verify_url='https://api.cnb.cool/test')
-        for failure in (base + '/install.sh', BUCKET['BUCKET_PUBLIC_URL'] + '/install.sh', None):
+        self.assertNotIn('assetBase', opts.manifest.read_text())
+        self.assertNotIn(BUCKET['BUCKET_PUBLIC_URL'], opts.manifest.read_text())
+        self.assertEqual(json.loads(opts.manifest.read_bytes())['scriptUrl'], base + '/install.sh')
+        for failure in (base + '/install.sh', None):
             calls = []
             with patch.object(release.subprocess, 'run', git_and_aws), patch.object(release, 'cnb_api', return_value=meta) as api, \
                     patch.object(release.urllib.request, 'urlopen'), patch.object(release, 'verify_public', check):
@@ -220,8 +293,7 @@ class ReleaseTest(unittest.TestCase):
                     self.assertFalse(any(c[:2] == ['git','tag'] for c in calls))
                     self.assertEqual(api.call_args_list[0].args[-1]['target_commitish'], COMMIT)
                     self.assertIn('HEAD:main', calls[-1])
-                    self.assertIn('s3://example/mesh/install.sh', calls[-2])
-                    self.assertIn('s3://example/mesh/web/assets', calls[-3])
+                    self.assertTrue(all(c[0] == 'git' for c in calls))
         first = json.loads(opts.manifest.read_bytes())
         plan = release.make_plan(first,dict(HASHES,center='new'))
         Path(os.environ['RELEASE_PLAN']).write_text(json.dumps(plan))

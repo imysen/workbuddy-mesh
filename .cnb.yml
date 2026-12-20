@@ -54,22 +54,14 @@ main:
       lock: {key: mesh-release, wait: true}
       docker: *build_env
       services: [docker]
-      env:
-        MESH_STORAGE: upyun
-        BUCKET_PUBLIC_URL: https://cdn.example.invalid/mesh
-        PUBLISH_WEB_ASSETS: '1'
       stages:
         - *tools
         - *quality
-        - name: 校验源码标签、同仓 Release 和可选桶配置
+        - name: 校验源码标签与同仓 Release
           script: |
             set -eu
             python3 scripts/cnb-release.py preflight --remote --env-file .cnb-release.env || exit $?
             docker buildx version
-            if [ -n "${S3_BUCKET:-}" ] && ! command -v aws >/dev/null 2>&1; then
-              apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends awscli
-            fi
-
         - name: 编译产物并准备多架构构建上下文
           script: |
             set -eu
@@ -129,13 +121,14 @@ main:
               --out .cnb-stage/publish
             python3 scripts/cnb-release.py verify --manifest .cnb-stage/publish/latest.json --check-files
 
-        - name: Verify and upload public assets to UPYUN
-          imports:
+        - name: 校验并同步静态资源
+          imports: &asset_config
+            - https://cnb.cool/imysen/workbuddy-mesh-secrets/-/blob/main/mesh-assets.yml
             - https://cnb.cool/imysen/workbuddy-mesh-secrets/-/blob/main/mesh-upyun.yml
           script: |
             set -eu
-            . ./.cnb-release.env
-            python3 -I -B scripts/cnb-release.py upload-upyun --publish-dir .cnb-stage/publish
+            set +x
+            python3 -I -B scripts/cnb-release.py sync-assets --publish-dir .cnb-stage/publish
 
         - name: Publish and verify CNB release, then update main
           script: |
@@ -152,6 +145,12 @@ main:
               *-*) ;;
               *) if [ "$BUILD_WORKER" = 1 ]; then docker buildx imagetools create --tag "docker.cnb.cool/$TARGET_REPO/worker:latest" "$WORKER_IMAGE"; fi ;;
             esac
+
+        - name: 发布成功后维护静态资源版本
+          imports: *asset_config
+          script: |
+            set +x
+            python3 -I -B scripts/cnb-release.py retain-assets --publish-dir .cnb-stage/publish
 
 "c*-w*":
   tag_push:

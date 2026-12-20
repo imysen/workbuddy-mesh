@@ -15,10 +15,9 @@
     "worker": "1bdbcf3b607945bdb7124ee75718963b0ad37c4e9380e64400df46cd20871dce"
   },
   "workerRelease": "c0.3.0-rc.5-w0.3.0-rc.5",
-  "assetBase": "https://cdn.example.invalid/mesh",
   "version": "v0.3.0-rc.5",
   "publishedAt": "2026-12-19T14:30:15Z",
-  "scriptUrl": "https://cdn.example.invalid/mesh/install.sh",
+  "scriptUrl": "https://cnb.cool/imysen/workbuddy-mesh/-/releases/download/c0.3.0-rc.5-w0.3.0-rc.5/install.sh",
   "scriptSha256": "2212ee96f8e9a629b82d2e161bce278a3f3f786c60235db3a0a92ef66e1daac5",
   "binary": {
     "amd64Url": "https://cnb.cool/imysen/workbuddy-mesh/-/releases/download/c0.3.0-rc.5-w0.3.0-rc.5/mesh-worker-linux-amd64.tar.gz",

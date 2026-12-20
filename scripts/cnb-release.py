@@ -130,13 +130,17 @@ def fingerprint(items):
     return hashlib.sha256(json.dumps(sorted(items), separators=(',', ':')).encode()).hexdigest()
 
 
+def web_fingerprint(dist):
+    return fingerprint([(x.relative_to(dist).as_posix(), sha256_file(x)) for x in dist.rglob('*') if x.is_file()])
+
+
 def inputs():
     # Inspect exactly the Linux build graphs. Tests, ignored files and unrelated
     # dependencies must not cause spurious Worker releases.
     dist = ROOT/'web/dist'
     if not (dist/'index.html').is_file():
         raise SystemExit('Build web/dist before planning a release')
-    hashes = {'web': fingerprint([(x.relative_to(dist).as_posix(), sha256_file(x)) for x in dist.rglob('*') if x.is_file()]),
+    hashes = {'web': web_fingerprint(dist),
               'installer': hashlib.sha256(lf_bytes(ROOT/'deploy/install.sh')).hexdigest()}
     tool = subprocess.check_output([GO, 'env', 'GOVERSION'], cwd=ROOT, env=linux_env('amd64'), text=True).strip()
     for role in ('center','worker'):
@@ -254,7 +258,6 @@ def check_remote(repo, version):
 
 def cmd_preflight(args):
     repo, requested = release_context()
-    bucket = bucket_config()
     previous_path = ROOT/'latest.json'
     previous = json.loads(previous_path.read_bytes()) if previous_path.is_file() else {}
     if previous and previous.get('schemaVersion')==2:
@@ -275,16 +278,15 @@ def cmd_preflight(args):
         check_remote(repo, version)
     if args.env_file:
         plan_file = Path(args.env_file).with_suffix('.plan.json')
-        m['assetBase'] = bucket[2] if bucket and bucket[3] else ''
         plan_file.write_text(json.dumps(plan),encoding='utf8')
-        values = {'TARGET_REPO': repo, 'VERSION': version, 'BUCKET_PUBLIC_URL': bucket[2] if bucket else '',
+        values = {'TARGET_REPO': repo, 'VERSION': version,
                   'RELEASE_PLAN':str(plan_file), 'CENTER_VERSION':m['centerVersion'],'WORKER_VERSION':m['workerVersion']}
         for role, changed in plan['build'].items():
             values['BUILD_'+role.upper()] = '1' if changed else '0'
             if not changed:
                 values[role.upper()+'_IMAGE'] = previous['docker'][role+'Image']
         Path(args.env_file).write_text(''.join(f'export {k}={shlex.quote(v)}\n' for k,v in values.items()), encoding='utf-8', newline='\n')
-    print(f'Validated {version} -> {repo}; bucket: {bucket[1] if bucket else "off"}; web: {bool(bucket and bucket[3])}')
+    print(f'Validated {version} -> {repo}')
 
 
 def publish_bucket(pub, previous=None):
@@ -303,16 +305,16 @@ def publish_bucket(pub, previous=None):
         upload_env = {**os.environ, 'AWS_CONFIG_FILE': str(profile), 'AWS_PROFILE': 'default'}
         upload_env.pop('CNB_TOKEN', None)
         current = json.loads((pub/'latest.json').read_bytes()) if (pub/'latest.json').exists() else {}
-        if web and (previous.get('assetBase')!=public or previous.get('inputs',{}).get('web')!=current.get('inputs',{}).get('web')):
+        if web and (not previous or previous.get('inputs',{}).get('web')!=current.get('inputs',{}).get('web')):
             subprocess.run([sys.executable, str(ROOT / 'scripts/publish-assets.py'), '--endpoint', endpoint,
                             '--destination', dest + '/web/assets', '--public-base', public + '/web/assets', '--upload'],
-                           check=True, env=upload_env)
+                           check=True, env=upload_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         script = pub / 'install.sh'
-        if previous.get('scriptUrl')==public+'/install.sh' and previous.get('scriptSha256')==current.get('scriptSha256'):
+        if previous and previous.get('scriptSha256')==current.get('scriptSha256'):
             return
         subprocess.run(['aws', '--endpoint-url', endpoint, 's3', 'cp', str(script), dest + '/install.sh',
                         '--content-type', 'text/plain; charset=utf-8', '--cache-control', 'no-cache, no-store, must-revalidate'],
-                       check=True, env=upload_env)
+                       check=True, env=upload_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     verify_public(public + '/install.sh', script)
 
 
@@ -326,14 +328,8 @@ def installer_path(digest):
     return f'install/{digest}/install.sh'
 
 
-def installer_url(config, base, digest):
-    if config and config[0] == 'upyun':
-        return config[2] + '/' + installer_path(digest)
-    return (config[2] if config else base).rstrip('/') + '/install.sh'
-
-
 def upyun_request(method, uri, operator, signing_key, data=None, mime=None):
-    # PUTs target immutable, content-addressed objects and always replay identical bytes.
+    # Retries replay the same bytes, including for the lock-protected inventory.
     for delay in (0, 2, 5):
         if delay:
             time.sleep(delay)
@@ -355,7 +351,7 @@ def upyun_once(method, uri, operator, signing_key, data=None, mime=None):
         md5 = hashlib.md5(data).hexdigest()
         fields.append(md5)
         headers.update({'Content-MD5': md5, 'Content-Type': mime,
-                        'Cache-Control': 'public, max-age=31536000, immutable'})
+                        'Cache-Control': 'no-store' if mime == 'application/json' else 'public, max-age=31536000, immutable'})
     signature = base64.b64encode(hmac.digest(signing_key, '&'.join(fields).encode(), 'sha1')).decode()
     headers['Authorization'] = f'UPYUN {operator}:{signature}'
     conn = http.client.HTTPSConnection('v0.api.upyun.com', timeout=45)
@@ -391,53 +387,155 @@ def check_cdn(public, rel, data, mime):
     raise SystemExit('Public CDN verification failed: ' + rel)
 
 
+ASSET_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]*-[A-Za-z0-9_-]{8}\.(?:js|css|woff2|svg|png|webp)')
+
+
+def web_files():
+    dist = ROOT/'web/dist'
+    assets = dist/'assets'
+    if assets.is_symlink() or dist.is_symlink() or not assets.is_dir():
+        raise SystemExit('Missing regular Vite assets directory')
+    files = [p for p in sorted(assets.iterdir()) if ASSET_NAME.fullmatch(p.name)
+             and p.is_file() and not p.is_symlink()]
+    if not any(p.suffix == '.js' for p in files):
+        raise SystemExit('Missing Vite JS build')
+    return files
+
+
+def validate_assets(items):
+    if not isinstance(items, dict) or any(not ASSET_NAME.fullmatch(k) or not isinstance(v, str)
+                                         or not SHA256_RE.fullmatch(v) for k, v in items.items()):
+        raise ValueError('Invalid asset inventory')
+
+
+def retention_plan(state, current, keep):
+    if state['schema'] != 1 or not isinstance(state['versions'], list) or not 1 <= keep <= 100:
+        raise ValueError('Invalid retention configuration')
+    pending = state['pending'].copy()
+    validate_assets(pending)
+    known = pending.copy()
+    versions = []
+    for items in [current, *state['versions']]:
+        validate_assets(items)
+        if not any(k.endswith('.js') for k in items):
+            raise ValueError('Incomplete inventory')
+        for name, digest in items.items():
+            if known.setdefault(name, digest) != digest:
+                raise ValueError('Conflicting immutable asset')
+        if items not in versions:
+            versions.append(items)
+    versions = versions[:keep]
+    live = {name for items in versions for name in items}
+    return dict(schema=1, versions=versions, pending={k:v for k,v in known.items() if k not in live})
+
+
+def retain_assets(request, current, keep):
+    # The release lock serializes writers. Never list the bucket or trust a CDN response for deletion.
+    index = '_meta/web-history-v1.json'
+    status, raw = request('GET', index)
+    if status == 404:
+        # First migration: RC.5 was the only published build before retention tracking.
+        seed = json.loads((ROOT/'scripts/assets-rc5.json').read_bytes())
+        old = dict(schema=1, versions=[seed], pending={})
+    elif status == 200:
+        old = json.loads(raw)
+    else:
+        raise ValueError('Cannot read inventory')
+    state = retention_plan(old, current, keep)
+
+    def save():
+        body = json.dumps(state, sort_keys=True, separators=(',', ':')).encode()
+        if request('PUT', index, body, 'application/json')[0] not in (200, 201, 204):
+            raise ValueError('Cannot save inventory')
+        if request('GET', index) != (200, body):
+            raise ValueError('Cannot verify inventory')
+
+    if status == 404 or state != old:
+        save()
+    pending = state['pending']
+    queued = len(pending)
+    removed = 0
+    # Persist the queue before deletion. Missing files and interrupted runs are idempotent.
+    for name, expected in list(pending.items()):
+        rel = 'web/assets/' + name
+        code, data = request('GET', rel)
+        if code == 404:
+            del pending[name]
+        elif code == 200 and hashlib.sha256(data).hexdigest() == expected:
+            result, _ = request('DELETE', rel)
+            if result in (200, 204, 404):
+                del pending[name]
+                removed += int(result != 404)
+            elif result in (401, 403):
+                break
+    if len(pending) != queued:
+        save()
+    print('Retained:', len(state['versions']), 'removed:', removed, 'pending:', len(pending))
+
+
 def cmd_upyun(args):
-    config = bucket_config()
-    if not config or config[0] != 'upyun':
-        raise SystemExit('Missing UPYUN configuration')
-    _, _, public, web = config
+    _, _, public, web = bucket_config()
+    keep = int(os.environ.get('CDN_KEEP_RELEASES', '10'))
+    if not 1 <= keep <= 100:
+        raise ValueError('Invalid retention count')
     bucket, operator, key = (os.environ.pop('UPYUN_' + k, '') for k in ('BUCKET', 'OPERATOR', 'SIGNING_KEY'))
     if not (re.fullmatch(r'[A-Za-z0-9_-]+', bucket) and re.fullmatch(r'[A-Za-z0-9_-]+', operator)
             and re.fullmatch(r'[a-f0-9]{32}', key)):
-        raise SystemExit('Invalid UPYUN credentials')
+        raise SystemExit('Invalid storage credentials')
+
+    def request(method, rel, *args):
+        return upyun_request(method, f'/{bucket}/mesh/{rel}', operator, key.encode(), *args)
+
     pub = Path(args.publish_dir)
     current = json.loads((pub/'latest.json').read_bytes())
-    previous = load_plan(current['release'])['previous']
-    if current['scriptUrl'] != installer_url(config, '', current['scriptSha256']) or current.get('assetBase') != (public if web else ''):
-        raise SystemExit('Unexpected bucket target')
-    files = []
-    if web and (previous.get('assetBase') != public or previous.get('inputs',{}).get('web') != current['inputs']['web']):
-        dist = ROOT/'web/dist'
-        assets = dist/'assets'
-        if assets.is_symlink() or dist.is_symlink() or not assets.is_dir():
-            raise SystemExit('Missing regular Vite assets directory')
-        for path in sorted(assets.iterdir()):
-            ext = path.suffix[1:]
-            if (ext in ASSET_MIME and path.is_file() and not path.is_symlink()
-                    and re.fullmatch(r'[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8}\.[a-z0-9]+', path.name)):
-                files.append(('web/assets/' + path.name, path, ASSET_MIME[ext]))
-        if not any(path.suffix == '.js' for _,path,_ in files):
-            raise SystemExit('Missing Vite JS build')
+    previous = json.loads((ROOT/'latest.json').read_bytes()) if (ROOT/'latest.json').exists() else {}
+    # A Worker-only release must not publish a different frontend or evict an existing one.
+    web = web and current['centerVersion'] != previous.get('centerVersion')
+    if web and web_fingerprint(ROOT/'web/dist') != current['inputs']['web']:
+        raise ValueError('Build changed after release planning')
+    paths = web_files() if web else []
+    if args.cmd == 'retain-assets':
+        if web:
+            retain_assets(request, {p.name:sha256_file(p) for p in paths}, keep)
+        return
+    files = [('web/assets/' + p.name, p, ASSET_MIME[p.suffix[1:]]) for p in paths]
     script = pub/'install.sh'
     if script.is_symlink() or sha256_file(script) != current['scriptSha256']:
         raise SystemExit('Invalid installer')
-    if previous.get('scriptUrl') != current['scriptUrl'] or previous.get('scriptSha256') != current['scriptSha256']:
-        files.append((installer_path(current['scriptSha256']), script, 'text/plain; charset=utf-8'))
-    for rel,path,mime in files:
-        uri = f'/{bucket}/mesh/{rel}'
+    files.append((installer_path(current['scriptSha256']), script, 'text/plain; charset=utf-8'))
+    uploaded = 0
+    for rel, path, mime in files:
         data = path.read_bytes()
-        status, old = upyun_request('GET', uri, operator, key.encode())
+        status, old = request('GET', rel)
         if status not in (200, 404):
-            raise SystemExit(f'UPYUN read failed: HTTP {status}')
+            raise SystemExit('Origin read failed')
         if status == 200 and old != data:
-            raise SystemExit('Refusing to replace a different object: ' + rel)
+            raise SystemExit('Refusing to change immutable content')
         if status == 404:
-            status, _ = upyun_request('PUT', uri, operator, key.encode(), data, mime)
+            status, _ = request('PUT', rel, data, mime)
             if status not in (200, 201, 204):
-                raise SystemExit(f'UPYUN upload failed: HTTP {status}')
+                raise SystemExit('Upload failed')
+            uploaded += 1
         check_cdn(public, rel, data, mime)
-        print('Verified CDN object:', rel)
-    print('Verified CDN objects:', len(files))
+    print('Verified:', len(files), 'uploaded:', uploaded, 'reused:', len(files)-uploaded)
+
+
+def cmd_assets(args):
+    # A provider exception can contain an endpoint, signed URL or full CLI arguments.
+    # Never send its text, traceback or subprocess output to a public build log.
+    try:
+        config = bucket_config()
+        if not config:
+            raise ValueError('Missing storage configuration')
+        if config[0] == 'upyun':
+            cmd_upyun(args)
+        elif args.cmd == 'sync-assets':
+            publish_bucket(Path(args.publish_dir))
+    except (Exception, SystemExit):
+        if args.cmd == 'retain-assets':
+            print('WARNING: asset maintenance incomplete; retry on next release.')
+            return
+        raise SystemExit('Asset synchronization failed. Check private settings and object availability.') from None
 
 
 def verify_public(url, path):
@@ -602,8 +700,8 @@ def cmd_manifest(args):
     out.mkdir(parents=True, exist_ok=True)
 
     script_base = args.script_base.rstrip('/')
-    if not HTTPS_URL_RE.fullmatch(script_base):
-        raise SystemExit(f'Invalid --script-base: {script_base}')
+    if not HTTPS_URL_RE.fullmatch(script_base) or script_base != f"https://cnb.cool/{os.environ['TARGET_REPO']}/-/releases/download/{version}":
+        raise SystemExit('Invalid --script-base')
 
     plan = load_plan(version)
     m = plan['manifest']
@@ -620,7 +718,7 @@ def cmd_manifest(args):
     manifest = {
         **(m if 'release' in m else {}), 'version': m['workerVersion'],
         'publishedAt': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-        'scriptUrl': installer_url(bucket_config(), script_base, legacy['script']),
+        'scriptUrl': script_base + '/install.sh',
         'scriptSha256': legacy['script'], 'binary':binary,
         'docker': {k:v for k,v in [('workerImage',args.worker_image.strip()),('centerImage',args.center_image.strip())] if v},
     }
@@ -718,8 +816,7 @@ def cmd_publish_cnb(args):
         raise SystemExit('Invalid release target')
     manifest = json.loads((pub / 'latest.json').read_bytes())
     base = f'https://cnb.cool/{repo}/-/releases/download/{version}'
-    config = bucket_config()
-    if manifest.get('release',manifest['version']) != version or manifest['scriptUrl'] != installer_url(config, base, manifest['scriptSha256']):
+    if manifest.get('release',manifest['version']) != version or manifest['scriptUrl'] != base + '/install.sh' or 'assetBase' in manifest:
         raise SystemExit('Release settings changed after build')
     # Keep credentials out of command arguments, exceptions and the cloned .git/config.
     auth = base64.b64encode(('cnb:' + token).encode()).decode()
@@ -791,8 +888,6 @@ def cmd_publish_cnb(args):
             verify_public(base + '/' + filename, fpath)
             print(f'Uploaded {filename} to CNB Release {version}')
 
-        if not config or config[0] != 'upyun':
-            publish_bucket(pub,plan['previous'])
         subprocess.run(['git', 'push', 'origin', 'HEAD:main'], cwd=clone_dir, env=git_env, check=True)
 
 
@@ -824,9 +919,10 @@ def main():
     p_ver.add_argument('--check-files', action='store_true')
     p_ver.set_defaults(func=cmd_verify)
 
-    cdn = sub.add_parser('upload-upyun')
-    cdn.add_argument('--publish-dir', required=True)
-    cdn.set_defaults(func=cmd_upyun)
+    for name in ('sync-assets', 'retain-assets'):
+        cdn = sub.add_parser(name)
+        cdn.add_argument('--publish-dir', required=True)
+        cdn.set_defaults(func=cmd_assets)
 
     p_pub = sub.add_parser('publish-cnb')
     p_pub.add_argument('--repo', required=True)

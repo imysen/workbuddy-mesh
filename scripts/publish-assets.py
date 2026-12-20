@@ -17,7 +17,8 @@ files=[f for f in assets.iterdir() if f.is_file() and not f.is_symlink() and re.
 if not any(f.suffix=='.js' for f in files): raise SystemExit('Missing Vite JS build')
 for f in sorted(files):
     target=args.destination.rstrip('/')+'/'+f.name
-    print(target)
+    if not args.upload:
+        print(f.name)
     if args.upload:
         if args.public_base:
             url=args.public_base.rstrip('/')+'/'+f.name
@@ -28,7 +29,8 @@ for f in sorted(files):
             except urllib.error.HTTPError as exc:
                 if exc.code not in (403,404):
                     raise
-        subprocess.run(['aws','--endpoint-url',args.endpoint,'s3','cp',str(f),target,'--content-type',types[f.suffix[1:]],'--cache-control','public,max-age=31536000,immutable'],check=True)
+        if subprocess.run(['aws','--endpoint-url',args.endpoint,'s3','cp',str(f),target,'--content-type',types[f.suffix[1:]],'--cache-control','public,max-age=31536000,immutable'],check=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode:
+            raise SystemExit('Asset upload failed')
         if args.public_base:
             with urllib.request.urlopen(args.public_base.rstrip('/')+'/'+f.name, timeout=30) as response:
                 if not response.url.startswith('https://') or response.read(f.stat().st_size+1) != f.read_bytes():
