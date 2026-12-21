@@ -19,7 +19,7 @@ const states = {
   disabled: '已停用',
 } as const;
 
-type DialogState = {type: 'add'} | {type: 'install' | 'ssh' | 'manage' | 'terminal'; node: MeshNode};
+type DialogState = {type: 'add'} | {type: 'install' | 'ssh' | 'manage' | 'remove' | 'terminal'; node: MeshNode};
 
 interface NodeDialogProps {
   node: MeshNode;
@@ -219,6 +219,14 @@ export default function Nodes() {
                               >
                                 管理
                               </button>
+                              <button
+                                type="button"
+                                className="xs danger"
+                                aria-label={`删除节点 ${n.name}`}
+                                onClick={() => show({type: 'remove', node: n})}
+                              >
+                                删除
+                              </button>
                             </div>
                           </td>
                         </tr>
@@ -265,7 +273,10 @@ export default function Nodes() {
         />
       )}
       {props && d?.type === 'install' && <Install {...props} />}
-      {props && d?.type === 'manage' && <Manage {...props} />}
+      {props && d?.type === 'manage' && (
+        <Manage {...props} remove={() => show({type: 'remove', node: props.node})} />
+      )}
+      {props && d?.type === 'remove' && <RemoveNode {...props} />}
       {props && d?.type === 'ssh' && <SSH {...props} />}
       {props && d?.type === 'terminal' && (
         <Suspense fallback={<Notice loading />}>
@@ -549,9 +560,61 @@ function Install({node, close, refresh}: NodeDialogProps) {
   );
 }
 
-function Manage({node: n, close, refresh}: NodeDialogProps) {
+function HostCleanup({n}: {n: MeshNode}) {
+  return (
+    <details>
+      <summary>已安装过的宿主机：查看本机清理说明</summary>
+      <p>仅在节点宿主机上以 root 执行。确认 wg0 专供这个节点使用，并确保还有其他登录方式，再停用隧道。</p>
+      <pre className="code-box">{`sed -i '/ mesh-${n.nodeId}$/d' /root/.ssh/authorized_keys
+if systemctl cat mesh-wg-ddns.timer >/dev/null 2>&1; then
+  systemctl disable --now mesh-wg-ddns.timer
+  systemctl stop mesh-wg-ddns.service
+fi
+systemctl disable --now wg-quick@wg0`}</pre>
+    </details>
+  );
+}
+
+function RemoveNode({node, close, refresh}: NodeDialogProps) {
+  const [n, setNode] = useState(node);
   const a = useAction();
-  const [mode, set] = useState<'toggle' | 'remove' | 'retire'>();
+  return (
+    <Sheet title="删除节点" description={`${n.name} · ${n.nodeId} · ${n.wireGuardIp}`} busy={a.busy} close={close}>
+      {n.isEnabled ? (
+        <p>请先停用此节点，停止分配新请求。停用后还需单独确认删除。</p>
+      ) : (
+        <>
+          <p>确定删除节点「{n.name}」？删除后将撤销节点身份，无法恢复此登记。</p>
+          {n.managed && <p>中控将移除该节点的 WireGuard 对端和受管 SSH 密钥，并释放地址。宿主机上的 Worker 不会自动卸载。</p>}
+          {n.managed && <HostCleanup n={n} />}
+        </>
+      )}
+      <p className="hint">有绑定账号、未结束的请求或升级任务时，无法删除节点。</p>
+      <Notice error={a.error} />
+      <div className="acts" style={{marginTop: 16}}>
+        <button type="button" disabled={a.busy} onClick={close}>取消</button>
+        {n.isEnabled ? (
+          <button key="disable" type="button" className="primary" disabled={a.busy} onClick={() => a.run(async () => {
+            setNode(await center.enable(n.nodeId, false));
+            pushToast('节点已停用', 'ok');
+            await refresh();
+          })}>先停用节点</button>
+        ) : (
+          <button key="delete" type="button" className="danger" disabled={a.busy} onClick={() => a.run(async () => {
+            await center.remove(n.nodeId);
+            pushToast('节点已删除', 'ok');
+            close();
+            await refresh();
+          })}>确认删除</button>
+        )}
+      </div>
+    </Sheet>
+  );
+}
+
+function Manage({node: n, close, refresh, remove}: NodeDialogProps & {remove: () => void}) {
+  const a = useAction();
+  const [mode, set] = useState<'toggle' | 'retire'>();
   const [confirmId, setConfirmId] = useState('');
   const [password, pw] = useState('');
   const [force, setForce] = useState(false);
@@ -572,20 +635,7 @@ function Manage({node: n, close, refresh}: NodeDialogProps) {
         ]}
       />
       <Notice error={a.error} />
-      {(mode === 'remove' || mode === 'retire') && n.managed && (
-        <>
-          <p>
-            解绑会移除中控 peer。节点侧以 root 运行下列命令，仅清理这个节点的授权行；确认 wg0
-            是本次专用隧道后再停用。
-          </p>
-          <pre className="code-box">{`sed -i '/ mesh-${n.nodeId}$/d' /root/.ssh/authorized_keys
-if systemctl cat mesh-wg-ddns.timer >/dev/null 2>&1; then
-  systemctl disable --now mesh-wg-ddns.timer
-  systemctl stop mesh-wg-ddns.service
-fi
-systemctl disable --now wg-quick@wg0`}</pre>
-        </>
-      )}
+      {mode === 'retire' && n.managed && <HostCleanup n={n} />}
       {!mode && n.ssh.enabled && n.ssh.keyAvailable && (
         <form
           className="fbar"
@@ -631,11 +681,7 @@ systemctl disable --now wg-quick@wg0`}</pre>
       ) : mode ? (
         <>
           <p style={{fontSize: 13, color: 'var(--ink-2)'}}>
-            {mode === 'remove'
-              ? '解绑会撤销终端与节点身份。只有无账号且在途请求已释放的节点才能解绑。'
-              : n.isEnabled
-                ? '停用后不再分配新请求。'
-                : '确认允许该节点重新接收请求？'}
+            {n.isEnabled ? '停用后不再分配新请求。' : '确认允许该节点重新接收请求？'}
           </p>
           <div className="acts" style={{justifyContent: 'flex-end'}}>
             <button type="button" disabled={a.busy} onClick={() => set(undefined)}>
@@ -643,19 +689,18 @@ systemctl disable --now wg-quick@wg0`}</pre>
             </button>
             <button
               type="button"
-              className={mode === 'remove' ? 'danger' : 'primary'}
+              className="primary"
               disabled={a.busy}
               onClick={() =>
                 a.run(async () => {
-                  if (mode === 'remove') await center.remove(n.nodeId);
-                  else await center.enable(n.nodeId, !n.isEnabled);
-                  pushToast(mode === 'remove' ? '节点已解绑' : `已${label}`, 'ok');
+                  await center.enable(n.nodeId, !n.isEnabled);
+                  pushToast(`已${label}`, 'ok');
                   close();
                   await refresh();
                 })
               }
             >
-              确认{mode === 'remove' ? '解绑' : label}
+              确认{label}
             </button>
           </div>
         </>
@@ -668,8 +713,8 @@ systemctl disable --now wg-quick@wg0`}</pre>
           )}
           {!n.isEnabled && n.certificateSha256 && <button type="button" className="danger" onClick={()=>{pw(''); set('retire')}}>废弃节点</button>}
           {!n.isEnabled && (
-            <button type="button" className="danger" onClick={() => set('remove')}>
-              解绑节点
+            <button type="button" className="danger" onClick={remove}>
+              删除节点
             </button>
           )}
           <button type="button" className="primary" onClick={() => set('toggle')}>

@@ -26,7 +26,7 @@ getent group mesh-wg
 3. 在新宿主机的交互终端中以 root 或有 sudo 权限的用户粘贴一次。命令使用 base64、gzip 和 sha256sum 在本机解包校验，自动配置隧道、SSH，并从激活的 CNB 发布清单指定的地址拉取和校验 install.sh。需要 systemd、sshd、curl，缺少 WireGuard 时 Debian/Ubuntu 可通过 apt 安装；其他系统预装。脚本只允许新的或内容相同的 wg0，默认关闭 WireGuard 固定保活；域名端点由引导脚本安装宿主机 DDNS 检查定时器。选择二进制或 Docker Compose v2。禁止 root 公钥登录时会停止，不更改 sshd 或 sudoers。已接入的普通 SSH 用户能否 sudo 取决于宿主机已有授权，非交互升级需 `sudo -n`。
 4. 点击“验证宿主机并绑定”，复验中控密码。仅自动节点首次允许经已核对的 WG peer 和独立密钥登录 root:22，读取公开证书指纹并固定双指纹。此后 SSH 终端和远程升级均验证主机指纹。Worker 本身无宿主机 root 权限。安装失败可重跑同一脚本。
 5. 新版安装命令落地可信中控证书和地址，`sudo mesh-worker-ctl upgrade` 使用本机 Worker 身份通过双向 TLS 取中控激活清单，需 Python 3 或 jq。中控不可达则停止；旧安装先从中控执行一次新版升级。固定入口脚本地址更新时若与目标版本 SHA 不符，使用同一 CNB Release 下的不可变脚本并再次校验。
-6. 清理账号归属并排空请求，停用后解绑，按提示在节点本机删除本节点的授权行、先停用 `mesh-wg-ddns.timer` 并停止对应 service（若已安装），再停止专用 wg0。保留状态目录，按需另行清理。解绑会删除中控侧的受管 peer 和受管 SSH 密钥；已有手工 peer 不受影响。若回收失败，先核对配置和 helper 日志。
+6. 在节点列表点击「删除」，已启用的节点先停用。清理账号归属并排空请求，核对名称、节点 ID 和地址后点击「确认删除」。若已安装 Worker，按提示在节点本机删除本节点的授权行、先停用 `mesh-wg-ddns.timer` 并停止对应 service（若已安装），再停止专用 wg0。保留状态目录，按需另行清理。删除节点会移除中控侧的受管 peer 和受管 SSH 密钥；已有手工 peer 不受影响。若回收失败，先核对配置和 helper 日志。
 
 ## DDNS 换址恢复（RC.2 起）
 

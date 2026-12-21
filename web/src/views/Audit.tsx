@@ -9,7 +9,7 @@ const actions: Record<string, string> = {
   'node.create': '添加节点',
   'node.enable': '启用节点',
   'node.disable': '停用节点',
-  'node.delete': '解绑节点',
+  'node.delete': '删除节点',
   'node.confirm': '确认 Worker 指纹',
   'ssh.configure': '保存 SSH 设置',
   'ssh.ticket': '申请终端连接',

@@ -338,3 +338,42 @@ it('旧待接入节点只在明确要求时补发，不误给 Worker 单独安�
   expect(issue).toHaveBeenCalledWith(node.nodeId,'test-only');
   expect(button('复制安装命令')).toBeTruthy();
 });
+
+describe('删除节点', () => {
+  const disabled: MeshNode = {...node, managed: true, isEnabled: false, state: 'disabled',
+    ssh: {user: '', port: 22, hostKeySha256: '', enabled: false, keyAvailable: false}};
+  it('已停用且尚未上报的节点可直接打开删除确认，取消不删除，成功后刷新列表', async () => {
+    vi.spyOn(center, 'nodes').mockResolvedValueOnce([disabled]).mockResolvedValue([]);
+    const remove = vi.spyOn(center, 'remove').mockResolvedValue(undefined);
+    render(<Nodes />);
+    await screen.findByRole('button', {name: '删除节点 测试节点'});
+    await click('删除节点 测试节点');
+    const dialog = screen.getByRole('dialog', {name: '删除节点'});
+    expect(dialog.textContent).toContain(disabled.wireGuardIp);
+    expect(dialog.textContent).toContain('受管 SSH 密钥');
+    await click('取消');
+    expect(remove).not.toHaveBeenCalled();
+    await click('管理 测试节点');
+    await click('删除节点');
+    await click('确认删除');
+    expect(remove).toHaveBeenCalledExactlyOnceWith(disabled.nodeId);
+    expect(screen.getByText('暂无节点')).toBeTruthy();
+  });
+  it('启用中的节点须单独停用，删除受阻时保留节点并显示错误', async () => {
+    const enabled = {...disabled, isEnabled: true, state: 'pending' as const};
+    vi.spyOn(center, 'nodes').mockResolvedValueOnce([enabled]).mockResolvedValue([disabled]);
+    const disable = vi.spyOn(center, 'enable').mockResolvedValue(disabled);
+    const remove = vi.spyOn(center, 'remove').mockRejectedValue(new ApiError(409, 'enabled', '仍有在途请求'));
+    render(<Nodes />);
+    await screen.findByRole('button', {name: '删除节点 测试节点'});
+    await click('删除节点 测试节点');
+    expect(screen.queryByText('确认删除')).toBeNull();
+    expect(disable).not.toHaveBeenCalled();
+    await click('先停用节点');
+    expect(disable).toHaveBeenCalledExactlyOnceWith(disabled.nodeId, false);
+    expect(remove).not.toHaveBeenCalled();
+    await click('确认删除');
+    expect(screen.getByRole('alert').textContent).toContain('仍有在途请求');
+    expect(button('删除节点 测试节点')).toBeTruthy();
+  });
+});
