@@ -275,3 +275,69 @@ func TestEnrollmentShell(t *testing.T) {
 		}
 	}
 }
+
+func TestEnrollmentTools(t *testing.T) {
+	shell, err := exec.LookPath("sh")
+	if err != nil && runtime.GOOS == "windows" {
+		shell = `C:\Program Files\Git\bin\sh.exe`
+		_, err = os.Stat(shell)
+	}
+	if err != nil {
+		t.Skip("sh unavailable")
+	}
+	_, rest, ok := strings.Cut(bootstrap, "ensure_tools()")
+	fn, _, end := strings.Cut(rest, "\nensure_tools\n")
+	if !ok || !end {
+		t.Fatal("missing dependency check")
+	}
+	for _, tc := range []struct {
+		name, manager, present, calls, failure string
+	}{
+		{"opencloudos", "dnf", "ip curl", "install -y wireguard-tools\n", ""},
+		{"partial", "yum", "wg-quick", "install -y wireguard-tools iproute curl\n", ""},
+		{"debian", "apt-get", "wg wg-quick", "update\ninstall -y iproute2 curl\n", ""},
+		{"ready", "", "wg wg-quick ip curl", "", ""},
+		{"unsupported", "", "ip curl", "", "未找到"},
+		{"repo-error", "dnf", "ip curl", "install -y wireguard-tools\n", "安装 wireguard-tools 失败"},
+		{"incomplete", "dnf", "wg ip curl", "install -y wireguard-tools\n", "仍找不到 wg-quick"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, tool := range strings.Fields(tc.present) {
+				if err := os.WriteFile(filepath.Join(dir, tool), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.manager != "" {
+				mock := `#!/bin/sh
+printf '%s\n' "$*" >>calls
+[ "$1" = install ] || exit 0
+case "$scenario" in repo-error) exit 1;; incomplete) exit 0;; esac
+for tool in wg wg-quick ip curl; do printf '#!/bin/sh\nexit 0\n' >"$tool"; done
+"$chmod" +x wg wg-quick ip curl
+`
+				if err := os.WriteFile(filepath.Join(dir, tc.manager), []byte(mock), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := exec.Command(shell, "-c", `set -eu
+umask 077
+fail(){ echo "$1" >&2; exit 1; }
+export chmod="$(command -v chmod)" scenario="$1"
+PATH="$PWD"
+ensure_tools()`+fn+`
+ensure_tools
+ensure_tools
+read choice
+[ "$choice" = 2 ]
+[ "$(umask)" = 0077 ]`, "sh", tc.name)
+			cmd.Dir = dir
+			cmd.Stdin = strings.NewReader("2\n")
+			out, err := cmd.CombinedOutput()
+			calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
+			if (err != nil) != (tc.failure != "") || !strings.Contains(string(out), tc.failure) || string(calls) != tc.calls {
+				t.Fatalf("err=%v output=%s calls=%q", err, out, calls)
+			}
+		})
+	}
+}
