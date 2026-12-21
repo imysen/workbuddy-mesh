@@ -307,7 +307,13 @@ it('回滚中控后，兼容的高版本节点保持在线，回退须明确确�
 it('新宿主机默认一条命令，不再下载配置或请求独立的 Worker 安装命令', async () => {
   vi.spyOn(center,'nodes').mockResolvedValue([]);
   vi.spyOn(center,'releases').mockResolvedValue({centerVersion:'dev',autoEnroll:true,settings:{manifestUrl:''},releases:[]});
-  const create = vi.spyOn(center,'createNode').mockResolvedValue({...node,managed:true,enrollCommand:'demo-command'});
+  const command = ` (
+  cat <<'WGCONF'
+[Interface]
+PrivateKey = $literal
+WGCONF
+)`;
+  const create = vi.spyOn(center,'createNode').mockResolvedValue({...node,managed:true,enrollCommand:command});
   const install = vi.spyOn(center,'install');
   const writeText = vi.fn().mockResolvedValue(undefined);
   vi.stubGlobal('navigator', {...navigator, clipboard:{writeText}});
@@ -318,7 +324,8 @@ it('新宿主机默认一条命令，不再下载配置或请求独立的 Worker
   await click('生成安装命令');
   expect(create).toHaveBeenCalledWith(expect.objectContaining({auto:true,wireGuardIp:''}));
   await click('复制安装命令');
-  expect(writeText).toHaveBeenCalledWith('demo-command');
+  expect(writeText).toHaveBeenCalledWith(command);
+  expect(screen.getByRole('dialog').querySelector('pre')?.textContent).toBe(command);
   expect(install).not.toHaveBeenCalled();
   expect(screen.queryByText(/下载引导脚本|下载 wg0/)).toBeNull();
 });

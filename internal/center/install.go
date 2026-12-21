@@ -1,7 +1,6 @@
 package center
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -30,15 +29,16 @@ type resolvedRelease struct {
 	baseURL     string
 	workerImage string
 	manifestURL string
-	centerArgs  string
+	centerCert  string
+	centerURL   string
 }
 
 func (s *server) resolveRelease(versionOverride string) (*resolvedRelease, string) {
 	st := s.effectiveSettings()
-	centerArgs := ""
+	centerCert := ""
 	if len(s.pair.Certificate) > 0 {
 		cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.pair.Certificate[0]})
-		centerArgs = fmt.Sprintf(" --center-cert '%s' --center-url '%s'", base64.StdEncoding.EncodeToString(cert), st.InternalURL)
+		centerCert = string(cert)
 	}
 
 	// 1. 优先使用中控数据库中已同步并确认的发布清单（支持 CNB / 自有桶 / 版本回退）
@@ -72,7 +72,7 @@ func (s *server) resolveRelease(versionOverride string) (*resolvedRelease, strin
 			workerImage = rewriteImageRegistry(stored.Docker.WorkerImage, st.RegistryPrefix)
 		}
 		return &resolvedRelease{
-			manifest: *stored, centerArgs: centerArgs,
+			manifest: *stored, centerCert: centerCert, centerURL: st.InternalURL,
 			scriptURL:   scriptURL,
 			baseURL:     baseURL,
 			workerImage: workerImage,
@@ -101,7 +101,7 @@ func (s *server) resolveRelease(versionOverride string) (*resolvedRelease, strin
 		return nil, "旧版 Worker 与当前中控不兼容"
 	}
 	return &resolvedRelease{
-		centerArgs: centerArgs, manifest: ReleaseManifest{
+		centerCert: centerCert, centerURL: st.InternalURL, manifest: ReleaseManifest{
 			Version:      legacy.Version,
 			ScriptURL:    base + "/install.sh",
 			ScriptSHA256: legacy.Script,
@@ -116,7 +116,12 @@ func (s *server) resolveRelease(versionOverride string) (*resolvedRelease, strin
 	}, ""
 }
 
-func buildShellArgs(rel *resolvedRelease, configB64 string, upgrade bool, mode string) string {
+// Keep the input readable. Only convert it at the v1 installer's CLI boundary.
+func installerValue(raw string) string {
+	return `"$(printf '%s' '` + strings.ReplaceAll(raw, "'", `'\''`) + `' | base64 | tr -d '\n')"`
+}
+
+func buildShellArgs(rel *resolvedRelease, config string, upgrade bool, mode string) string {
 	var args []string
 	if rel.baseURL != "" {
 		args = append(args, fmt.Sprintf("--base-url '%s'", rel.baseURL))
@@ -147,26 +152,38 @@ func buildShellArgs(rel *resolvedRelease, configB64 string, upgrade bool, mode s
 	}
 	if upgrade {
 		args = append(args, "--upgrade")
-	} else if configB64 != "" {
-		args = append(args, fmt.Sprintf("--config-b64 '%s'", configB64))
+	} else if config != "" {
+		args = append(args, "--config-b64 "+installerValue(config))
 	}
-	return strings.Join(args, " ")
+	if rel.centerCert != "" {
+		args = append(args, "--center-cert "+installerValue(rel.centerCert), fmt.Sprintf("--center-url '%s'", rel.centerURL))
+	}
+	return strings.Join(args, " \\\n    ")
 }
 
-func buildVerifiedCommand(rel *resolvedRelease, configB64 string, upgrade bool, mode string, nonInteractiveSudo bool) string {
-	sudoBranch := `if [ "$(id -u)" = 0 ]; then set -- sh; else set -- sudo sh; fi;`
+func buildVerifiedCommand(rel *resolvedRelease, config string, upgrade bool, mode string, nonInteractiveSudo bool) string {
+	sudo := "sudo"
 	if nonInteractiveSudo {
-		sudoBranch = `if [ "$(id -u)" = 0 ]; then set -- sh; else set -- sudo -n sh; fi;`
+		sudo = "sudo -n"
 	}
-	extra := buildShellArgs(rel, configB64, upgrade, mode) + rel.centerArgs
 	fallback := "exit 1"
 	if b := rel.manifest.Binary; b != nil && strings.HasPrefix(b.AMD64URL, "https://cnb.cool/") && strings.HasSuffix(b.AMD64URL, "/mesh-worker-linux-amd64.tar.gz") {
-		fallback = fmt.Sprintf(`curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 90 '%s/install.sh' -o "$d/install.sh"; printf '%%s  %%s\n' '%s' "$d/install.sh" | sha256sum -c -`, strings.TrimSuffix(b.AMD64URL, "/mesh-worker-linux-amd64.tar.gz"), rel.manifest.ScriptSHA256)
+		fallback = fmt.Sprintf("download '%s/install.sh'", strings.TrimSuffix(b.AMD64URL, "/mesh-worker-linux-amd64.tar.gz"))
 	}
-	return fmt.Sprintf(
-		`(set -eu; d=$(mktemp -d); trap 'rm -f "$d/install.sh"; rmdir "$d"' EXIT; if ! curl -fsSL --proto '=https' --proto-redir '=https' --location --max-redirs 3 --connect-timeout 15 --max-time 90 '%s' -o "$d/install.sh" || ! printf '%%s  %%s\n' '%s' "$d/install.sh" | sha256sum -c -; then %s; fi; %s "$@" "$d/install.sh" %s)`,
-		rel.scriptURL, rel.manifest.ScriptSHA256, fallback, sudoBranch, extra,
-	)
+	return fmt.Sprintf(`(
+  set -eu
+  d=$(mktemp -d)
+  trap 'rm -f "$d/install.sh"; rmdir "$d"' EXIT
+  download() {
+    curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 3 \
+      --connect-timeout 15 --max-time 90 "$1" -o "$d/install.sh" &&
+    printf '%%s  %%s\n' '%s' "$d/install.sh" | sha256sum -c -
+  }
+  download '%s' || %s
+  if [ "$(id -u)" = 0 ]; then set -- sh; else set -- %s sh; fi
+  "$@" "$d/install.sh" \
+    %s
+)`, rel.manifest.ScriptSHA256, rel.scriptURL, fallback, sudo, buildShellArgs(rel, config, upgrade, mode))
 }
 
 func (s *server) install(w http.ResponseWriter, r *http.Request) {
@@ -194,12 +211,11 @@ func (s *server) install(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, out)
 		return
 	}
-	b64 := base64.StdEncoding.EncodeToString(config)
 	out.Ready = true
 	out.Version = rel.manifest.Version
 	out.WorkerImage = rel.workerImage
 	out.Detail = "发布版本 " + rel.manifest.Version + " · 在目标节点的 Linux 终端运行，脚本和程序/镜像都会先核对 SHA-256。"
-	out.Command = buildVerifiedCommand(rel, b64, false, "", false)
+	out.Command = buildVerifiedCommand(rel, string(config), false, "", false)
 	out.UpgradeCommand = buildVerifiedCommand(rel, "", true, "", false)
 	respond(w, 200, out)
 }

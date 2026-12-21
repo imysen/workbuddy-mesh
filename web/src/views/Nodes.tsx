@@ -416,16 +416,13 @@ function Install({node, close, refresh}: NodeDialogProps) {
       {pending && enrollment.enrollCommand && (
         <>
           <h3>一条命令安装</h3>
-          <p>在新宿主机的交互终端粘贴运行。自动配置 wg0 和 SSH，下载并校验安装脚本，选 1 安装二进制，选 2 使用 Docker。</p>
+          <p>将整段 Shell 原文一次粘贴到新宿主机的交互终端运行。自动配置 wg0 和 SSH，下载并校验安装脚本，选 1 安装二进制，选 2 使用 Docker。</p>
           <CopyText className="primary" label="复制安装命令" text={enrollment.enrollCommand} />
           <p className="hint">命令含节点私钥，仅本次显示。请使用不记录历史的终端，勿转发或粘贴到日志。</p>
           <details>
-            <summary>查看命令与脚本来源</summary>
+            <summary>查看 Shell 原文与脚本来源</summary>
             <p className="hint" style={{overflowWrap: 'anywhere'}}>{enrollment.installerUrl}</p>
             <pre className="code-box accent" tabIndex={0}>{enrollment.enrollCommand}</pre>
-            <details><summary>检查解包后的脚本（含私钥）</summary>
-              <pre className="code-box" tabIndex={0}>{enrollment.bootstrap}</pre>
-            </details>
           </details>
         </>
       )}

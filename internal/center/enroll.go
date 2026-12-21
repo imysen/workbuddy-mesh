@@ -1,8 +1,6 @@
 package center
 
 import (
-	"bytes"
-	"compress/gzip"
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -354,14 +352,31 @@ func (s *server) rotatePendingPeer(r *http.Request, n node, pub string) (own str
 	return "", conflict("命令生成失败，已恢复原 peer")
 }
 
-// Pass the private payload on stdin, never as a sudo argument or a download URL.
-// Decode fully and verify before running; reconnect the installer to the terminal.
+// The quoted here-document keeps the raw script out of sudo's arguments and
+// prevents the outer shell from expanding nested heredocs or substitutions.
 func enrollmentCommand(script string) string {
-	var packed bytes.Buffer
-	gz := gzip.NewWriter(&packed)
-	_, _ = gz.Write([]byte(script))
-	_ = gz.Close()
-	return fmt.Sprintf(` (set -eu; if [ "$(id -u)" = 0 ]; then set -- sh; else set -- sudo sh; fi; printf '%%s' '%s' | "$@" -c 'set -eu; umask 077; d=$(mktemp -d); trap "rm -f \"\$d/enroll.sh\"; rmdir \"\$d\"" EXIT; base64 -d | gzip -d >"$d/enroll.sh"; echo "%x  $d/enroll.sh" | sha256sum -c - >/dev/null; sh "$d/enroll.sh" </dev/tty')`, base64.StdEncoding.EncodeToString(packed.Bytes()), sha256.Sum256([]byte(script)))
+	if !strings.HasSuffix(script, "\n") {
+		script += "\n"
+	}
+	end := "MESH_ENROLL"
+	for strings.Contains("\n"+script, "\n"+end+"\n") {
+		end += "_"
+	}
+	return fmt.Sprintf(` (
+  set -eu
+  if [ "$(id -u)" = 0 ]; then set -- sh; else set -- sudo sh; fi
+  "$@" -c '
+    set -eu
+    umask 077
+    d=$(mktemp -d)
+    cleanup() { rm -f "$d/enroll.sh"; rmdir "$d"; }
+    trap cleanup EXIT
+    cat >"$d/enroll.sh"
+    echo "%x  $d/enroll.sh" | sha256sum -c - >/dev/null
+    sh "$d/enroll.sh" </dev/tty
+  ' <<'%s'
+%s%s
+)`, sha256.Sum256([]byte(script)), end, script, end)
 }
 
 func (s *server) sendEnrollment(w http.ResponseWriter, n node, status int, rel *resolvedRelease, st RuntimeSettings, center, host, port, own, pub string, raw []byte, signer ssh.Signer) {
@@ -373,7 +388,7 @@ func (s *server) sendEnrollment(w http.ResponseWriter, n node, status int, rel *
 	if net.ParseIP(host) == nil {
 		watch = strings.NewReplacer("{{center}}", center, "{{host}}", host, "{{port}}", port, "{{peer}}", own, "{{nodekey}}", pub).Replace(ddnsWatch)
 	}
-	script := strings.NewReplacer("{{ddns}}", watch, "{{id}}", id, "{{nodekey}}", pub, "{{center}}", center, "{{conf}}", conf, "{{ssh}}", strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))), "{{install}}", buildVerifiedCommand(rel, b64(cfg), false, "", false)).Replace(bootstrap)
+	script := strings.NewReplacer("{{ddns}}", watch, "{{id}}", id, "{{nodekey}}", pub, "{{center}}", center, "{{conf}}", conf, "{{ssh}}", strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))), "{{install}}", buildVerifiedCommand(rel, string(cfg), false, "", false)).Replace(bootstrap)
 	w.Header().Set("Cache-Control", "no-store")
 	respond(w, status, struct {
 		node

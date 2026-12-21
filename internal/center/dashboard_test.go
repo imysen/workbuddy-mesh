@@ -1,11 +1,10 @@
 package center
 
 import (
-	"bytes"
-	"compress/gzip"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"io"
+	"fmt"
 	"net"
 	"net/http/httptest"
 	"net/netip"
@@ -196,26 +195,13 @@ func TestManagedEnrollmentLifecycle(t *testing.T) {
 	if out.WireGuardIP != "10.77.61.6" || strings.Contains(out.WGConfig, "PersistentKeepalive") || !strings.Contains(out.WGConfig, "Endpoint = edge.example:45182") || !strings.Contains(out.Bootstrap, "mesh-wg-ddns.timer") || !strings.Contains(out.Bootstrap, "host='edge.example'") || !strings.Contains(out.Bootstrap, `from="10.77.61.1"`) || strings.Contains(out.Bootstrap, "{{") {
 		t.Fatal("invalid enrollment payload")
 	}
-	if out.InstallerURL != m.ScriptURL || strings.ContainsAny(out.EnrollCommand, "\r\n") || !strings.Contains(out.Bootstrap, m.ScriptURL) || !strings.Contains(out.Bootstrap, out.WGConfig) || !strings.Contains(out.Bootstrap, m.ScriptSHA256) {
-		t.Fatal("incomplete enrollment command")
+	if out.InstallerURL != m.ScriptURL || !strings.Contains(out.EnrollCommand, out.Bootstrap) || !strings.Contains(out.Bootstrap, m.ScriptURL) || !strings.Contains(out.Bootstrap, out.WGConfig) || !strings.Contains(out.Bootstrap, m.ScriptSHA256) || !strings.Contains(out.Bootstrap, `"nodeId":"test"`) || strings.Contains(out.EnrollCommand, "gzip -d") || strings.Contains(out.EnrollCommand, "base64 -d") {
+		t.Fatal("expected a readable bootstrap with inline WireGuard and Worker configuration")
 	}
-	_, tail, ok := strings.Cut(out.EnrollCommand, `printf '%s' '`)
-	if !ok {
-		t.Fatal("missing payload")
-	}
-	data, _, _ := strings.Cut(tail, "'")
-	buf, err := base64.StdEncoding.DecodeString(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gz, err := gzip.NewReader(bytes.NewReader(buf))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer gz.Close()
-	script, err := io.ReadAll(gz)
-	if err != nil || string(script) != out.Bootstrap {
-		t.Fatal("one-line payload lost configuration")
+	check := exec.Command("sh", "-n")
+	check.Stdin = strings.NewReader(out.EnrollCommand)
+	if check.Err == nil && check.Run() != nil {
+		t.Fatal("generated enrollment shell syntax is invalid")
 	}
 	list := b.call("GET", "/nodes", "", 200, nil).Body.String()
 	if strings.Contains(list, "PrivateKey") || strings.Contains(list, "enrollCommand") {
@@ -285,17 +271,76 @@ func TestEnrollmentShell(t *testing.T) {
 	if err != nil {
 		t.Skip("sh unavailable")
 	}
-	script := "#!/bin/sh\nread answer\nprintf 'choice:%s' \"$answer\"\n"
+	script := `#!/bin/sh
+cat <<'NESTED'
+MESH_ENROLL
+'$HOME' $(echo literal)
+NESTED
+read answer
+printf 'choice:%s' "$answer"`
+	cmd := strings.Replace(enrollmentCommand(script), "</dev/tty", "<choice", 1)
 	for _, uid := range []string{"0", "1000"} {
-		cmd := strings.Replace(enrollmentCommand(script), "</dev/tty", "<choice", 1)
 		prefix := `id(){ echo ` + uid + `; }; sudo(){ "$@"; }; echo 2 >choice; `
 		dir := t.TempDir()
 		run := exec.Command(shell, "-c", prefix+cmd)
 		run.Dir = dir
 		got, err := run.CombinedOutput()
-		if err != nil || string(got) != "choice:2" {
+		if err != nil || string(got) != "MESH_ENROLL\n'$HOME' $(echo literal)\nchoice:2" {
 			t.Fatalf("installer tty failed: %v %s", err, got)
 		}
+	}
+	for _, bad := range []string{strings.Replace(cmd, "read answer", "echo ran >marker", 1), cmd[:strings.Index(cmd, "read answer")]} {
+		run := exec.Command(shell, "-c", `id(){ echo 0; }; echo 2 >choice; `+bad)
+		run.Dir = t.TempDir()
+		if got, err := run.Output(); err == nil || len(got) != 0 {
+			t.Fatal("incomplete or changed input reached the installer")
+		}
+	}
+}
+
+func TestReadableInstaller(t *testing.T) {
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh unavailable")
+	}
+	const config = `{"nodeId":"test","example":"don't expand $HOME"}`
+	const cert = "-----BEGIN CERTIFICATE-----\nexample\n-----END CERTIFICATE-----\n"
+	const installer = `while [ $# -gt 0 ]; do
+  case "$1" in --config-b64|--center-cert) printf '%s' "$2" | base64 -d >>result;; esac
+  shift 2
+done
+`
+	rel := &resolvedRelease{scriptURL: "https://example.test/install.sh", centerCert: cert, centerURL: "https://example.test", manifest: ReleaseManifest{ScriptSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(installer))), Binary: &BinaryRelease{AMD64URL: "https://cnb.cool/test/mesh/mesh-worker-linux-amd64.tar.gz"}}}
+	cmd := buildVerifiedCommand(rel, config, false, "", false)
+	for _, source := range []string{"primary", "fallback", "invalid"} {
+		t.Run(source, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "fixture"), []byte(installer), 0600); err != nil {
+				t.Fatal(err)
+			}
+			prefix := `id(){ echo 0; }
+curl(){
+  case "` + source + `:$*" in
+    primary:*|fallback:*cnb.cool*) src=fixture;;
+    *) src=bad;;
+  esac
+  while [ "$1" != -o ]; do shift; done
+  cat "$src" >"$2"
+}
+echo 'echo invalid >result' >bad
+`
+			run := exec.Command(shell, "-c", prefix+cmd)
+			run.Dir = dir
+			err := run.Run()
+			got, readErr := os.ReadFile(filepath.Join(dir, "result"))
+			if source == "invalid" {
+				if err == nil || !os.IsNotExist(readErr) {
+					t.Fatal("executed an unverified installer")
+				}
+			} else if err != nil || string(got) != config+cert {
+				t.Fatalf("installer input mismatch: %v", err)
+			}
+		})
 	}
 }
 
