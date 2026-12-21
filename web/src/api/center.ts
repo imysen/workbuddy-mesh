@@ -81,6 +81,24 @@ export interface AuditEvent {
   result: string;
 }
 
+export interface RequestPolicy {
+  version: number;
+  mode: 'passthrough' | 'append' | 'replace';
+  prompt: string;
+  replaceIdentity: boolean;
+  identity: string;
+  historyTurns: number;
+  stripNames: boolean;
+  blockedModels: string[];
+}
+
+export interface AssetSettings {
+  version: number;
+  mode: 'inherit' | 'local' | 'custom';
+  baseUrl: string;
+  effectiveUrl: string;
+}
+
 interface Session {
   gatewayManaged?: boolean;
   isAuthenticated: boolean;
@@ -160,8 +178,13 @@ export const center = {
       activeRelease?: {version: string; release?: string} | null;
       autoEnroll: boolean;
       settings: {manifestUrl: string};
+      assets?: AssetSettings;
       releases: {version: string; centerVersion: string; workerVersion: string; workerProtocol: number; compatible: boolean; active: boolean; publishedAt?: string}[];
     }>('/settings'),
+  saveAssets: ({version, mode, baseUrl}: AssetSettings, password: string) =>
+    request<AssetSettings>('/settings/cdn', 'PUT', {
+      version, mode, baseUrl: mode === 'custom' ? baseUrl.trim() : '', password,
+    }),
   sync: (preview = false) => request<{manifest: {version: string; centerVersion?: string; workerProtocol?: number; release?: string}}>('/releases/sync', 'POST', {preview}),
   activate: (version: string) => request('/releases/activate', 'POST', {version}),
   pair: (id: string, password: string) => request<MeshNode>(nodePath(id) + '/pair', 'POST', {password}),
@@ -206,6 +229,8 @@ export const center = {
     request<Authorization>(`${nodePath(nodeId)}/authorizations`, 'POST', accountRef ? {accountRef} : {}),
   cancelAuthorization: (id: string) => request<void>(`/authorizations/${encodeURIComponent(id)}`, 'DELETE'),
   progress: (id: string) => request<Authorization>(`/authorizations/${encodeURIComponent(id)}`),
+  requestPolicy: () => request<RequestPolicy>('/settings/requests'),
+  saveRequestPolicy: (data: RequestPolicy) => request<RequestPolicy>('/settings/requests', 'PUT', data),
   policy: () => request<Policy>('/policy'),
   updatePolicy: (policy: Policy) => request<Policy>('/policy', 'PUT', policy),
   keys: () => request<ApiKey[]>('/keys'),

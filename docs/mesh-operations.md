@@ -34,7 +34,26 @@ getent group mesh-wg
 - `mesh-wg-ddns.timer` 每约 30 秒只读本机 wg0 指定 peer 的接收计数。自最后观测到收包增长起至少 60 秒无新增接收字节，才通过系统 getent 重解析域名。现有地址仍在结果里、解析失败或节点身份不符时不改动。地址变化时仅更新该 peer 的运行时 Endpoint；磁盘保留域名，不重启 wg0。新的业务流量触发建联，最终以中控收到心跳为准。完全空闲也可能触发 DNS 查询，不等于一定断线。实际恢复受 DNS 缓存、采样周期和心跳重试影响。
 - 在宿主机用 `systemctl status mesh-wg-ddns.timer`、`journalctl -u mesh-wg-ddns.service`、`wg show wg0 endpoints` 与 `wg show wg0 latest-handshakes` 检查。首次启动 wg0 仍需要 DNS 可用。手工节点与旧安装不会自动迁移，单独升级 Worker 也不会安装此宿主机定时器。
 
+## 调度配置 → 模型与提示词
+
+中控按请求读取已保存的配置，再将校验后的载荷派给 Worker。默认透传、不裁剪、不移除消息名，黑名单为空。配置对全部客户端密钥生效，无需重启。管理审计只保存操作及结果，不记录提示词内容。
+
+- **系统提示词**：透传保留原文；追加将新 system 消息放在开头连续的 system / developer 之后；替换移除原 system 并在开头放入中控提示词。两种接口都保留 developer。可手填或从本地导入 UTF-8 文本（16 KiB 以内），不读取服务器路径。保存时文本保存在中控数据库，使用时会发送给上游，请勿填写密钥。
+- **身份首句**：只在透传、追加模式下可选，仅改第一条 system 的首段中以 `You are ` 开头的第一句，不改其他角色或登录身份。
+- **历史裁剪**：0 表示不限轮数，1–1000 表示保留最近 N 轮（含当前轮），每个 user 开启一轮。保留 system 和 developer。若裁剪使工具输出失去对应调用，返回 400 `invalid_context`，请增加轮数或关闭裁剪。
+- **出站消息脱敏**：可移除 Chat 中非工具消息的 `name`，不改正文、工具名、参数或调用 ID。Worker 独立构造出站请求头。
+- **模型黑名单**：国内版按 ID 匹配，不区分大小写，`cn:` 与裸名等价，最多 256 项。目录、总览和密钥签发同步过滤；已有密钥调用被禁模型返回 403 `model_blocked`。解除后仍受原密钥和账号授权约束。
+- **会话粘性路由**：在调度策略中打开或关闭，保持时间为 0 时关闭。客户端需传 `X-Session-ID`，同一密钥和模型才会复用。
+
 ## 前端公共 CDN
+
+在 **调度配置 → 前端静态资源** 选择加载方式，输入中控管理员密码保存。重新打开管理页即可生效，不用重启中控或更新 Worker。仅保存浏览器可访问的公开地址，上传凭据留在 CI。浏览器可见实际加速域名。
+
+- **跟随编排**（默认）：读取启动时的 `MESH_ASSET_CDN`，未配置就使用本地资源。
+- **仅本地**：即使编排指定了 CDN 也从中控加载。
+- **自定义 CDN**：填写已同步当前版本资源的 HTTPS 基址，例如 `https://static.example.org/mesh/web`。中控自动追加 `/assets/文件名`。保存时仅校验格式，不探测远端资源。
+
+内网管理端口始终加载本地资源。一门入口加载失败时，从内网管理页切换为「仅本地」，或在 Mesh 管理页的 URL 中加 `?local=1`（放在 `#` 前）临时恢复。
 
 - CNB 发版的域名和存储设置只放密钥仓，保留最近 10 套不同的前端资源，见 [发布指南](cnb-release.md)。以下是可选 S3 独立上传示例。
 - 在密钥仓配置 `S3_ENDPOINT`、`S3_BUCKET`、`S3_PREFIX=mesh` 和上传凭证。`BUCKET_PUBLIC_URL=https://static.example.org/mesh` 指向固定 install.sh 的父目录；不使用桶时去掉整组桶配置，安装脚本直接用 CNB。参见 [CNB 密钥模板](cnb-secret.example.yml)。`PUBLISH_WEB_ASSETS=1` 额外发布到 `mesh/web/assets/`。无凭证时可仅预演：
@@ -45,7 +64,7 @@ python3 scripts/publish-assets.py --endpoint https://storage.example.org --desti
 ```
 
 - 独立上传时追加 `--upload`。只允许带构建哈希的 JS、CSS、字体与图片；不改 ACL，不删除旧分包。将该目录设为公开只读，允许管理站来源跨域 GET/HEAD，正确返回 JS/CSS MIME 类型。先确认文件可读，再配置中控 `MESH_ASSET_CDN=https://static.example.org/mesh/web`，不要加 `/assets`。只信任专用域名，写权限等同发布控制台代码权限。
-- HTML、会话、图标、API、WebSocket 继续走源站。静态资源一年 immutable。故障时访问 `/?local=1` 强制本地加载；清空环境变量并重建容器可永久恢复本地模式。
+- HTML、会话、图标、API、WebSocket 继续走源站。静态资源一年 immutable。
 
 ## 数据口径
 

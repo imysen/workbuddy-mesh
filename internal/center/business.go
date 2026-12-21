@@ -39,6 +39,8 @@ CREATE TRIGGER IF NOT EXISTS remove_runtime AFTER DELETE ON nodes BEGIN
 CREATE TRIGGER IF NOT EXISTS drain_node AFTER UPDATE OF enabled ON nodes WHEN new.enabled=0 BEGIN
  UPDATE accounts SET present=0 WHERE node=new.id;
  UPDATE auth_tasks SET terminal='denied' WHERE node=new.id AND acquired='' AND terminal=''; END;
+CREATE TABLE IF NOT EXISTS request_policy(id INTEGER PRIMARY KEY CHECK(id=1),data TEXT NOT NULL);
+INSERT OR IGNORE INTO request_policy VALUES(1,'{"version":1,"mode":"passthrough","blockedModels":[]}');
 CREATE TABLE IF NOT EXISTS policy(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, strategy TEXT NOT NULL,
  sticky INTEGER NOT NULL, snapshot_ttl INTEGER NOT NULL, quota_ttl INTEGER NOT NULL);
 INSERT OR IGNORE INTO policy VALUES(1,1,'earliest_expiry',900,60,600);
@@ -146,6 +148,8 @@ func (s *server) management(api *http.ServeMux) {
 	api.HandleFunc("PATCH /api/v1/accounts/{id}", s.toggleAccount)
 	api.HandleFunc("GET /api/v1/accounts/{id}/packages", s.packages)
 	api.HandleFunc("PUT /api/v1/accounts/{id}/label", s.labelAccount)
+	api.HandleFunc("GET /api/v1/settings/requests", s.getRequestPolicy)
+	api.HandleFunc("PUT /api/v1/settings/requests", s.putRequestPolicy)
 	api.HandleFunc("GET /api/v1/policy", s.getPolicy)
 	api.HandleFunc("PUT /api/v1/policy", s.putPolicy)
 	api.HandleFunc("GET /api/v1/keys", s.keys)

@@ -28,7 +28,7 @@ CNB 在一个公开代码仓内保留源码、Release、版本清单和 Docker �
 
 只在受发布锁保护的同步和维护步骤通过 `imports` 引用 CNB 密钥仓。`mesh-assets.yml` 保存 `MESH_STORAGE`、`BUCKET_PUBLIC_URL`（HTTPS 加速基址，以 `/mesh` 结尾）、`PUBLISH_WEB_ASSETS`（开启为 `1`）及 `CDN_KEEP_RELEASES`（默认 `10`，1–100）。`mesh-upyun.yml` 单独保存 `UPYUN_BUCKET`、`UPYUN_OPERATOR` 和 `UPYUN_SIGNING_KEY`（操作员密码的 MD5 小写十六进制，视同密码）。限制 `allow_slugs` 为当前仓库、`allow_events` 为 `web_trigger` 和 `tag_push`、`allow_branches` 为 `main` 和组合标签。不得向普通推送或 PR 注入，保护主分支和标签。不要把生产值填进表单、提交记录或调试日志。
 
-公开清单统一用同仓 Release 的 `install.sh`，无 `assetBase`。上传任务不输出地址、对象名或服务端原始异常；上传或回读失败会阻止推进清单。中控在运行时单独配置 `MESH_ASSET_CDN`，启用直连时浏览器仍能看到地址。
+公开清单统一用同仓 Release 的 `install.sh`，无 `assetBase`。上传任务不输出地址、对象名或服务端原始异常；上传或回读失败会阻止推进清单。中控通过「调度配置 → 前端静态资源」或编排 `MESH_ASSET_CDN` 单独启用，启用直连时浏览器仍能看到地址。
 
 - 只发布 Worker 时不触碰前端。中控发布时逐个比较源站对象，内容相同直接复用，内容冲突停止发布。匿名回读验证文件内容、MIME 和跨域响应。
 - 发布成功才按最近使用顺序保留 10 套不同的哈希资源集合。重复发布、回滚不重复计数。初始化使用已核对的 RC.5 资源表。源站 `mesh/_meta/web-history-v1.json` 只含文件名、摘要和待清理记录，禁止通过 CDN 对外提供该目录。不要在同一前缀并行使用其他写入工具。

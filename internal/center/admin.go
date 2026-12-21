@@ -133,7 +133,16 @@ func (s *server) createKey(w http.ResponseWriter, r *http.Request) {
 	secret := "mesh-" + token()
 	k := apiKey{ID: "key_" + token()[:20], Name: req.Name, Prefix: secret[:12], Models: req.Models}
 	if s.manage(w, r, "key.create", "", func(tx *sql.Tx) error {
-		_, err := tx.Exec(`INSERT INTO api_keys(id,name,prefix,models,hash) VALUES(?,?,?,?,?)`, k.ID, k.Name, k.Prefix, jsonText(k.Models), hashText(secret))
+		rules, err := readRequestPolicy(tx)
+		if err != nil {
+			return err
+		}
+		for _, m := range req.Models {
+			if rules.denies(m) {
+				return invalid("密钥中包含已被中控禁用的模型")
+			}
+		}
+		_, err = tx.Exec(`INSERT INTO api_keys(id,name,prefix,models,hash) VALUES(?,?,?,?,?)`, k.ID, k.Name, k.Prefix, jsonText(k.Models), hashText(secret))
 		return err
 	}) {
 		respond(w, 201, map[string]any{"key": k, "secret": secret})

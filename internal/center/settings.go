@@ -356,6 +356,7 @@ func (s *server) getSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	respond(w, 200, map[string]any{
 		"settings":             s.effectiveSettings(),
+		"assets":               s.assetSettings(),
 		"minimumWorkerVersion": minimumWorkerVersion, "supportedProtocols": supportedProtocols,
 		"activeRelease": active, "centerVersion": Version, "autoEnroll": s.cfg.WGSocket != "",
 		"releases": history,

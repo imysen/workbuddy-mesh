@@ -26,6 +26,12 @@ func (s *server) refreshModels(w http.ResponseWriter, r *http.Request) {
 		report(w, err)
 		return
 	}
+	rules, err := readRequestPolicy(s.db)
+	if err != nil {
+		report(w, err)
+		return
+	}
+	out.Models = rules.visible(out.Models)
 	respond(w, 200, out)
 }
 

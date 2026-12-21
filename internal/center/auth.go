@@ -45,6 +45,7 @@ type server struct {
 	pair           tls.Certificate
 	cfgMu          sync.RWMutex
 	override       *runtimeOverride
+	assets         assetSettings
 	httpClient     *http.Client
 	allowLocalSync bool
 	sshExec        sshExecFunc
@@ -62,6 +63,7 @@ type server struct {
 func newServer(c Config, db *sql.DB, pin string) *server {
 	s := &server{cfg: c, db: db, pin: pin, sessions: map[string]session{}, tickets: map[string]ticket{}, terminals: map[string]active{}, upgrading: map[string]bool{}}
 	s.loadRuntimeSettings()
+	s.loadAssetSettings()
 	return s
 }
 func respond(w http.ResponseWriter, status int, body any) {
@@ -81,8 +83,11 @@ func dbError(w http.ResponseWriter, err error) {
 	fail(w, 500, "storage", "数据库操作失败")
 }
 func decode(w http.ResponseWriter, r *http.Request, body any) bool {
+	return decodeLimited(w, r, body, 16<<10)
+}
+func decodeLimited(w http.ResponseWriter, r *http.Request, body any, limit int64) bool {
 	typ, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	d.DisallowUnknownFields()
 	if typ != "application/json" || d.Decode(body) != nil || d.Decode(new(any)) != io.EOF {
 		fail(w, 400, "invalid_body", "请检查请求格式和字段")

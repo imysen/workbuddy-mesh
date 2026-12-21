@@ -338,9 +338,14 @@ func (s *server) overview(w http.ResponseWriter, r *http.Request) {
 		report(w, err)
 		return
 	}
+	rules, err := readRequestPolicy(tx)
+	if err != nil {
+		report(w, err)
+		return
+	}
 	if err = tx.Commit(); err != nil {
 		report(w, err)
 		return
 	}
-	respond(w, 200, map[string]any{"asOf": now, "onlineNodes": online, "readyAccounts": ready, "unknownBalances": unknown, "knownCredits": known, "pendingCount": pending + conflicts, "models": modelList(list, nil), "requestCount": requests + conflicts, "inputTokens": input, "outputTokens": output, "confirmedCredits": total})
+	respond(w, 200, map[string]any{"asOf": now, "onlineNodes": online, "readyAccounts": ready, "unknownBalances": unknown, "knownCredits": known, "pendingCount": pending + conflicts, "models": rules.visible(modelList(list, nil)), "requestCount": requests + conflicts, "inputTokens": input, "outputTokens": output, "confirmedCredits": total})
 }

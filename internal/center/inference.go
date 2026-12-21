@@ -39,6 +39,11 @@ func (s *server) infer(w http.ResponseWriter, r *http.Request) {
 		inferError(w, 401, "invalid_key", "密钥无效或已撤销")
 		return
 	}
+	rules, err := readRequestPolicy(s.db)
+	if err != nil {
+		inferError(w, 503, "storage", "无法读取请求配置")
+		return
+	}
 	if r.URL.Path == "/v1/models" {
 		pol, err := readPolicy(s.db)
 		if err != nil {
@@ -51,7 +56,7 @@ func (s *server) infer(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		data := []map[string]any{}
-		for _, m := range modelList(list, key.Models) {
+		for _, m := range rules.visible(modelList(list, key.Models)) {
 			data = append(data, map[string]any{"id": m, "object": "model", "created": 0, "owned_by": "workbuddy"})
 		}
 		respond(w, 200, map[string]any{"object": "list", "data": data})
@@ -78,13 +83,26 @@ func (s *server) infer(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/v1/responses" {
 		op = p.Responses
 	}
-	req, err := p.ValidateRequest(op, raw)
+	req, raw, err := parseClientRequest(op, raw)
 	if err != nil {
 		inferError(w, 400, "invalid_request", "模型请求无效或包含不支持的字段")
 		return
 	}
 	if !slices.Contains(key.Models, req.Model) {
 		inferError(w, 403, "model_denied", "密钥未获授权使用此模型")
+		return
+	}
+	if rules.denies(req.Model) {
+		inferError(w, 403, "model_blocked", "此模型已被中控禁用")
+		return
+	}
+	raw, err = rules.apply(op, raw)
+	if errors.Is(err, p.ErrTooLarge) {
+		inferError(w, 413, "request_too_large", "应用系统提示词后请求过大")
+		return
+	}
+	if err != nil {
+		inferError(w, 400, "invalid_context", "应用请求配置失败，请检查历史轮数和工具调用配对")
 		return
 	}
 	in := p.ExecutionRequest{RequestID: requestID, ExecutionID: "exec_" + token()[:22], Operation: op, Payload: raw}

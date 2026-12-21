@@ -5,11 +5,17 @@ import {AddAccountDialog} from './components/AddAccountDialog';
 import Accounts from './views/Accounts';
 import Nodes from './views/Nodes';
 import PolicyPage from './views/Policy';
+import {RequestPanel} from './views/RequestPanel';
+import {AssetPanel} from './views/AssetPanel';
 import Keys from './views/Keys';
 import {ApiError, center, type MeshNode} from './api/center';
 import type {Authorization, AccountRow, Policy, Execution, Overview} from './api/contracts';
 import {evidenceBlocked, resultOf, settledCost} from './labels';
 import QRCode from 'qrcode';
+const defaultRules = {
+  version: 1, mode: 'passthrough' as const, prompt: '', replaceIdentity: false, identity: '',
+  historyTurns: 0, stripNames: false, blockedModels: [],
+};
 const node = {nodeId: 'node-1', name: '测试节点', wireGuardIp: '10.0.0.1', state: 'online'} as MeshNode;
 const qr = 'data:image/png;base64,VGVTdA==';
 function task(id: string, seconds = 60): Authorization {
@@ -131,7 +137,46 @@ describe('国内扫码授权', () => {
     expect(QRCode.toDataURL).not.toHaveBeenCalled();
   });
 });
+it('切换提示词模式、黑名单和隐私配置，保存时提交同一份草稿', async () => {
+  vi.spyOn(center, 'requestPolicy').mockResolvedValue(defaultRules);
+  const update = vi.spyOn(center, 'saveRequestPolicy').mockImplementation(async (data) => ({...data, version: 2}));
+  render(<RequestPanel />);
+  const mode = await screen.findByLabelText('系统提示词模式');
+  expect(screen.queryByLabelText('中控系统提示词')).toBeNull();
+  fireEvent.change(mode, {target: {value: 'append'}});
+  expect(button('保存请求配置').hasAttribute('disabled')).toBe(true);
+  fireEvent.change(screen.getByLabelText('中控系统提示词'), {target: {value: '请用中文'}});
+  fireEvent.change(screen.getByLabelText('历史裁剪轮数'), {target: {value: '3'}});
+  fireEvent.change(screen.getByLabelText('模型黑名单'), {target: {value: 'a，cn:b\nc, '}});
+  fireEvent.click(screen.getByLabelText('出站消息脱敏'));
+  await click('保存请求配置');
+  expect(update).toHaveBeenCalledWith({...defaultRules, mode: 'append', prompt: '请用中文',
+    historyTurns: 3, stripNames: true, blockedModels: ['a', 'cn:b', 'c']});
+  expect(button('保存请求配置').hasAttribute('disabled')).toBe(true);
+});
+it('前端资源配置变更保留草稿并阻止覆盖新版本', async () => {
+  const config = {mode: 'inherit' as const, baseUrl: '', effectiveUrl: '', version: 0};
+  const next = {...config, version: 1, mode: 'local' as const};
+  const refresh = vi.fn(async () => {});
+  const save = vi.spyOn(center, 'saveAssets').mockResolvedValue({...next, version: 2});
+  const panel = render(<AssetPanel config={config} refresh={refresh} />);
+  const mode = screen.getByLabelText('前端资源加载方式');
+  fireEvent.change(mode, {target: {value: 'custom'}});
+  fireEvent.change(screen.getByLabelText('CDN 加速基址'), {target: {value: 'https://static.example/web'}});
+  panel.rerender(<AssetPanel config={next} refresh={refresh} />);
+  expect(screen.getByDisplayValue('https://static.example/web')).toBeTruthy();
+  expect(button('保存前端配置').hasAttribute('disabled')).toBe(true);
+  await click('读取最新配置');
+  expect(screen.queryByLabelText('CDN 加速基址')).toBeNull();
+  fireEvent.change(mode, {target: {value: 'inherit'}});
+  fireEvent.change(screen.getByLabelText('中控管理员密码'), {target: {value: 'test-only'}});
+  await click('保存前端配置');
+  expect(save).toHaveBeenCalledWith({...next, mode: 'inherit'}, 'test-only');
+  expect(refresh).toHaveBeenCalledOnce();
+  expect(screen.queryByLabelText('中控管理员密码')).toBeNull();
+});
 it('并发更新不覆盖本地草稿，明确点击后读取新版本', async () => {
+  vi.spyOn(center, 'requestPolicy').mockResolvedValue(defaultRules);
   vi.spyOn(center,'releases').mockResolvedValue({centerVersion:'dev',autoEnroll:false,settings:{manifestUrl:''},releases:[]});
   const original: Policy = {
     version: 1,

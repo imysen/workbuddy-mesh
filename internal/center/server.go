@@ -55,6 +55,7 @@ func (s *server) console(lan bool) http.Handler {
 	api.HandleFunc("GET /api/v1/nodes/{id}/terminal", s.connect)
 	api.HandleFunc("GET /api/v1/settings", s.getSettings)
 	api.HandleFunc("PUT /api/v1/settings", s.putSettings)
+	api.HandleFunc("PUT /api/v1/settings/cdn", s.putAssetSettings)
 	api.HandleFunc("POST /api/v1/releases/sync", s.syncRelease)
 	api.HandleFunc("POST /api/v1/releases/activate", s.activateRelease)
 	api.HandleFunc("GET /api/v1/audit", s.history)
@@ -77,8 +78,11 @@ func (s *server) console(lan bool) http.Handler {
 		}
 		if path == "/" {
 			w.Header().Set("Cache-Control", "no-store")
-			useCDN := !lan && s.cfg.CDN != "" && r.URL.Query().Get("local") != "1"
-			if useCDN || s.cfg.APIBaseURL != "" {
+			base := ""
+			if !lan && r.URL.Query().Get("local") != "1" {
+				base = s.assetSettings().EffectiveURL
+			}
+			if base != "" || s.cfg.APIBaseURL != "" {
 				data, err := os.ReadFile(filepath.Join(s.cfg.WebDir, "index.html"))
 				if err != nil {
 					http.NotFound(w, r)
@@ -86,8 +90,10 @@ func (s *server) console(lan bool) http.Handler {
 				}
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
 				page := string(data)
-				if useCDN {
-					page = strings.NewReplacer(`"./assets/favicon-32x32.png"`, `"./assets/favicon-32x32.png"`, `"./assets/`, `"`+s.cfg.CDN+`/assets/`).Replace(page)
+				if base != "" {
+					u, _ := url.Parse(base) // validated at configuration time
+					w.Header().Set("Content-Security-Policy", consolePolicy(origin, " https://"+u.Host))
+					page = strings.NewReplacer(`"./assets/favicon-32x32.png"`, `"./assets/favicon-32x32.png"`, `"./assets/`, `"`+base+`/assets/`).Replace(page)
 				}
 				if s.cfg.APIBaseURL != "" {
 					page = strings.Replace(page, "</head>", `<meta name="mesh-api-base" content="`+html.EscapeString(s.cfg.APIBaseURL)+`"></head>`, 1)
@@ -100,14 +106,7 @@ func (s *server) console(lan bool) http.Handler {
 		}
 		files.ServeHTTP(w, r)
 	})
-	socket := "wss://" + strings.TrimPrefix(origin, "https://")
-	if strings.HasPrefix(origin, "http://") {
-		socket = "ws://" + strings.TrimPrefix(origin, "http://")
-	}
-	cdn := ""
-	if u, err := url.Parse(s.cfg.CDN); !lan && err == nil && u.Scheme == "https" {
-		cdn = " https://" + u.Host
-	}
+	localPolicy := consolePolicy(origin, "")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if lan {
 			peer, err := netip.ParseAddrPort(r.RemoteAddr)
@@ -119,10 +118,19 @@ func (s *server) console(lan bool) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'"+cdn+"; style-src 'self' 'unsafe-inline'"+cdn+"; img-src 'self' data:"+cdn+"; font-src 'self' data:"+cdn+"; connect-src 'self' "+socket+"; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+		w.Header().Set("Content-Security-Policy", localPolicy)
 		mux.ServeHTTP(w, r)
 	})
 }
+
+func consolePolicy(origin, cdn string) string {
+	socket := "wss://" + strings.TrimPrefix(origin, "https://")
+	if strings.HasPrefix(origin, "http://") {
+		socket = "ws://" + strings.TrimPrefix(origin, "http://")
+	}
+	return "default-src 'none'; script-src 'self'" + cdn + "; style-src 'self' 'unsafe-inline'" + cdn + "; img-src 'self' data:" + cdn + "; font-src 'self' data:" + cdn + "; connect-src 'self' " + socket + "; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+}
+
 func (s *server) closeTerminals() {
 	s.mu.Lock()
 	s.closing = true

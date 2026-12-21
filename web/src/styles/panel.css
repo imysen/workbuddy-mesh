@@ -352,6 +352,13 @@ button.link-btn:hover:not(:disabled) {
   border-color: transparent;
 }
 
+.request-panel textarea {
+  resize: vertical;
+  line-height: 1.6;
+  min-height: 72px;
+}
+.request-panel .grid2 > * { min-width: 0; }
+.request-panel textarea,
 input,
 select {
   font: inherit;
@@ -363,6 +370,7 @@ select {
   width: 100%;
 }
 
+.request-panel textarea:focus,
 input:focus,
 select:focus {
   outline: none;

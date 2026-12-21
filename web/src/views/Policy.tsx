@@ -1,17 +1,25 @@
 import {useState} from 'react';
+import {RequestPanel} from './RequestPanel';
+import {AssetPanel} from './AssetPanel';
 import {ApiError, center} from '@/api/center';
 import type {Policy as Settings} from '@/api/contracts';
 import {Notice, pushToast, useAction, useResource} from '@/components/shared';
 
 const fields = [
-  ['stickySeconds', '会话保持时间', '账号仍可用时复用原账号，设为 0 关闭。', 0, 86400],
+  ['stickySeconds', '会话保持时间', '同一密钥、模型和 X-Session-ID 优先复用原账号，设为 0 关闭。', 0, 86400],
   ['snapshotTtlSeconds', '节点快照有效期', '未收到新快照超过此时长时暂停调度。', 15, 3600],
   ['quotaTtlSeconds', '积分有效期', '从实际查询余额算起，不随节点心跳延长。', 15, 86400],
 ] as const;
 
+function useReleases() {
+  return useResource(center.releases);
+}
+
 export default function Policy() {
+  const releases = useReleases();
   const [current, save] = useState<Settings>();
   const [draft, set] = useState<Settings>();
+  const [lastSticky, rememberSticky] = useState(900);
   const [conflict, block] = useState(false);
   const [saved, mark] = useState(false);
   const a = useAction();
@@ -102,6 +110,13 @@ export default function Policy() {
                     </label>
                   ))}
                 </div>
+                <label className="switch">
+                  <span className="lb">会话粘性路由</span>
+                  <input type="checkbox" checked={draft.stickySeconds > 0} onChange={(e) => {
+                    if (draft.stickySeconds > 0) rememberSticky(draft.stickySeconds);
+                    set({...draft, stickySeconds: e.target.checked ? lastSticky : 0});
+                  }} />
+                </label>
               </fieldset>
 
               {conflict ? (
@@ -149,13 +164,14 @@ export default function Policy() {
           </div>
         </form>
       )}
-      <Releases />
+      <RequestPanel />
+      {releases.data?.assets && <AssetPanel config={releases.data.assets} refresh={releases.refresh} />}
+      <Releases s={releases} />
     </div>
   );
 }
 
-function Releases() {
-  const s = useResource(center.releases);
+function Releases({s}: {s: ReturnType<typeof useReleases>}) {
   const [preview, setPreview] = useState<Awaited<ReturnType<typeof center.sync>>['manifest']>();
   const a = useAction();
   return (

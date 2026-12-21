@@ -26,6 +26,8 @@ const actions: Record<string, string> = {
   'node.retire': '废弃节点',
   'account.enable': '启用账号',
   'account.disable': '停用账号',
+  'requests.update': '修改模型与提示词配置',
+  'settings.cdn': '修改前端 CDN',
   'policy.update': '更新调度策略',
   'key.create': '签发密钥',
   'key.revoke': '撤销密钥',
