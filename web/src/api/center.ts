@@ -189,8 +189,8 @@ export const center = {
     }),
   sync: (preview = false) => request<{manifest: {version: string; centerVersion?: string; workerProtocol?: number; release?: string}}>('/releases/sync', 'POST', {preview}),
   activate: (version: string) => request('/releases/activate', 'POST', {version}),
-  reissue: (id: string, password: string) => request<MeshNode>(nodePath(id) + '/reissue', 'POST', {password}),
-  pair: (id: string, password: string) => request<MeshNode>(nodePath(id) + '/pair', 'POST', {password}),
+  reissue: (id: string) => request<MeshNode>(nodePath(id) + '/reissue', 'POST', {replaceWireGuard: true}),
+  pair: (id: string) => request<MeshNode>(nodePath(id) + '/pair', 'POST', {}),
   upgrade: (id: string, password: string, force = false, version = '') => request<{skipped?: boolean; version: string}>(nodePath(id) + '/upgrade', 'POST', {password, force, version}),
   createNode: (fields: Registration) =>
     request<MeshNode>(

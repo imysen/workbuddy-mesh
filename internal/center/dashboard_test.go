@@ -154,6 +154,12 @@ func TestManagedEnrollmentLifecycle(t *testing.T) {
 				default:
 				}
 			}
+			if req["action"] == "verify" {
+				// Stop before dialing SSH; the pairing handler must respect a failed peer check.
+				json.NewEncoder(conn).Encode(map[string]string{"error": "mismatch"})
+				conn.Close()
+				continue
+			}
 			if req["action"] == "scope" {
 				json.NewEncoder(conn).Encode(map[string]string{"center": "10.77.61.1/24"})
 				conn.Close()
@@ -215,8 +221,25 @@ func TestManagedEnrollmentLifecycle(t *testing.T) {
 	if strings.Contains(list, "PrivateKey") || strings.Contains(list, "enrollCommand") {
 		t.Fatal("private configuration persisted")
 	}
-	post := `{"password":"` + pass + `"}`
-	b.call("POST", "/nodes/test/reissue", `{"password":"wrong"}`, 403, nil)
+	post := `{"replaceWireGuard":true}`
+	stale := b
+	b.call("DELETE", "/session", "", 204, nil)
+	b.call("GET", "/session", "", 200, &ss)
+	b.csrf = ss.CSRF
+	b.call("POST", "/session", `{"password":"`+pass+`"}`, 200, &ss)
+	b.csrf = ss.CSRF
+	badCSRF := b
+	badCSRF.csrf = stale.csrf
+	for path, body := range map[string]string{"/nodes/test/pair": `{}`, "/nodes/test/reissue": post} {
+		stale.call("POST", path, body, 401, nil)
+		badCSRF.call("POST", path, body, 403, nil)
+	}
+	b.call("POST", "/nodes/test/reissue", `{}`, 400, nil)
+	var failed struct{ ErrorCode string }
+	b.call("POST", "/nodes/test/pair", `{}`, 409, &failed)
+	if failed.ErrorCode != "peer" {
+		t.Fatal("expected a peer check after re-login")
+	}
 	peerKey := func() string {
 		var pk string
 		if err := db.QueryRow(`SELECT pub FROM managed_peers WHERE node='test'`).Scan(&pk); err != nil {
@@ -238,7 +261,7 @@ func TestManagedEnrollmentLifecycle(t *testing.T) {
 	b.call("PATCH", "/nodes/test", `{"isEnabled":false}`, 200, nil)
 	b.call("POST", "/nodes/test/reissue", post, 409, nil)
 	b.call("DELETE", "/nodes/test", "", 204, nil)
-	for _, want := range []string{"scope", "preview", "add", "scope", "remove", "add", "add", "scope", "remove", "add", "scope", "remove"} {
+	for _, want := range []string{"scope", "preview", "add", "verify", "scope", "remove", "add", "add", "scope", "remove", "add", "scope", "remove"} {
 		select {
 		case a := <-actions:
 			if a != want {

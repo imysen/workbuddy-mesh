@@ -322,6 +322,23 @@ it('新宿主机默认一条命令，不再下载配置或请求独立的 Worker
   expect(install).not.toHaveBeenCalled();
   expect(screen.queryByText(/下载引导脚本|下载 wg0/)).toBeNull();
 });
+it('重新登录后可通过旧隧道绑定，无需密码、指纹或重发命令', async () => {
+  const pending = {...node, managed: true, isEnabled: true, state: 'pending' as const,
+    ssh: {user: '', port: 22, hostKeySha256: '', enabled: false, keyAvailable: false}};
+  vi.spyOn(center, 'nodes').mockResolvedValue([pending]);
+  const pair = vi.spyOn(center, 'pair').mockRejectedValueOnce(new Error('隧道暂不可用')).mockResolvedValue(node);
+  const issue = vi.spyOn(center, 'reissue');
+  render(<Nodes />);
+  await screen.findByText('安装');
+  await click('安装');
+  expect(screen.getByRole('dialog').querySelector('input[type=password]')).toBeNull();
+  await click('验证宿主机并绑定');
+  expect(screen.getByText('隧道暂不可用')).toBeTruthy();
+  await click('验证宿主机并绑定');
+  expect(pair).toHaveBeenCalledWith(node.nodeId);
+  expect(issue).not.toHaveBeenCalled();
+  expect(screen.queryByRole('dialog')).toBeNull();
+});
 it('旧待接入节点只在明确要求时补发，不误给 Worker 单独安装命令', async () => {
   const pending = {...node,managed:true,state:'pending' as const,ssh:{user:'',port:22,hostKeySha256:'',enabled:false,keyAvailable:false}};
   vi.spyOn(center,'nodes').mockResolvedValue([pending]);
@@ -333,9 +350,12 @@ it('旧待接入节点只在明确要求时补发，不误给 Worker 单独安�
   expect(issue).not.toHaveBeenCalled();
   expect(install).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText(/还没安装/));
-  fireEvent.change(screen.getByLabelText('中控管理员密码'), {target:{value:'test-only'}});
+  expect(screen.getByRole('dialog').querySelector('input[type=password]')).toBeNull();
   await click('作废旧配置并生成安装命令');
-  expect(issue).toHaveBeenCalledWith(node.nodeId,'test-only');
+  expect(issue).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('checkbox', {name: /我确认作废/}));
+  await click('作废旧配置并生成安装命令');
+  expect(issue).toHaveBeenCalledWith(node.nodeId);
   expect(button('复制安装命令')).toBeTruthy();
 });
 

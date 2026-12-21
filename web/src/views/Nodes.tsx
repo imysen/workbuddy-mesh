@@ -388,7 +388,7 @@ function Create({close, saved}: {close: () => void; saved: (n: MeshNode) => void
 function Install({node, close, refresh}: NodeDialogProps) {
   const pending = node.managed && !node.certificateSha256;
   const [enrollment, setEnrollment] = useState(node);
-  const [password, setPassword] = useState('');
+  const [replace, setReplace] = useState(false);
   const retry = useAction();
   const s = useResource(async () => pending ? undefined : center.install(node.nodeId), 0);
   const a = useAction();
@@ -407,13 +407,13 @@ function Install({node, close, refresh}: NodeDialogProps) {
 
   return (
     <Sheet
-      title="安装 Worker"
+      title={pending && !enrollment.enrollCommand ? '绑定已安装的 Worker' : '安装 Worker'}
       description={`${node.name} · ${node.wireGuardIp}`}
       busy={a.busy || retry.busy}
       close={close}
     >
       {!pending && <Notice {...s} />}
-      {pending && (enrollment.enrollCommand ? (
+      {pending && enrollment.enrollCommand && (
         <>
           <h3>一条命令安装</h3>
           <p>在新宿主机的交互终端粘贴运行。自动配置 wg0 和 SSH，下载并校验安装脚本，选 1 安装二进制，选 2 使用 Docker。</p>
@@ -428,25 +428,7 @@ function Install({node, close, refresh}: NodeDialogProps) {
             </details>
           </details>
         </>
-      ) : (
-        <details>
-          <summary>还没安装？重新生成安装命令</summary>
-          <p>中控不保存节点的 WireGuard 私钥。重新生成会立即作废旧命令和旧 wg0 配置，保留节点地址。已运行过安装命令的节点请先尝试下方绑定。</p>
-          <form onSubmit={(e) => {
-            e.preventDefault();
-            void retry.run(async () => {
-              setPassword('');
-              setEnrollment(await center.reissue(node.nodeId, password));
-            });
-          }}>
-            <label className="fld">中控管理员密码
-              <input type="password" autoComplete="current-password" value={password} required onChange={(e) => setPassword(e.target.value)} />
-            </label>
-            <Notice error={retry.error} />
-            <button type="submit" disabled={retry.busy || a.busy}>作废旧配置并生成安装命令</button>
-          </form>
-        </details>
-      ))}
+      )}
       {d && !pending && (
         <>
           <div className="hint" style={{marginTop: 0}}>
@@ -494,33 +476,39 @@ function Install({node, close, refresh}: NodeDialogProps) {
       {node.certificateSha256 ? (
         <Fields rows={[['已确认指纹', node.certificateSha256]]} />
       ) : node.managed ? (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void a.run(async () => {
-              await center.pair(node.nodeId, pin);
+        <>
+          <p>{enrollment.enrollCommand ? '安装完成后，点击下方按钮绑定。' : '已运行过安装命令？直接绑定即可。重新登录不会让原 wg0 配置失效。'}</p>
+          <p className="hint">中控通过现有 WireGuard 隧道验证宿主机 SSH 身份并读取 Worker 证书指纹，无需手动输入。</p>
+          <Notice error={a.error} />
+          {node.isEnabled === false && <p className="hint">节点已停用，请先在「管理」中启用。</p>}
+          <button type="button" className="primary" disabled={a.busy || retry.busy || node.isEnabled === false}
+            onClick={() => a.run(async () => {
+              await center.pair(node.nodeId);
               pushToast('已固定宿主机与 Worker 指纹', 'ok');
               close();
               await refresh();
-            });
-          }}
-        >
-          <p>安装完成后，通过 WireGuard 登录宿主机 root，首次固定 SSH 主机指纹与 Worker 证书。</p>
-          <label className="fld">
-            中控密码
-            <input
-              type="password"
-              autoComplete="current-password"
-              required
-              value={pin}
-              onChange={(e) => set(e.target.value)}
-            />
-          </label>
-          <Notice error={a.error} />
-          <button className="primary" disabled={a.busy || retry.busy}>
-            验证宿主机并绑定
+            })}>
+            {a.busy ? '正在验证宿主机…' : '验证宿主机并绑定'}
           </button>
-        </form>
+          {!enrollment.enrollCommand && node.isEnabled !== false && (
+            <details onToggle={(e) => { if (!e.currentTarget.open) setReplace(false); }}>
+              <summary>还没安装且丢失命令？重新生成 wg0 配置</summary>
+              <p>中控不保存节点私钥。重新生成会保留地址，但旧安装命令和旧 wg0 配置立即失效。已安装的节点请使用上方绑定。</p>
+              <label>
+                <input type="checkbox" checked={replace} disabled={retry.busy || a.busy}
+                  onChange={(e) => setReplace(e.target.checked)} /> 我确认作废此节点的旧 wg0 配置
+              </label>
+              <Notice error={retry.error} />
+              <div className="acts">
+                <button type="button" className="danger" disabled={!replace || retry.busy || a.busy}
+                  onClick={() => retry.run(async () => {
+                    a.clear();
+                    setEnrollment(await center.reissue(node.nodeId));
+                  })}>作废旧配置并生成安装命令</button>
+              </div>
+            </details>
+          )}
+        </>
       ) : (
         <form
           onSubmit={(e) => {

@@ -127,13 +127,17 @@ func (s *server) enroll(w http.ResponseWriter, r *http.Request, id, name string)
 func (s *server) reissueEnrollment(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
-		Password string `json:"password"`
+		Replace bool `json:"replaceWireGuard"`
 	}
 	if !nodeID.MatchString(id) {
 		fail(w, 400, "invalid_id", "节点标识无效")
 		return
 	}
-	if !decode(w, r, &req) || !s.verify(w, req.Password, "node.reissue", id, current(r)) {
+	if !decode(w, r, &req) {
+		return
+	}
+	if !req.Replace {
+		fail(w, 400, "confirm_replace", "请确认作废旧 wg0 配置后再重新生成")
 		return
 	}
 	s.issueEnrollment(w, r, id, "", true)
@@ -383,15 +387,16 @@ func (s *server) sendEnrollment(w http.ResponseWriter, n node, status int, rel *
 // Trust on first use only on the verified managed /32, after SSH public-key auth succeeds.
 func (s *server) pairHost(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	var req struct {
-		Password string `json:"password"`
+	if !nodeID.MatchString(id) {
+		fail(w, 400, "invalid_id", "节点标识无效")
+		return
 	}
-	if !decode(w, r, &req) || !s.verify(w, req.Password, "node.pair", id, current(r)) {
+	if !decode(w, r, &struct{}{}) {
 		return
 	}
 	n, err := s.getNode(id)
-	if err != nil || !n.Managed || !s.allowed(n.IP) || n.Pin != "" || n.SSH.HostKey != "" {
-		fail(w, 409, "pair", "只允许首次绑定自动接入的节点")
+	if err != nil || !n.Managed || !n.Enabled || !s.allowed(n.IP) || n.Pin != "" || n.SSH.HostKey != "" {
+		fail(w, 409, "pair", "只允许首次绑定已启用的自动接入节点")
 		return
 	}
 	var key string
@@ -400,7 +405,7 @@ func (s *server) pairHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err = s.peer("verify", n.IP, key); err != nil {
-		fail(w, 409, "peer", "无法验证当前 peer")
+		fail(w, 409, "peer", "中控无法核对该节点的 WireGuard 配置，请检查 wg0 和 helper")
 		return
 	}
 	pin, hostKey, err := terminal.Pair(r.Context(), net.JoinHostPort(n.IP, "22"), s.nodeKey(n))
@@ -408,5 +413,5 @@ func (s *server) pairHost(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "ssh", "请检查隧道、宿主机 root 公钥登录、22 端口和 Worker 安装状态")
 		return
 	}
-	s.change(w, r, "node.pair", id, `UPDATE nodes SET pin=?,ssh_user='root',ssh_port=22,ssh_key=?,ssh_enabled=1 WHERE id=? AND pin IS NULL AND ssh_key='' AND EXISTS(SELECT 1 FROM managed_peers WHERE node=? AND pub=?)`, pin, hostKey, id, id, key)
+	s.change(w, r, "node.pair", id, `UPDATE nodes SET pin=?,ssh_user='root',ssh_port=22,ssh_key=?,ssh_enabled=1 WHERE id=? AND enabled=1 AND pin IS NULL AND ssh_key='' AND EXISTS(SELECT 1 FROM managed_peers WHERE node=? AND pub=?)`, pin, hostKey, id, id, key)
 }
