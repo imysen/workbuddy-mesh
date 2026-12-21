@@ -1,14 +1,19 @@
 package center
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -129,7 +134,8 @@ func TestManagedEnrollmentLifecycle(t *testing.T) {
 		t.Skipf("unix socket unavailable: %v", err)
 	}
 	defer listener.Close()
-	actions := make(chan string, 5)
+	actions := make(chan string, 20)
+	rejectAdd := make(chan bool, 1)
 	go func() {
 		for {
 			conn, err := listener.Accept()
@@ -139,6 +145,15 @@ func TestManagedEnrollmentLifecycle(t *testing.T) {
 			var req map[string]string
 			json.NewDecoder(conn).Decode(&req)
 			actions <- req["action"]
+			if req["action"] == "add" {
+				select {
+				case <-rejectAdd:
+					json.NewEncoder(conn).Encode(map[string]string{"error": "rejected"})
+					conn.Close()
+					continue
+				default:
+				}
+			}
 			if req["action"] == "scope" {
 				json.NewEncoder(conn).Encode(map[string]string{"center": "10.77.61.1/24"})
 				conn.Close()
@@ -169,17 +184,61 @@ func TestManagedEnrollmentLifecycle(t *testing.T) {
 	b.csrf = ss.CSRF
 	b.call("POST", "/session", `{"password":"`+pass+`"}`, 200, &ss)
 	b.csrf = ss.CSRF
-	var out struct{ Bootstrap, WGConfig, WireGuardIP string }
+	type enrollment struct{ Bootstrap, WGConfig, WireGuardIP, EnrollCommand, InstallerURL string }
+	var out enrollment
 	b.call("POST", "/nodes", `{"auto":true,"nodeId":"test","name":"test"}`, 201, &out)
 	if out.WireGuardIP != "10.77.61.6" || strings.Contains(out.WGConfig, "PersistentKeepalive") || !strings.Contains(out.WGConfig, "Endpoint = edge.example:45182") || !strings.Contains(out.Bootstrap, "mesh-wg-ddns.timer") || !strings.Contains(out.Bootstrap, "host='edge.example'") || !strings.Contains(out.Bootstrap, `from="10.77.61.1"`) || strings.Contains(out.Bootstrap, "{{") {
 		t.Fatal("invalid enrollment payload")
 	}
-	if strings.Contains(b.call("GET", "/nodes", "", 200, nil).Body.String(), "PrivateKey") {
+	if out.InstallerURL != m.ScriptURL || strings.ContainsAny(out.EnrollCommand, "\r\n") || !strings.Contains(out.Bootstrap, m.ScriptURL) || !strings.Contains(out.Bootstrap, out.WGConfig) || !strings.Contains(out.Bootstrap, m.ScriptSHA256) {
+		t.Fatal("incomplete enrollment command")
+	}
+	_, tail, ok := strings.Cut(out.EnrollCommand, `printf '%s' '`)
+	if !ok {
+		t.Fatal("missing payload")
+	}
+	data, _, _ := strings.Cut(tail, "'")
+	buf, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(buf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gz.Close()
+	script, err := io.ReadAll(gz)
+	if err != nil || string(script) != out.Bootstrap {
+		t.Fatal("one-line payload lost configuration")
+	}
+	list := b.call("GET", "/nodes", "", 200, nil).Body.String()
+	if strings.Contains(list, "PrivateKey") || strings.Contains(list, "enrollCommand") {
 		t.Fatal("private configuration persisted")
 	}
+	post := `{"password":"` + pass + `"}`
+	b.call("POST", "/nodes/test/reissue", `{"password":"wrong"}`, 403, nil)
+	peerKey := func() string {
+		var pk string
+		if err := db.QueryRow(`SELECT pub FROM managed_peers WHERE node='test'`).Scan(&pk); err != nil {
+			t.Fatal(err)
+		}
+		return pk
+	}
+	old := peerKey()
+	rejectAdd <- true
+	b.call("POST", "/nodes/test/reissue", post, 409, nil)
+	if peerKey() != old {
+		t.Fatal("failed replacement changed peer")
+	}
+	var next enrollment
+	b.call("POST", "/nodes/test/reissue", post, 200, &next)
+	if next.WireGuardIP != out.WireGuardIP || next.WGConfig == out.WGConfig || next.EnrollCommand == "" || peerKey() == old {
+		t.Fatal("incorrect pending peer rotation")
+	}
 	b.call("PATCH", "/nodes/test", `{"isEnabled":false}`, 200, nil)
+	b.call("POST", "/nodes/test/reissue", post, 409, nil)
 	b.call("DELETE", "/nodes/test", "", 204, nil)
-	for _, want := range []string{"scope", "preview", "add", "remove"} {
+	for _, want := range []string{"scope", "preview", "add", "scope", "remove", "add", "add", "scope", "remove", "add", "scope", "remove"} {
 		select {
 		case a := <-actions:
 			if a != want {
@@ -191,5 +250,28 @@ func TestManagedEnrollmentLifecycle(t *testing.T) {
 	}
 	if _, err = os.Stat(filepath.Join(dir, "ssh-managed", "test")); !os.IsNotExist(err) {
 		t.Fatal("managed key retained")
+	}
+}
+
+func TestEnrollmentShell(t *testing.T) {
+	shell, err := exec.LookPath("sh")
+	if err != nil && runtime.GOOS == "windows" {
+		shell = `C:\Program Files\Git\bin\sh.exe`
+		_, err = os.Stat(shell)
+	}
+	if err != nil {
+		t.Skip("sh unavailable")
+	}
+	script := "#!/bin/sh\nread answer\nprintf 'choice:%s' \"$answer\"\n"
+	for _, uid := range []string{"0", "1000"} {
+		cmd := strings.Replace(enrollmentCommand(script), "</dev/tty", "<choice", 1)
+		prefix := `id(){ echo ` + uid + `; }; sudo(){ "$@"; }; echo 2 >choice; `
+		dir := t.TempDir()
+		run := exec.Command(shell, "-c", prefix+cmd)
+		run.Dir = dir
+		got, err := run.CombinedOutput()
+		if err != nil || string(got) != "choice:2" {
+			t.Fatalf("installer tty failed: %v %s", err, got)
+		}
 	}
 }

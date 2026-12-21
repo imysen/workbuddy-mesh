@@ -22,8 +22,8 @@ getent group mesh-wg
 ## 接入和回收
 
 1. 调度配置 → 同步并激活 CNB 版本。唯一新清单源是公开仓 main 的 `latest.json`，推荐版本按组合标签记录。实际运行的中控仅检查 Worker 不低于最低版本且协议受支持。切换组合不改变兼容策略，也不会主动重装或降级。
-2. 节点管理 → 添加节点 → 新宿主机。下载一次性脚本和可选的 wg0.conf；脚本已包含配置。文件包含私钥，安全传至目标宿主机并限制访问，使用后妥善清理。关闭后无法再次获取；丢失时停用、解绑、重新创建。仅受管节点在中控数据卷 ssh-managed 中生成独立私钥，手工节点继续用原只读 SSH 密钥目录。
-3. 在目标宿主机执行 `sudo sh ./mesh-enroll.sh`，root 可直接使用 `sh`。需要 systemd、sshd、curl，缺少 WireGuard 时 Debian/Ubuntu 可通过 apt 安装；其他系统预装。脚本只允许新的或内容相同的 wg0，默认关闭 WireGuard 固定保活；域名端点由引导脚本安装宿主机 DDNS 检查定时器。选择二进制或 Docker Compose v2。禁止 root 公钥登录时会停止，不更改 sshd 或 sudoers。已接入的普通 SSH 用户能否 sudo 取决于宿主机已有授权，非交互升级需 `sudo -n`。
+2. 节点管理 → 添加节点 → 新宿主机 → 生成安装命令 → 复制安装命令。命令内含 wg0 配置及私钥、受限 SSH 公钥和 Worker 配置。无需传文件。不要保存到共享剪贴板、终端历史或日志。中控不保存 WireGuard 私钥；关闭后，未安装的待接入节点可在「安装」中凭管理员密码重新生成，沿用原地址和 SSH 身份，立即作废旧 WireGuard 配置。已安装但未绑定的节点直接验证绑定，不要重新生成。仅受管节点在中控数据卷 ssh-managed 中生成独立 SSH 私钥，手工节点继续用原只读 SSH 密钥目录。
+3. 在新宿主机的交互终端中以 root 或有 sudo 权限的用户粘贴一次。命令使用 base64、gzip 和 sha256sum 在本机解包校验，自动配置隧道、SSH，并从激活的 CNB 发布清单指定的地址拉取和校验 install.sh。需要 systemd、sshd、curl，缺少 WireGuard 时 Debian/Ubuntu 可通过 apt 安装；其他系统预装。脚本只允许新的或内容相同的 wg0，默认关闭 WireGuard 固定保活；域名端点由引导脚本安装宿主机 DDNS 检查定时器。选择二进制或 Docker Compose v2。禁止 root 公钥登录时会停止，不更改 sshd 或 sudoers。已接入的普通 SSH 用户能否 sudo 取决于宿主机已有授权，非交互升级需 `sudo -n`。
 4. 点击“验证宿主机并绑定”，复验中控密码。仅自动节点首次允许经已核对的 WG peer 和独立密钥登录 root:22，读取公开证书指纹并固定双指纹。此后 SSH 终端和远程升级均验证主机指纹。Worker 本身无宿主机 root 权限。安装失败可重跑同一脚本。
 5. 新版安装命令落地可信中控证书和地址，`sudo mesh-worker-ctl upgrade` 使用本机 Worker 身份通过双向 TLS 取中控激活清单，需 Python 3 或 jq。中控不可达则停止；旧安装先从中控执行一次新版升级。固定入口脚本地址更新时若与目标版本 SHA 不符，使用同一 CNB Release 下的不可变脚本并再次校验。
 6. 清理账号归属并排空请求，停用后解绑，按提示在节点本机删除本节点的授权行、先停用 `mesh-wg-ddns.timer` 并停止对应 service（若已安装），再停止专用 wg0。保留状态目录，按需另行清理。解绑会删除中控侧的受管 peer 和受管 SSH 密钥；已有手工 peer 不受影响。若回收失败，先核对配置和 helper 日志。

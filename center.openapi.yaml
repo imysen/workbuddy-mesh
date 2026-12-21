@@ -210,6 +210,24 @@ paths:
       responses:
         '204': {description: 已解除信任和归属，保留账单}
         '409': {description: 状态变化或尚有租约、执行或升级任务}
+  /api/v1/nodes/{nodeId}/reissue:
+    parameters: [{$ref: '#/components/parameters/NodeId'}, {$ref: '#/components/parameters/Origin'}]
+    post:
+      operationId: reissueEnrollment
+      x-status: implemented
+      security: [{adminSession: [], csrf: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [password], properties: {password: {type: string, writeOnly: true}}}
+      responses:
+        '200':
+          description: 轮换待接入节点的 WireGuard 密钥并返回一次性安装命令
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Node'}
+        '409': {description: 节点不满足补发条件或 helper 操作失败}
   /api/v1/nodes/{nodeId}/pair:
     parameters: [{$ref: '#/components/parameters/NodeId'}, {$ref: '#/components/parameters/Origin'}]
     post:
@@ -962,8 +980,10 @@ components:
         nodeId: {$ref: '#/components/schemas/NodeId'}
         name: {type: string, minLength: 1, maxLength: 80}
         managed: {type: boolean}
-        bootstrap: {type: string, description: 仅自动登记时返回一次，含私钥}
-        wgConfig: {type: string, description: 仅自动登记时返回一次，含私钥}
+        enrollCommand: {type: string, description: 仅在自动创建或补发时返回，含私钥，禁止记录}
+        installerUrl: {type: string, description: 安装脚本来源}
+        bootstrap: {type: string, description: 仅自动创建或补发时返回一次，含私钥}
+        wgConfig: {type: string, description: 仅自动创建或补发时返回一次，含私钥}
         wireGuardIp: {type: string, format: ipv4}
         isEnabled: {type: boolean}
         state:

@@ -1,9 +1,12 @@
 package center
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	_ "embed"
 	"encoding/base64"
@@ -118,6 +121,25 @@ func (s *server) detach(tx *sql.Tx, id string) (func(), func(), error) {
 	return func() { s.peer("add", ip, key) }, func() { os.Remove(s.nodeKey(node{ID: id, Managed: true})) }, nil
 }
 func (s *server) enroll(w http.ResponseWriter, r *http.Request, id, name string) {
+	s.issueEnrollment(w, r, id, name, false)
+}
+
+func (s *server) reissueEnrollment(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Password string `json:"password"`
+	}
+	if !nodeID.MatchString(id) {
+		fail(w, 400, "invalid_id", "节点标识无效")
+		return
+	}
+	if !decode(w, r, &req) || !s.verify(w, req.Password, "node.reissue", id, current(r)) {
+		return
+	}
+	s.issueEnrollment(w, r, id, "", true)
+}
+
+func (s *server) issueEnrollment(w http.ResponseWriter, r *http.Request, id, name string, reissue bool) {
 	host, port, err := net.SplitHostPort(s.cfg.WGEndpoint)
 	p, _ := strconv.Atoi(port)
 	st := s.effectiveSettings()
@@ -142,22 +164,6 @@ func (s *server) enroll(w http.ResponseWriter, r *http.Request, id, name string)
 	defer clear(raw)
 	b64 := base64.StdEncoding.EncodeToString
 	pub := b64(priv.PublicKey().Bytes())
-	_, sk, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		report(w, err)
-		return
-	}
-	defer clear(sk)
-	signer, err := ssh.NewSignerFromKey(sk)
-	if err != nil {
-		report(w, err)
-		return
-	}
-	block, err := ssh.MarshalPrivateKey(sk, id)
-	if err != nil {
-		report(w, err)
-		return
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.validLocked(current(r)) {
@@ -174,6 +180,47 @@ func (s *server) enroll(w http.ResponseWriter, r *http.Request, id, name string)
 		return
 	}
 	center := pool.Addr().String()
+	if reissue {
+		n, err := s.getNode(id)
+		if err != nil || !n.Managed || !n.Enabled || n.Pin != "" || n.SSH.HostKey != "" || n.Seen != nil || !s.allowed(n.IP) || !pool.Contains(netip.MustParseAddr(n.IP)) {
+			fail(w, 409, "reissue", "仅允许尚未安装且未绑定的受管节点重新生成命令")
+			return
+		}
+		key, err := os.ReadFile(s.nodeKey(n))
+		if err != nil {
+			fail(w, 409, "key", "受管 SSH 密钥不可用")
+			return
+		}
+		defer clear(key)
+		signer, err := ssh.ParsePrivateKey(key)
+		if err != nil {
+			fail(w, 409, "key", "受管 SSH 密钥不可用")
+			return
+		}
+		own, err := s.rotatePendingPeer(r, n, pub)
+		if err != nil {
+			report(w, err)
+			return
+		}
+		s.sendEnrollment(w, n, 200, rel, st, center, host, port, own, pub, raw, signer)
+		return
+	}
+	_, sk, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		report(w, err)
+		return
+	}
+	defer clear(sk)
+	signer, err := ssh.NewSignerFromKey(sk)
+	if err != nil {
+		report(w, err)
+		return
+	}
+	block, err := ssh.MarshalPrivateKey(sk, id)
+	if err != nil {
+		report(w, err)
+		return
+	}
 	var ip, own string
 	for addr := range enrollmentAddresses(pool) {
 		candidate := addr.String()
@@ -257,6 +304,65 @@ func (s *server) enroll(w http.ResponseWriter, r *http.Request, id, name string)
 		return
 	}
 	ok = true
+	n, err := s.getNode(id)
+	if err != nil {
+		report(w, err)
+		return
+	}
+	s.sendEnrollment(w, n, 201, rel, st, center, host, port, own, pub, raw, signer)
+}
+
+// Caller holds s.mu. The helper checks exact ownership and never replaces a manual peer.
+func (s *server) rotatePendingPeer(r *http.Request, n node, pub string) (own string, err error) {
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	var old string
+	if err = tx.QueryRow(`SELECT pub FROM managed_peers WHERE node=? AND ip=?`, n.ID, n.IP).Scan(&old); err != nil {
+		return "", err
+	}
+	if _, err = tx.Exec(`UPDATE managed_peers SET pub=? WHERE node=?`, pub, n.ID); err != nil {
+		return "", err
+	}
+	if err = record(tx, "node.reissue", n.ID, "success"); err != nil {
+		return "", err
+	}
+	own, err = s.peer("remove", n.IP, old)
+	if err != nil {
+		return "", conflict("无法移除原受管 peer，请检查 helper 和 wg0")
+	}
+	actual, addErr := s.peer("add", n.IP, pub)
+	if addErr == nil && actual == own {
+		if err = tx.Commit(); err == nil {
+			return own, nil
+		}
+	}
+	if addErr == nil {
+		if _, e := s.peer("remove", n.IP, pub); e != nil {
+			return "", conflict("新 peer 回滚失败，请核对宿主机 wg0")
+		}
+	}
+	if _, e := s.peer("add", n.IP, old); e != nil {
+		return "", conflict("原 peer 恢复失败，请核对宿主机 wg0")
+	}
+	return "", conflict("命令生成失败，已恢复原 peer")
+}
+
+// Pass the private payload on stdin, never as a sudo argument or a download URL.
+// Decode fully and verify before running; reconnect the installer to the terminal.
+func enrollmentCommand(script string) string {
+	var packed bytes.Buffer
+	gz := gzip.NewWriter(&packed)
+	_, _ = gz.Write([]byte(script))
+	_ = gz.Close()
+	return fmt.Sprintf(` (set -eu; if [ "$(id -u)" = 0 ]; then set -- sh; else set -- sudo sh; fi; printf '%%s' '%s' | "$@" -c 'set -eu; umask 077; d=$(mktemp -d); trap "rm -f \"\$d/enroll.sh\"; rmdir \"\$d\"" EXIT; base64 -d | gzip -d >"$d/enroll.sh"; echo "%x  $d/enroll.sh" | sha256sum -c - >/dev/null; sh "$d/enroll.sh" </dev/tty')`, base64.StdEncoding.EncodeToString(packed.Bytes()), sha256.Sum256([]byte(script)))
+}
+
+func (s *server) sendEnrollment(w http.ResponseWriter, n node, status int, rel *resolvedRelease, st RuntimeSettings, center, host, port, own, pub string, raw []byte, signer ssh.Signer) {
+	id, ip := n.ID, n.IP
+	b64 := base64.StdEncoding.EncodeToString
 	conf := fmt.Sprintf("[Interface]\nAddress = %s/32\nPrivateKey = %s\n\n[Peer]\nPublicKey = %s\nEndpoint = %s\nAllowedIPs = %s/32", ip, b64(raw), own, s.cfg.WGEndpoint, center)
 	cfg, _ := json.Marshal(map[string]string{"nodeId": id, "listen": fmt.Sprintf("%s:%d", ip, st.WorkerPort), "centerUrl": st.InternalURL, "centerCertificateSha256": s.pin, "stateDir": "/var/lib/mesh-worker"})
 	watch := ""
@@ -264,17 +370,14 @@ func (s *server) enroll(w http.ResponseWriter, r *http.Request, id, name string)
 		watch = strings.NewReplacer("{{center}}", center, "{{host}}", host, "{{port}}", port, "{{peer}}", own, "{{nodekey}}", pub).Replace(ddnsWatch)
 	}
 	script := strings.NewReplacer("{{ddns}}", watch, "{{id}}", id, "{{nodekey}}", pub, "{{center}}", center, "{{conf}}", conf, "{{ssh}}", strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))), "{{install}}", buildVerifiedCommand(rel, b64(cfg), false, "", false)).Replace(bootstrap)
-	n, err := s.getNode(id)
-	if err != nil {
-		report(w, err)
-		return
-	}
 	w.Header().Set("Cache-Control", "no-store")
-	respond(w, 201, struct {
+	respond(w, status, struct {
 		node
+		Command   string `json:"enrollCommand"`
+		Source    string `json:"installerUrl"`
 		Bootstrap string `json:"bootstrap"`
 		Conf      string `json:"wgConfig"`
-	}{n, script, conf})
+	}{n, enrollmentCommand(script), rel.scriptURL, script, conf})
 }
 
 // Trust on first use only on the verified managed /32, after SSH public-key auth succeeds.

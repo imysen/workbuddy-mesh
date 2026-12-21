@@ -43,6 +43,7 @@ func (s *server) console(lan bool) http.Handler {
 	origin := s.consoleOrigin(lan)
 	api := http.NewServeMux()
 	api.HandleFunc("POST /api/v1/nodes/{id}/pair", s.pairHost)
+	api.HandleFunc("POST /api/v1/nodes/{id}/reissue", s.reissueEnrollment)
 	api.HandleFunc("GET /api/v1/nodes", s.nodes)
 	api.HandleFunc("POST /api/v1/nodes", s.create)
 	api.HandleFunc("PATCH /api/v1/nodes/{id}", s.update)

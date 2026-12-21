@@ -39,6 +39,8 @@ export interface Registration {
 
 export interface MeshNode extends Registration {
   managed?: boolean;
+  enrollCommand?: string;
+  installerUrl?: string;
   bootstrap?: string;
   wgConfig?: string;
   isEnabled: boolean;
@@ -187,6 +189,7 @@ export const center = {
     }),
   sync: (preview = false) => request<{manifest: {version: string; centerVersion?: string; workerProtocol?: number; release?: string}}>('/releases/sync', 'POST', {preview}),
   activate: (version: string) => request('/releases/activate', 'POST', {version}),
+  reissue: (id: string, password: string) => request<MeshNode>(nodePath(id) + '/reissue', 'POST', {password}),
   pair: (id: string, password: string) => request<MeshNode>(nodePath(id) + '/pair', 'POST', {password}),
   upgrade: (id: string, password: string, force = false, version = '') => request<{skipped?: boolean; version: string}>(nodePath(id) + '/upgrade', 'POST', {password, force, version}),
   createNode: (fields: Registration) =>

@@ -303,3 +303,38 @@ it('回滚中控后，兼容的高版本节点保持在线，回退须明确确�
   await click('安装推荐版本');
   expect(upgrade).toHaveBeenCalledWith('node-1','example',true,'c1.0.1-w1.0.0');
 });
+
+it('新宿主机默认一条命令，不再下载配置或请求独立的 Worker 安装命令', async () => {
+  vi.spyOn(center,'nodes').mockResolvedValue([]);
+  vi.spyOn(center,'releases').mockResolvedValue({centerVersion:'dev',autoEnroll:true,settings:{manifestUrl:''},releases:[]});
+  const create = vi.spyOn(center,'createNode').mockResolvedValue({...node,managed:true,enrollCommand:'demo-command'});
+  const install = vi.spyOn(center,'install');
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', {...navigator, clipboard:{writeText}});
+  render(<Nodes />);
+  const add = await screen.findAllByRole('button', {name:'添加节点'});
+  fireEvent.click(add[0]!);
+  fireEvent.change(screen.getByPlaceholderText('例如：北京节点'),{target:{value:'demo'}});
+  await click('生成安装命令');
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({auto:true,wireGuardIp:''}));
+  await click('复制安装命令');
+  expect(writeText).toHaveBeenCalledWith('demo-command');
+  expect(install).not.toHaveBeenCalled();
+  expect(screen.queryByText(/下载引导脚本|下载 wg0/)).toBeNull();
+});
+it('旧待接入节点只在明确要求时补发，不误给 Worker 单独安装命令', async () => {
+  const pending = {...node,managed:true,state:'pending' as const,ssh:{user:'',port:22,hostKeySha256:'',enabled:false,keyAvailable:false}};
+  vi.spyOn(center,'nodes').mockResolvedValue([pending]);
+  const issue = vi.spyOn(center,'reissue').mockResolvedValue({...pending,enrollCommand:'new-command'});
+  const install = vi.spyOn(center,'install');
+  render(<Nodes />);
+  await screen.findByText('安装');
+  await click('安装');
+  expect(issue).not.toHaveBeenCalled();
+  expect(install).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText(/还没安装/));
+  fireEvent.change(screen.getByLabelText('中控管理员密码'), {target:{value:'test-only'}});
+  await click('作废旧配置并生成安装命令');
+  expect(issue).toHaveBeenCalledWith(node.nodeId,'test-only');
+  expect(button('复制安装命令')).toBeTruthy();
+});

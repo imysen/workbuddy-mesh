@@ -243,7 +243,7 @@ export default function Nodes() {
             ) : (
               <div className="empty">
                 <div className="big">暂无节点</div>
-                <div className="sub">登记设备的 WireGuard 地址后即可安装 Worker 或配置 SSH。</div>
+                <div className="sub">添加新宿主机，一条命令配置 WireGuard、SSH 和 Worker。</div>
                 <button type="button" className="primary" onClick={add}>
                   添加节点
                 </button>
@@ -281,7 +281,9 @@ function Create({close, saved}: {close: () => void; saved: (n: MeshNode) => void
   const [name, set] = useState('');
   const [id, edit] = useState<string>();
   const [ip, address] = useState('');
-  const [auto, toggle] = useState(false);
+  const settings = useResource(center.releases, 0);
+  const [choice, toggle] = useState<boolean>();
+  const auto = choice ?? (settings.data?.autoEnroll !== false);
   const [suffix] = useState(() => crypto.getRandomValues(new Uint32Array(1))[0]!.toString(36).slice(-5));
   const slug = name
     .toLowerCase()
@@ -294,7 +296,7 @@ function Create({close, saved}: {close: () => void; saved: (n: MeshNode) => void
   return (
     <Sheet
       title="添加节点"
-      description="登记设备后，在节点安装 Worker 并核对证书指纹。"
+      description="新宿主机只需在终端粘贴一条命令。"
       close={close}
       busy={a.busy}
       size="sm"
@@ -333,7 +335,7 @@ function Create({close, saved}: {close: () => void; saved: (n: MeshNode) => void
         </label>
         {auto ? (
           <p className="hint">
-            需要宿主机 helper 和已同步版本。将分配独立 /32，首次引导需在节点以 root 执行。
+            自动分配 WireGuard 地址，命令已含 wg0、SSH 公钥和 Worker 配置。支持 root 或 sudo。
           </p>
         ) : (
           <label className="fld">
@@ -364,7 +366,7 @@ function Create({close, saved}: {close: () => void; saved: (n: MeshNode) => void
             取消
           </button>
           <button type="submit" className="primary" disabled={a.busy}>
-            登记并查看安装方式
+            {auto ? '生成安装命令' : '登记并查看安装方式'}
           </button>
         </div>
       </form>
@@ -373,19 +375,15 @@ function Create({close, saved}: {close: () => void; saved: (n: MeshNode) => void
 }
 
 function Install({node, close, refresh}: NodeDialogProps) {
-  const s = useResource(() => center.install(node.nodeId), 0);
+  const pending = node.managed && !node.certificateSha256;
+  const [enrollment, setEnrollment] = useState(node);
+  const [password, setPassword] = useState('');
+  const retry = useAction();
+  const s = useResource(async () => pending ? undefined : center.install(node.nodeId), 0);
   const a = useAction();
   const [pin, set] = useState('');
   const d = s.data;
 
-  function savePrivate(name: string, contents: string) {
-    const url = URL.createObjectURL(new Blob([contents], {type: 'application/octet-stream'}));
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = name;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
   function download() {
     if (!d?.config) return;
     const url = URL.createObjectURL(new Blob([d.config], {type: 'application/json'}));
@@ -400,27 +398,45 @@ function Install({node, close, refresh}: NodeDialogProps) {
     <Sheet
       title="安装 Worker"
       description={`${node.name} · ${node.wireGuardIp}`}
-      busy={a.busy}
+      busy={a.busy || retry.busy}
       close={close}
     >
-      <Notice {...s} />
-      {node.bootstrap && node.wgConfig && (
+      {!pending && <Notice {...s} />}
+      {pending && (enrollment.enrollCommand ? (
         <>
-          <p>
-            仅本次显示，包含 WireGuard
-            私钥。将引导文件安全传到新宿主机，在文件目录运行下方命令，按提示选择二进制或 Docker。安装完成后请妥善移除本地和节点上的引导文件。
-          </p>
-          <div className="acts">
-            <button className="primary" onClick={() => savePrivate('mesh-enroll.sh', node.bootstrap!)}>
-              下载引导脚本
-            </button>
-            <button onClick={() => savePrivate('wg0.conf', node.wgConfig!)}>下载 wg0.conf</button>
-          </div>
-          <pre className="code-box">chmod 600 ./mesh-enroll.sh &amp;&amp; sudo sh ./mesh-enroll.sh</pre>
-          <CopyText label="复制引导命令" text="chmod 600 ./mesh-enroll.sh && sudo sh ./mesh-enroll.sh" />
+          <h3>一条命令安装</h3>
+          <p>在新宿主机的交互终端粘贴运行。自动配置 wg0 和 SSH，下载并校验安装脚本，选 1 安装二进制，选 2 使用 Docker。</p>
+          <CopyText className="primary" label="复制安装命令" text={enrollment.enrollCommand} />
+          <p className="hint">命令含节点私钥，仅本次显示。请使用不记录历史的终端，勿转发或粘贴到日志。</p>
+          <details>
+            <summary>查看命令与脚本来源</summary>
+            <p className="hint" style={{overflowWrap: 'anywhere'}}>{enrollment.installerUrl}</p>
+            <pre className="code-box accent" tabIndex={0}>{enrollment.enrollCommand}</pre>
+            <details><summary>检查解包后的脚本（含私钥）</summary>
+              <pre className="code-box" tabIndex={0}>{enrollment.bootstrap}</pre>
+            </details>
+          </details>
         </>
-      )}
-      {d && !node.bootstrap && (
+      ) : (
+        <details>
+          <summary>还没安装？重新生成安装命令</summary>
+          <p>中控不保存节点的 WireGuard 私钥。重新生成会立即作废旧命令和旧 wg0 配置，保留节点地址。已运行过安装命令的节点请先尝试下方绑定。</p>
+          <form onSubmit={(e) => {
+            e.preventDefault();
+            void retry.run(async () => {
+              setPassword('');
+              setEnrollment(await center.reissue(node.nodeId, password));
+            });
+          }}>
+            <label className="fld">中控管理员密码
+              <input type="password" autoComplete="current-password" value={password} required onChange={(e) => setPassword(e.target.value)} />
+            </label>
+            <Notice error={retry.error} />
+            <button type="submit" disabled={retry.busy || a.busy}>作废旧配置并生成安装命令</button>
+          </form>
+        </details>
+      ))}
+      {d && !pending && (
         <>
           <div className="hint" style={{marginTop: 0}}>
             {d.detail}
@@ -490,7 +506,7 @@ function Install({node, close, refresh}: NodeDialogProps) {
             />
           </label>
           <Notice error={a.error} />
-          <button className="primary" disabled={a.busy}>
+          <button className="primary" disabled={a.busy || retry.busy}>
             验证宿主机并绑定
           </button>
         </form>
@@ -520,7 +536,7 @@ function Install({node, close, refresh}: NodeDialogProps) {
           </label>
           <Notice error={a.error} />
           <div className="acts" style={{justifyContent: 'flex-end'}}>
-            <button type="button" disabled={a.busy} onClick={close}>
+            <button type="button" disabled={a.busy || retry.busy} onClick={close}>
               稍后确认
             </button>
             <button type="submit" className="primary" disabled={a.busy || !pin}>

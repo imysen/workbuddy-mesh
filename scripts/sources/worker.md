@@ -26,7 +26,7 @@ python scripts/verify-release.py dist/{{version}}-workers
 
 ## 交付与安装
 
-中控已启用 WireGuard 自动接入时，先激活满足中控最低版本和协议要求的 Worker 版本，在「节点管理」选择新宿主机，下载并在目标机执行 `sudo sh ./mesh-enroll.sh`。脚本包含私钥，请限制访问。选定安装方式后，回到中控验证宿主机并绑定。不启用固定 WireGuard 保活；域名端点由宿主机定时检查收包计数，持续无回包时才重解析 DDNS。SSH 连接宿主机，Worker 不需要宿主机 root 权限。新版安装后 `sudo mesh-worker-ctl upgrade` 按中控激活版本升级。
+中控已启用 WireGuard 自动接入时，先激活满足中控最低版本和协议要求的 Worker 版本，在「节点管理」选择新宿主机，复制一条安装命令并在目标机的交互终端执行。命令已含 wg0 私钥，勿写入历史或日志；节点自动拉取并校验 CNB 安装脚本。选定安装方式后，回到中控验证宿主机并绑定。不启用固定 WireGuard 保活；域名端点由宿主机定时检查收包计数，持续无回包时才重解析 DDNS。SSH 连接宿主机，Worker 不需要宿主机 root 权限。新版安装后 `sudo mesh-worker-ctl upgrade` 按中控激活版本升级。
 
 以下是使用自建制品目录和手工配对的方式：
 
