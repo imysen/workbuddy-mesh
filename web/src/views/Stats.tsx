@@ -1,3 +1,5 @@
+import {Activity, ArrowDown, ArrowUp, Coins} from 'lucide-react';
+import {StatCard} from '@/components/shared';
 import {useState} from 'react';
 import {center} from '@/api/center';
 import type {Execution} from '@/api/contracts';
@@ -186,27 +188,11 @@ export default function Stats() {
         </header>
 
         {m && (
-          <div className="kpis">
-            <div className="kpi c-accent">
-              <div className="k">累计请求</div>
-              <div className="v">{amount(m.requestCount)}</div>
-              <div className="s">总派单次数</div>
-            </div>
-            <div className="kpi c-soft">
-              <div className="k">输入 Token</div>
-              <div className="v">{amount(m.inputTokens)}</div>
-              <div className="s">累计 Prompt</div>
-            </div>
-            <div className="kpi c-ok">
-              <div className="k">输出 Token</div>
-              <div className="v">{amount(m.outputTokens)}</div>
-              <div className="s">累计 Completion</div>
-            </div>
-            <a className="kpi c-warn" href="#logs?settlement=pending">
-              <div className="k">已确认消耗</div>
-              <div className="v">{amount(m.confirmedCredits)}</div>
-              <div className="s">积分 · {m.pendingCount} 笔待核对</div>
-            </a>
+          <div className="stats s4">
+            <StatCard icon={Activity} label="累计请求" tone="accent" value={amount(m.requestCount)} hint="总派单次数" />
+            <StatCard icon={ArrowDown} label="输入 Token" value={amount(m.inputTokens)} hint="累计 Prompt" />
+            <StatCard icon={ArrowUp} label="输出 Token" tone="good" value={amount(m.outputTokens)} hint="累计 Completion" />
+            <StatCard href="#logs?settlement=pending" icon={Coins} label="已确认消耗" tone="warn" value={amount(m.confirmedCredits)} hint={`积分 · ${m.pendingCount} 笔待核对`} />
           </div>
         )}
 

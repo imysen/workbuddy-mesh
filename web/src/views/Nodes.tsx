@@ -1,3 +1,5 @@
+import {Server, CircleCheck, Clock, WifiOff, CirclePause, RefreshCw, Plus} from 'lucide-react';
+import {StatCard, PageHeader} from '@/components/shared';
 import {lazy, Suspense, useState} from 'react';
 import {center, type MeshNode} from '@/api/center';
 import {duration, formatTime, hashParam} from '@/utils';
@@ -63,31 +65,20 @@ export default function Nodes() {
 
   return (
     <div>
+      <PageHeader id="nodes">
+        <button disabled={s.loading} onClick={() => s.refresh()}><RefreshCw size={15} />刷新</button>
+        <button className="primary" onClick={add}><Plus size={16} />添加节点</button>
+      </PageHeader>
       <Notice {...s} loading={!s.data && s.loading} />
 
       {s.data && (
         <>
           <div className="stats s5">
-            <div className="stat">
-              <div className="v">{nodes.length}</div>
-              <div className="k">节点总数</div>
-            </div>
-            <div className="stat good">
-              <div className="v">{nodes.filter((n) => n.state === 'online').length}</div>
-              <div className="k">在线</div>
-            </div>
-            <div className="stat warn">
-              <div className="v">{nodes.filter((n) => n.state === 'pending').length}</div>
-              <div className="k">待接入</div>
-            </div>
-            <div className="stat bad">
-              <div className="v">{nodes.filter((n) => n.state === 'offline').length}</div>
-              <div className="k">离线</div>
-            </div>
-            <div className="stat">
-              <div className="v">{nodes.filter((n) => n.state === 'disabled').length}</div>
-              <div className="k">已停用</div>
-            </div>
+            <StatCard icon={Server} label="节点总数" value={nodes.length} />
+            <StatCard icon={CircleCheck} label="在线" tone="good" value={nodes.filter(n => n.state === 'online').length} />
+            <StatCard icon={Clock} label="待接入" tone="warn" value={nodes.filter(n => n.state === 'pending').length} />
+            <StatCard icon={WifiOff} label="离线" tone="bad" value={nodes.filter(n => n.state === 'offline').length} />
+            <StatCard icon={CirclePause} label="已停用" value={nodes.filter(n => n.state === 'disabled').length} />
           </div>
 
           <div className="box">
@@ -98,9 +89,6 @@ export default function Nodes() {
               </h3>
               <span className="grow" />
               <span className="note">共 {filtered.length} 台</span>
-              <button type="button" className="xs primary" onClick={add}>
-                添加节点
-              </button>
             </header>
 
             <div className="fbar">
@@ -111,6 +99,9 @@ export default function Nodes() {
                 onChange={(e) => type(e.target.value)}
                 placeholder="搜索名称 / 标识 / WireGuard IP"
               />
+              <select className="compact-filter" aria-label="节点状态" value={status} onChange={e => filter(e.target.value)}>
+                {Object.entries({'':'全部状态', ...states}).map(([id, name]) => <option key={id} value={id}>{name} ({nodes.filter(n => !id || id === n.state).length})</option>)}
+              </select>
               <span className="chips">
                 {Object.entries({'': '全部', ...states}).map(([id, name]) => (
                   <button
@@ -252,9 +243,6 @@ export default function Nodes() {
               <div className="empty">
                 <div className="big">暂无节点</div>
                 <div className="sub">添加新宿主机，一条命令配置 WireGuard、SSH 和 Worker。</div>
-                <button type="button" className="primary" onClick={add}>
-                  添加节点
-                </button>
               </div>
             )}
           </div>
@@ -417,7 +405,7 @@ function Install({node, close, refresh}: NodeDialogProps) {
         <>
           <h3>一条命令安装</h3>
           <p>将整段 Shell 原文一次粘贴到新宿主机的交互终端运行。自动配置 wg0 和 SSH，下载并校验安装脚本，选 1 安装二进制，选 2 使用 Docker。</p>
-          <CopyText className="primary" label="复制安装命令" text={enrollment.enrollCommand} />
+          <CopyText className="primary" label="一键复制安装命令" text={enrollment.enrollCommand} />
           <p className="hint">命令含节点私钥，仅本次显示。请使用不记录历史的终端，勿转发或粘贴到日志。</p>
           <details>
             <summary>查看 Shell 原文与脚本来源</summary>
@@ -437,7 +425,7 @@ function Install({node, close, refresh}: NodeDialogProps) {
                 {d.command}
               </pre>
               <div className="acts" style={{justifyContent: 'flex-start'}}>
-                <CopyText text={d.command} label="复制安装命令" />
+                <CopyText text={d.command} label="一键复制安装命令" />
               </div>
               <div className="hint" style={{marginTop: 0}}>
                 v0.2.2 起，在节点终端运行命令后可选 1（二进制 + systemd）或 2（Docker

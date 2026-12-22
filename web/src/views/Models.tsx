@@ -1,3 +1,5 @@
+import {Boxes, Search, Users, Server} from 'lucide-react';
+import {StatCard} from '@/components/shared';
 import {useState} from 'react';
 import {center} from '@/api/center';
 import {CopyText, Notice, useAction, useResource} from '@/components/shared';
@@ -40,22 +42,10 @@ export default function Models() {
       {m && (
         <>
           <div className="stats s4">
-            <div className="stat">
-              <div className="v">{models.length}</div>
-              <div className="k">模型总数</div>
-            </div>
-            <div className="stat accent">
-              <div className="v">{ids.length}</div>
-              <div className="k">当前匹配</div>
-            </div>
-            <div className="stat good">
-              <div className="v">{m.readyAccounts}</div>
-              <div className="k">可用账号</div>
-            </div>
-            <div className="stat">
-              <div className="v">{m.onlineNodes}</div>
-              <div className="k">在线节点</div>
-            </div>
+            <StatCard icon={Boxes} label="模型总数" value={models.length} />
+            <StatCard icon={Search} label="当前匹配" tone="accent" value={ids.length} />
+            <StatCard icon={Users} label="可用账号" tone="good" value={m.readyAccounts} />
+            <StatCard icon={Server} label="在线节点" value={m.onlineNodes} />
           </div>
 
           <div className="box">

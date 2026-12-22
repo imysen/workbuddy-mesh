@@ -28,6 +28,13 @@ const MODELS = [
 ];
 
 let authenticated = true;
+let rules = {version:1,mode:'passthrough',prompt:'',replaceIdentity:false,identity:'',historyTurns:0,stripNames:false,blockedModels:[]};
+let assets = {version:1,mode:'local',baseUrl:'',effectiveUrl:''};
+function previewEnrollment(node) {
+  return {...node, installerUrl:'https://demo.invalid/enroll.sh',
+    enrollCommand: `# WorkBuddy Mesh · 本地预览，不会安装或连接主机
+printf '%s\\n' 'Worker preview: ${node.wireGuardIp}'`};
+}
 const csrfToken = 'mock-csrf-demo-token';
 
 const nodes = [
@@ -388,7 +395,16 @@ const server = http.createServer(async (req, res) => {
       return send(res, 401, {errorCode: 'unauthenticated', message: '请先登录'});
     }
 
-    if (path === '/api/v1/settings') return send(res,200,{centerVersion:'dev',settings:{manifestUrl:''},releases:[]});
+    if (path === '/api/v1/settings/requests') {
+      if (method === 'PUT') rules = {...await readJson(req), version:rules.version+1};
+      return send(res,200,rules);
+    }
+    if (path === '/api/v1/settings/cdn' && method === 'PUT') {
+      const {mode,baseUrl}=await readJson(req);
+      assets={mode,baseUrl,effectiveUrl:baseUrl,version:assets.version+1};
+      return send(res,200,assets);
+    }
+    if (path === '/api/v1/settings') return send(res,200,{centerVersion:'dev',autoEnroll:true,assets,settings:{manifestUrl:''},releases:[]});
     if (path === '/api/v1/trend') {
       const weekly = url.searchParams.get('range') === '7d';
       const length = weekly ? 28 : 24;
@@ -413,11 +429,11 @@ const server = http.createServer(async (req, res) => {
 
     if (path === '/api/v1/nodes' && method === 'POST') {
       const body = await readJson(req);
-      if(body.auto)return send(res,409,{errorCode:'mock',message:'这是本地演示数据。生成真实引导需要启用中控 WireGuard helper。'});
       const created = {
         nodeId: body.nodeId || `worker-${crypto.randomBytes(2).toString('hex')}`,
         name: body.name || '新节点',
-        wireGuardIp: body.wireGuardIp || '10.77.61.9',
+        wireGuardIp: body.wireGuardIp || `10.77.61.${nodes.length+5}`,
+        managed: !!body.auto,
         isEnabled: true,
         state: 'pending',
         certificateSha256: '',
@@ -429,7 +445,7 @@ const server = http.createServer(async (req, res) => {
       };
       nodes.unshift(created);
       auditEvents.unshift({time: new Date().toISOString(), action: 'node.create', nodeId: created.nodeId, result: 'success'});
-      return send(res, 201, created);
+      return send(res, 201, created.managed ? previewEnrollment(created) : created);
     }
 
     const nodeMatch = path.match(/^\/api\/v1\/nodes\/([^/]+)(\/.*)?$/);
@@ -439,6 +455,11 @@ const server = http.createServer(async (req, res) => {
       const node = nodes.find((n) => n.nodeId === nodeId);
       if (!node) return send(res, 404, {errorCode: 'not_found', message: '节点不存在'});
 
+      if (sub === '/reissue' && method === 'POST') return send(res,200,previewEnrollment(node));
+      if (sub === '/pair' && method === 'POST') {
+        Object.assign(node, {certificateSha256:'demo',state:'online',version:'dev',lastSeenAt:iso(0)});
+        return send(res,200,node);
+      }
       if (!sub && method === 'PATCH') {
         const body = await readJson(req);
         node.isEnabled = !!body.isEnabled;
@@ -522,6 +543,11 @@ const server = http.createServer(async (req, res) => {
         const body = await readJson(req);
         row.label = String(body.label ?? '');
         return send(res, 204);
+      }
+      if (sub === '/reissue' && method === 'POST') return send(res,200,previewEnrollment(node));
+      if (sub === '/pair' && method === 'POST') {
+        Object.assign(node, {certificateSha256:'demo',state:'online',version:'dev',lastSeenAt:iso(0)});
+        return send(res,200,node);
       }
       if (!sub && method === 'PATCH') {
         const body = await readJson(req);

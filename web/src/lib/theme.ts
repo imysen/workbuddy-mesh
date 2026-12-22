@@ -12,7 +12,7 @@ function readTheme(): ThemeMode {
   } catch {
     /* private browsing */
   }
-  return 'dark';
+  return 'system';
 }
 
 function resolveTheme(mode: ThemeMode, prefersDark: boolean): 'dark' | 'light' {

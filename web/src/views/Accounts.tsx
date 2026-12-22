@@ -1,3 +1,5 @@
+import {Users, CircleCheck, TriangleAlert, CirclePause, Clock, Wallet, Server, RefreshCw, Plus} from 'lucide-react';
+import {StatCard, PageHeader} from '@/components/shared';
 import {useEffect, useState} from 'react';
 import {center} from '@/api/center';
 import type {AccountRow} from '@/api/contracts';
@@ -71,7 +73,7 @@ export default function Accounts() {
   const [node, setNode] = useState(hashParam('node'));
   const [q, search] = useState(hashParam('account') || hashParam('model'));
   const [status, filter] = useState(0);
-  const [expFolded, setExpFolded] = useState(false);
+  const [expFolded, setExpFolded] = useState(true);
   const [order, sort] = useState(() =>
     ['asc', 'desc'].includes(getSort())
       ? 'credits'
@@ -159,47 +161,22 @@ export default function Accounts() {
 
   return (
     <div aria-busy={loading}>
+      <PageHeader id="accounts">
+        <button disabled={loading} onClick={() => refresh()}><RefreshCw size={15} />刷新快照</button>
+        <button className="primary" onClick={add}><Plus size={16} />添加账号</button>
+      </PageHeader>
       <Notice error={error} loading={loading && !data} refresh={refresh} />
 
       {data && (
         <>
-          {/* 顶部统计条（workbuddy2api-panel 经典观测条） */}
           <div className="stats">
-            <div className="stat">
-              <div className="v">{allAccounts.length}</div>
-              <div className="k">账号总数</div>
-            </div>
-            <div className="stat good">
-              <div className="v">{readyCount}</div>
-              <div className="k">可用</div>
-            </div>
-            <div className={attentionCount > 0 ? 'stat warn' : 'stat'}>
-              <div className="v">{attentionCount}</div>
-              <div className="k">等待 / 需处理</div>
-            </div>
-            <div className={disabledCount > 0 ? 'stat bad' : 'stat'}>
-              <div className="v">{disabledCount}</div>
-              <div className="k">已停用</div>
-            </div>
-            <div className={expiringSoon > 0 ? 'stat warn' : 'stat'}>
-              <div className="v">{expiringSoon}</div>
-              <div className="k">7 天内到期</div>
-            </div>
-            <div className="stat">
-              <div className="v" title={overview ? amount(overview.knownCredits) : undefined}>
-                {overview ? amount(overview.knownCredits) : '—'}
-              </div>
-              <div className="k">
-                积分余额
-                {overview?.unknownBalances ? `（${overview.unknownBalances} 未知）` : ''}
-              </div>
-            </div>
-            <a className="stat accent" href="#nodes">
-              <div className="v">
-                {onlineNodes} / {nodes.length}
-              </div>
-              <div className="k">在线节点</div>
-            </a>
+            <StatCard icon={Users} label="账号总数" value={allAccounts.length} />
+            <StatCard icon={CircleCheck} label="可用" tone="good" value={readyCount} />
+            <StatCard icon={TriangleAlert} label="等待 / 需处理" tone={attentionCount ? 'warn' : ''} value={attentionCount} />
+            <StatCard icon={CirclePause} label="已停用" value={disabledCount} />
+            <StatCard icon={Clock} label="7 天内到期" tone={expiringSoon ? 'warn' : ''} value={expiringSoon} />
+            <StatCard icon={Wallet} label="积分余额" value={overview ? amount(overview.knownCredits) : '—'} hint={overview?.unknownBalances ? `${overview.unknownBalances} 未知` : undefined} />
+            <StatCard href="#nodes" icon={Server} label="在线节点" tone="accent" value={`${onlineNodes} / ${nodes.length}`} />
           </div>
 
           {/* 积分到期提醒 */}
@@ -270,17 +247,6 @@ export default function Accounts() {
                   </option>
                 ))}
               </select>
-              <button
-                type="button"
-                className="xs"
-                disabled={loading}
-                onClick={() => refresh()}
-              >
-                刷新快照
-              </button>
-              <button type="button" className="xs primary" onClick={add}>
-                添加账号
-              </button>
             </header>
 
             <div className="health-key" aria-label="状态颜色说明">
@@ -382,6 +348,7 @@ export default function Accounts() {
                               title={a.account.accountRef}
                               onClick={() => edit(a, 'details')}
                             >
+                              <span aria-hidden="true" className="avatar">{Array.from(a.label || a.account.accountRef)[0]}</span>
                               <div className="nm">
                                 {a.label || a.account.accountRef}
                                 <span className="realm-tag">国内版</span>
@@ -460,9 +427,6 @@ export default function Accounts() {
                     ? '点击「添加账号」，扫码登录国内版 WorkBuddy。'
                     : '请先在节点管理中上线一台 Worker 节点，再扫码添加账号。'}
                 </div>
-                <button type="button" className="primary" onClick={add}>
-                  添加账号
-                </button>
               </div>
             ) : (
               <div className="empty">

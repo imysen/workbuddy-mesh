@@ -1,3 +1,5 @@
+import {Server, Users, Wallet, Boxes, RefreshCw} from 'lucide-react';
+import {StatCard, PageHeader} from '@/components/shared';
 import {useState} from 'react';
 import {center} from '@/api/center';
 import type {TrendPoint} from '@/api/contracts';
@@ -10,9 +12,14 @@ function Chart({points}: {points: TrendPoint[]}) {
   const [metric, choose] = useState<'balance' | 'cost'>('balance');
   const [hover, focus] = useState<number>();
   const values = points.map((p) => p[metric]);
-  const top = Math.max(1, ...values.map(Number));
-  const x = (i: number) => (i * 960) / (points.length - 1);
-  const y = (v: string) => 162 - (Number(v) * 145) / top;
+  const samples = values.filter(v => v != null).map(Number);
+  const high = Math.max(1, ...samples);
+  const low = Math.min(high, ...samples);
+  const pad = Math.max(high * 0.01, (high - low) * 0.12);
+  const floor = metric === 'cost' ? 0 : Math.max(0, low - pad);
+  const top = high + pad;
+  const x = (i: number) => points.length === 1 ? 480 : (i * 960) / (points.length - 1);
+  const y = (v: string) => 162 - ((Number(v) - floor) * 145) / (top - floor);
   const index = hover ?? values.reduce<number>((last, v, i) => (v == null ? last : i), -1);
   const p = points[index];
   return (
@@ -34,11 +41,17 @@ function Chart({points}: {points: TrendPoint[]}) {
       <div className="plot-area">
         <div className="axis">
           <span>{amount(top)}</span>
-          <span>{amount(top / 2)}</span>
-          <span>0</span>
+          <span>{amount((top + floor) / 2)}</span>
+          <span>{amount(floor)}</span>
         </div>
         <div className="graph">
           <svg viewBox="0 0 960 174" preserveAspectRatio="none" aria-label="按时间分桶的积分趋势">
+            <defs>
+              <linearGradient id="balanceFill" gradientUnits="userSpaceOnUse" x1="0" y1="17" x2="0" y2="162">
+                <stop stopColor="var(--accent)" stopOpacity=".16" />
+                <stop offset="100%" stopColor="var(--accent)" stopOpacity="0" />
+              </linearGradient>
+            </defs>
             {[17, 89.5, 162].map((v) => (
               <path key={v} d={`M0 ${v} H960`} stroke="var(--line)" strokeDasharray="4 4" />
             ))}
@@ -50,16 +63,19 @@ function Chart({points}: {points: TrendPoint[]}) {
                   ) : (
                     <>
                       {i > 0 && values[i - 1] != null && (
+                        <>
+                        <path d={`M${x(i-1)} ${y(values[i-1]!)} L${x(i)} ${y(v)} V162 H${x(i-1)} Z`} fill="url(#balanceFill)" />
                         <line
                           x1={x(i - 1)}
                           y1={y(values[i - 1]!)}
                           x2={x(i)}
                           y2={y(v)}
                           stroke="var(--accent)"
-                          strokeWidth="2"
+                          strokeWidth="2" vectorEffect="non-scaling-stroke"
                         />
+                        </>
                       )}
-                      <circle cx={x(i)} cy={y(v)} r={i === index ? 5 : 2.5} />
+                      <circle cx={x(i)} cy={y(v)} r={i === index ? 5 : 1.5} />
                     </>
                   )}
                 </g>
@@ -110,14 +126,25 @@ function Chart({points}: {points: TrendPoint[]}) {
     </div>
   );
 }
-function Details({range}: {range: string}) {
+function Details({range, set}: {range: string; set: (range: string) => void}) {
   const t = useResource(() => center.trend(range));
   return (
-    <>
-      <Notice {...t} loading={!t.data && t.loading} />
-      {t.data && (
-        <>
-          {!!t.data.points.length && <Chart points={t.data.points} />}
+    <div className="trend-grid">
+      <div className="box">
+        <header>
+          <h3>积分走势</h3>
+          <span className="grow" />
+          {['24h', '7d'].map((k) => (
+            <button key={k} className={'xs ' + (range === k ? 'primary' : '')} onClick={() => set(k)}>
+              {k === '24h' ? '24 小时' : '7 天'}
+            </button>
+          ))}
+        </header>
+        <Notice {...t} loading={!t.data && t.loading} />
+        {t.data && (t.data.points.length ? <Chart points={t.data.points} /> : <div className="empty">暂无积分记录</div>)}
+      </div>
+      <div className="box limits">
+        {t.data ? (<>
           <div className="issue-title">
             限流中的请求模型 <span className="tag warn">{t.data.limits.length}</span>
           </div>
@@ -131,13 +158,13 @@ function Details({range}: {range: string}) {
               <span>
                 {l.nodeId} / {l.accountRef}
               </span>
-              <span>冷却至 {formatTime(l.until)}</span>
+              <span className="tag warn">冷却至 {formatTime(l.until)}</span>
             </a>
           ))}
           {!t.data.limits.length && <div className="issue hint">暂无处于冷却期的限流回执</div>}
-        </>
-      )}
-    </>
+        </>) : <div className="empty">{t.error ? '限流信息不可用' : '正在获取限流信息…'}</div>}
+      </div>
+    </div>
   );
 }
 export default function Overview() {
@@ -149,41 +176,17 @@ export default function Overview() {
   const unavailable = accounts.filter((a) => a.availability !== 'ready');
   return (
     <>
+      <PageHeader id="overview">
+        <button onClick={() => window.dispatchEvent(new Event('mesh:updated'))}><RefreshCw size={15} />刷新</button>
+      </PageHeader>
       <Notice error={s.error} />
       <div className="stats s4">
-        <a href="#nodes" className="stat accent">
-          <div className="v">
-            {o.onlineNodes} / {nodes.length}
-          </div>
-          <div className="k">在线节点</div>
-        </a>
-        <a href="#accounts" className="stat good">
-          <div className="v">
-            {o.readyAccounts} / {accounts.length}
-          </div>
-          <div className="k">可用账号</div>
-        </a>
-        <a href="#usage" className="stat">
-          <div className="v">{amount(o.knownCredits)}</div>
-          <div className="k">可调度积分 · {o.unknownBalances} 个余额未知</div>
-        </a>
-        <a href="#models" className="stat">
-          <div className="v">{o.models.length}</div>
-          <div className="k">可用模型</div>
-        </a>
+        <StatCard href="#nodes" icon={Server} label="在线节点" value={`${o.onlineNodes} / ${nodes.length}`} hint={`${bad.length} 个不可用`} />
+        <StatCard href="#accounts" icon={Users} label="可用账号" tone="good" value={`${o.readyAccounts} / ${accounts.length}`} hint={`${unavailable.length} 个不可用`} />
+        <StatCard href="#usage" icon={Wallet} label="可调度积分" tone="warn" value={amount(o.knownCredits)} hint={`${o.unknownBalances} 个余额未知`} />
+        <StatCard href="#models" icon={Boxes} label="可用模型" tone="accent" value={o.models.length} hint="国内版模型目录" />
       </div>
-      <div className="box">
-        <header>
-          <h3>积分走势</h3>
-          <span className="grow" />
-          {['24h', '7d'].map((k) => (
-            <button key={k} className={'xs ' + (range === k ? 'primary' : '')} onClick={() => set(k)}>
-              {k === '24h' ? '24 小时' : '7 天'}
-            </button>
-          ))}
-        </header>
-        <Details key={range} range={range} />
-      </div>
+      <Details key={range} range={range} set={set} />
       <div className="issues">
         <div className="box">
           <header>

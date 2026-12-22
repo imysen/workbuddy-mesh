@@ -1,13 +1,13 @@
 # WorkBuddy Mesh 国内版
 
-> 中控 v1.0.1 / Worker v1.0.0：可选[局域网独立登录](deploy/README.md#局域网独立登录)，可与一门同时启用。支持通过 Compose 首次初始化管理员密码、接入一门及独立内网推理端口。中控与 Worker 独立发版，兼容性按最低 Worker 版本和协议判断。国内模型目录按需查询、DDNS 换址恢复、自动节点接入、激活版本、总览、日志和公共 CDN 见 [运维说明](docs/mesh-operations.md)。首次上线请使用 [CNB 发布指南](docs/cnb-release.md) 与可选的 [S3 模板](docs/cnb-secret.example.yml)。下文离线打包的四文件桶目录不适用于 CNB。
+> 中控 v1.1.1 / Worker v1.0.0：可选[局域网独立登录](deploy/README.md#局域网独立登录)，可与一门同时启用。支持通过 Compose 首次初始化管理员密码、接入一门及独立内网推理端口。中控与 Worker 独立发版，兼容性按最低 Worker 版本和协议判断。国内模型目录按需查询、DDNS 换址恢复、自动节点接入、激活版本、总览、日志和公共 CDN 见 [运维说明](docs/mesh-operations.md)。首次上线请使用 [CNB 发布指南](docs/cnb-release.md) 与可选的 [S3 模板](docs/cnb-secret.example.yml)。下文离线打包的四文件桶目录不适用于 CNB。
 
 
 NAS 上运行一个调度中心和独立构建的 React 管理站。边缘节点只运行 Worker。用同一条安装命令，选 `1` 安装二进制 + systemd，选 `2` 部署 Docker Compose 容器。两个发行包可以分别更新，不需要部署一门、WorkBuddy Manager 或旧面板。
 
 [部署与升级](deploy/README.md) · [日常操作与恢复](docs/operations.md) · [接口与兼容范围](docs/compatibility.md) · [验收记录](TASK_PLAN.md) · [上游跟踪](UPSTREAMS.md) · [第三方来源](THIRD_PARTY_NOTICES.md)
 
-管理站采用 WorkBuddy2API Panel（v1.28.18）的冷石墨明暗界面设计（左侧固定导航 + 顶栏观测区 + 表格健康色条 + 移动端抽屉与卡片适配），使用 React + Vite 打包。顶栏支持明暗主题切换、一键刷新与快速扫码添加账号；不含上游更新检查条、公告弹窗及会话正文查看。账号按归属节点筛选展示，国内扫码仅连接选中的在线节点。详见[上游说明](UPSTREAMS.md)。
+管理站按 WorkBuddy Manager v2.12.3 的桌面布局、主题和共用组件设计。桌面使用底部悬浮导航，竖屏或宽度不超过 960px 时使用左侧抽屉。按 Ctrl / Cmd + K 可切换页面。国内版账号仅通过扫码授权。详见[上游说明](UPSTREAMS.md)。
 
 ## 第一次使用
 

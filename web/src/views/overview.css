@@ -1,3 +1,14 @@
+.trend-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(285px, 1fr);
+  gap: 16px;
+}
+.limits {max-height: 410px;overflow-y:auto}
+.limits .issue {display:grid;justify-items:start;font-size:12px}
+.limits strong {font-size:14px}
+.limits .issue-title {border:0;padding:16px}
+.issues header a {font-size:12px;color:var(--ink-2);text-decoration:none}
+.issues header a:hover {text-decoration:underline}
 .issues {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -21,6 +32,8 @@
   padding: 13px 18px;
   border-top: 1px solid var(--line);
   overflow-wrap: anywhere;
+  text-decoration: none;
+  font-size:13px;
   color: var(--ink);
 }
 .issue strong {
@@ -31,7 +44,7 @@
   font-weight: 600;
 }
 .issue:hover {
-  background: var(--bg);
+  background: var(--surface-2);
 }
 .plot {
   padding: 16px 20px;
@@ -80,7 +93,18 @@
   outline: 1px solid var(--accent);
 }
 @media (max-width: 1050px) {
-  .issues {
+  .trend-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(285px, 1fr);
+  gap: 16px;
+}
+.limits {max-height: 410px;overflow-y:auto}
+.limits .issue {display:grid;justify-items:start;font-size:12px}
+.limits strong {font-size:14px}
+.limits .issue-title {border:0;padding:16px}
+.issues header a {font-size:12px;color:var(--ink-2);text-decoration:none}
+.issues header a:hover {text-decoration:underline}
+.issues {
     grid-template-columns: 1fr;
   }
   .issue {

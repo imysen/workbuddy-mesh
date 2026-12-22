@@ -1,3 +1,5 @@
+import {pages, type PageId} from '@/lib/pages';
+import {Check, Copy, type LucideIcon} from 'lucide-react';
 import {useCallback, useEffect, useRef, useState, type ReactNode} from 'react';
 import {errorText} from '@/api/center';
 
@@ -174,33 +176,100 @@ export function Notice({
   return null;
 }
 
-export function CopyText({
-  text,
-  label = '复制',
-  className = 'xs',
-}: {
-  text: string;
-  label?: string;
-  className?: string;
+// HTTP LAN pages and embedded consoles may not expose the async clipboard.
+async function copyText(text: string, button: HTMLButtonElement) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch { /* Try the selection-based path while the button still has user activation. */ }
+  if (!button.isConnected) return false;
+  const field = document.createElement('textarea');
+  field.value = text;
+  field.readOnly = true;
+  field.className = 'copy-buffer';
+  const previous = document.activeElement;
+  const selection = window.getSelection();
+  const range = selection?.rangeCount ? selection.getRangeAt(0).cloneRange() : null;
+  (button.closest('[role="dialog"]') ?? document.body).append(field);
+  try {
+    field.focus({preventScroll: true});
+    field.select();
+    field.setSelectionRange(0, text.length);
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+    if (previous instanceof HTMLElement) previous.focus({preventScroll: true});
+    if (range && selection) {
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+  }
+}
+
+export function CopyText({text, label = '复制', className = 'xs'}: {
+  text: string; label?: string; className?: string;
 }) {
-  const [result, set] = useState('');
+  const [result, set] = useState<'ready' | 'ok' | 'blocked'>('ready');
+  const timer = useRef<number | undefined>(undefined);
+  const fallback = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    set('ready');
+    return () => window.clearTimeout(timer.current);
+  }, [text]);
+  async function copy(button: HTMLButtonElement) {
+    window.clearTimeout(timer.current);
+    const ok = await copyText(text, button);
+    if (!button.isConnected) return;
+    if (ok) {
+      set('ok');
+      pushToast('已复制到剪贴板', 'ok');
+      timer.current = window.setTimeout(() => set('ready'), 1800);
+    } else {
+      set('blocked');
+      window.requestAnimationFrame(() => {
+        fallback.current?.focus();
+        fallback.current?.select();
+      });
+    }
+  }
   return (
-    <button
-      type="button"
-      className={className}
-      onClick={async () => {
-        try {
-          await navigator.clipboard.writeText(text);
-          set('已复制');
-          pushToast('已复制到剪贴板', 'ok');
-          window.setTimeout(() => set(''), 1800);
-        } catch {
-          set('请手动复制');
-        }
-      }}
-    >
-      {result || label}
-    </button>
+    <>
+      <button type="button" className={className} onClick={(e) => void copy(e.currentTarget)}>
+        {result === 'ok' ? <Check size={15} /> : <Copy size={15} />}
+        {result === 'ok' ? '已复制' : label}
+      </button>
+      {result === 'blocked' && (
+        <div className="copy-blocked" role="alert">
+          浏览器阻止了复制，可重试或复制下方已选中的内容。
+          <textarea aria-label="待复制原文" ref={fallback} value={text} readOnly onFocus={e => e.target.select()} />
+        </div>
+      )}
+    </>
+  );
+}
+
+export function PageHeader({id, children}: {id:PageId; children?:ReactNode}) {
+  const page = pages.find(item => item.id === id)!;
+  return <header className="page-heading">
+    <div><h1>{page.label}</h1><p>{page.description}</p></div>
+    {children && <div className="acts">{children}</div>}
+  </header>;
+}
+
+export function StatCard({label, value, icon: Icon, tone = '', href, hint}: {
+  label: ReactNode; value: ReactNode; icon: LucideIcon; tone?: string; href?: string; hint?: ReactNode;
+}) {
+  const Tag = href ? 'a' : 'div';
+  return (
+    <Tag href={href} className={`stat ${tone}`}>
+      <div className="k">{label}<span><Icon size={14} /></span></div>
+      <div className="v" title={String(value)}>{value}</div>
+      {hint && <div className="s">{hint}</div>}
+    </Tag>
   );
 }
 

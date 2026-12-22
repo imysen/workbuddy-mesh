@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import {afterEach, beforeEach, describe, it, expect, vi} from 'vitest';
 import {act, render, fireEvent, screen, cleanup, within} from '@testing-library/react';
+import {CopyText} from './components/shared';
 import {AddAccountDialog} from './components/AddAccountDialog';
 import Accounts from './views/Accounts';
 import Nodes from './views/Nodes';
@@ -323,7 +324,8 @@ WGCONF
   fireEvent.change(screen.getByPlaceholderText('例如：北京节点'),{target:{value:'demo'}});
   await click('生成安装命令');
   expect(create).toHaveBeenCalledWith(expect.objectContaining({auto:true,wireGuardIp:''}));
-  await click('复制安装命令');
+  expect(screen.getByRole('dialog').querySelector('details')?.open).toBe(false);
+  await click('一键复制安装命令');
   expect(writeText).toHaveBeenCalledWith(command);
   expect(screen.getByRole('dialog').querySelector('pre')?.textContent).toBe(command);
   expect(install).not.toHaveBeenCalled();
@@ -363,7 +365,7 @@ it('旧待接入节点只在明确要求时补发，不误给 Worker 单独安�
   fireEvent.click(screen.getByRole('checkbox', {name: /我确认作废/}));
   await click('作废旧配置并生成安装命令');
   expect(issue).toHaveBeenCalledWith(node.nodeId);
-  expect(button('复制安装命令')).toBeTruthy();
+  expect(button('一键复制安装命令')).toBeTruthy();
 });
 
 describe('删除节点', () => {
@@ -402,5 +404,41 @@ describe('删除节点', () => {
     await click('确认删除');
     expect(screen.getByRole('alert').textContent).toContain('仍有在途请求');
     expect(button('删除节点 测试节点')).toBeTruthy();
+  });
+});
+
+
+describe('全站复制', () => {
+  const shell = " (\n  echo '$literal'\n)";
+  afterEach(() => { Reflect.deleteProperty(document, 'execCommand'); });
+  it.each(['缺少接口', '接口拒绝'])('%s 时直接复制完整原文并清理选区', async mode => {
+    vi.stubGlobal('navigator', {clipboard: mode === '接口拒绝' ? {writeText: vi.fn().mockRejectedValue(Error('blocked'))} : undefined});
+    let selected = '';
+    document.execCommand = vi.fn(() => {
+      const field = document.activeElement as HTMLTextAreaElement;
+      selected = field.value.slice(field.selectionStart, field.selectionEnd);
+      return true;
+    });
+    render(<div role="dialog"><CopyText text={shell} /></div>);
+    const trigger = button('复制');
+    trigger.focus();
+    fireEvent.click(trigger);
+    await screen.findByRole('button', {name:'已复制'});
+    expect(document.execCommand).toHaveBeenCalledWith('copy');
+    expect(selected).toBe(shell);
+    expect(document.activeElement).toBe(trigger);
+    expect(document.querySelector('textarea')).toBeNull();
+  });
+  it('两条路径都被禁止时直接选中原文并允许重试', async () => {
+    vi.stubGlobal('navigator', {});
+    document.execCommand = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
+    render(<CopyText text={shell} />);
+    fireEvent.click(button('复制'));
+    const field = await screen.findByRole('textbox') as HTMLTextAreaElement;
+    await vi.waitFor(() => expect(field.selectionEnd - field.selectionStart).toBe(shell.length));
+    expect(screen.queryByText('已复制')).toBeNull();
+    fireEvent.click(button('复制'));
+    await screen.findByRole('button', {name:'已复制'});
+    expect(screen.queryByRole('textbox')).toBeNull();
   });
 });

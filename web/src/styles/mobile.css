@@ -1,165 +1,78 @@
-/* 移动端（≤760px）适配层（移植自 jin66god/workbuddy2api-panel mobile.css） */
-
-.nav-btn,
-.nav-veil {
-  display: none;
+/* Manager desktop layout and dock; portrait and narrow screens use a left drawer. */
+.shell {max-width:1376px;margin:auto;padding:48px 48px 128px}
+.tools, .region, .page-heading, .quick-search {display:flex;align-items:center;gap:8px}
+.tools {justify-content:flex-end;margin-bottom:24px}
+.tools .nav-btn {display:none;margin-right:auto}
+.tools button, .region {min-height:32px;font-size:12px}
+.region {padding:5px 12px;border-radius:999px;background:var(--surface);font-weight:500}
+.quick-search {color:var(--ink-3);padding:5px 10px}
+kbd {font:11px var(--sans);padding:1px 5px;background:var(--surface);border-radius:5px;margin-left:18px}
+.page-heading {align-items:flex-end;justify-content:space-between;flex-wrap:wrap;margin-bottom:24px}
+.page-heading h1 {font-size:18px;font-weight:600;letter-spacing:-.01em}
+.page-heading p {color:var(--ink-3);font-size:12px;margin-top:4px}
+.view {min-width:0}
+.dock {
+  position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:40;
+  display:flex;align-items:flex-end;gap:8px;padding:0 16px 12px;height:64px;
+  background:color-mix(in srgb,var(--raise) 76%,transparent);backdrop-filter:blur(14px);
+  border:1px solid color-mix(in srgb,var(--line) 60%,transparent);border-radius:14px;
+  box-shadow:0 10px 25px #0001,0 3px 8px #0001;
 }
-
+.dock[data-pinned=false] {cursor:grab;touch-action:none;user-select:none}
+.dock[data-pinned=false]:active {cursor:grabbing}
+.compact-filter {display:none}
+.dock :is(a,button) {
+  position:relative;display:flex;align-items:center;justify-content:center;width:40px;height:40px;border-radius:50%;
+  padding:0;box-shadow:none;border:0;background:var(--dock-icon);color:var(--ink);
+  transition:width .16s,height .16s,background .16s;
+}
+.dock .separated {margin-left:16px}
+.dock .separated::before {content:'';position:absolute;left:-13px;bottom:4px;width:1px;height:32px;background:var(--line)}
+.dock svg {width:45%;height:45%;flex:none}
+.dock [aria-current]::after {content:'';position:absolute;bottom:-8px;width:4px;height:4px;background:var(--ink);border-radius:50%}
+.dock :is(a,button):is(:hover,:focus-visible) {width:64px;height:64px;background:var(--dock-icon)}
+.dock :is(a,button):has(+ :hover), .dock :hover + :is(a,button) {width:50px;height:50px}
+.dock :is(a,button):is(:hover,:focus-visible)::after {
+  content:attr(aria-label);position:absolute;bottom:calc(100% + 8px);white-space:nowrap;
+  font-size:12px;padding:3px 9px;background:var(--surface);border:1px solid var(--line);
+  color:var(--ink);border-radius:7px;width:max-content;height:auto;
+}
+body:has(.veil,dialog[open]) {overflow:hidden}
+body:has(.veil) .dock {visibility:hidden}
+#navDrawer {border:0;color:var(--ink);background:var(--bg);height:100dvh;max-height:none;width:min(280px,86vw);margin:0;overscroll-behavior:contain}
+#navDrawer::backdrop {background:#0007}
+.drawer-body {min-height:100%;display:flex;flex-direction:column;gap:10px;padding:16px 16px max(16px,env(safe-area-inset-bottom))}
+.drawer-body .inline {justify-content:space-between}
+.page-links {flex:1}
+.nav-group {font-size:11px;color:var(--ink-3);padding:12px 12px 5px}
+.page-links a {display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:10px;text-decoration:none;font-size:13px}
+.page-links a:is(:hover,[aria-current]) {background:var(--surface);font-weight:600}
 @media (max-width: 960px), (orientation: portrait) {
-  html[data-theme='dark'],
-  html[data-theme='dark'] body {
-    color-scheme: only dark;
-  }
-
-  html[data-theme='light'],
-  html[data-theme='light'] body {
-    color-scheme: only light;
-  }
-
-  html,
-  body {
-    height: 100%;
-    -webkit-text-size-adjust: 100%;
-  }
-
-  .shell {
-    grid-template-columns: 1fr;
-  }
-
-  .nav {
-    position: fixed;
-    top: 0;
-    left: 0;
-    bottom: 0;
-    z-index: 70;
-    width: 244px;
-    max-width: 84vw;
-    height: 100%;
-    flex-direction: column;
-    align-items: stretch;
-    overflow-x: hidden;
-    overflow-y: auto;
-    visibility: hidden;
-    transform: translateX(-100%);
-    transition: transform 0.22s ease;
-    border-right: 1px solid var(--line);
-  }
-
-  .nav.open {
-    visibility: visible;
-    transform: translateX(0);
-  }
-
-  .nav ul {
-    display: block;
-    padding: 10px 8px;
-  }
-
-  .nav .sig {
-    border-top: 1px solid var(--line-soft);
-  }
-
-  .nav-btn {
-    display: inline-flex;
-    align-items: center;
-    padding: 6px 8px;
-  }
-
-  .nav-veil {
-    display: block;
-    position: fixed;
-    inset: 0;
-    z-index: 65;
-    background: rgba(6, 8, 13, 0.55);
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity 0.22s ease;
-  }
-
-  .nav-veil.on {
-    opacity: 1;
-    pointer-events: auto;
-  }
-
-  .topbar {
-    flex-wrap: wrap;
-    gap: 6px 8px;
-    padding: 8px 10px;
-  }
-
-  .topbar h2 {
-    font-size: 15px;
-  }
-
-  .topbar .sep,
-  .topbar .meta {
-    display: none;
-  }
-
-  .topbar button {
-    padding: 5px 9px;
-    font-size: 12.5px;
-    border-radius: 8px;
-  }
-
-  .view {
-    padding: 10px 10px 40px;
-  }
-
-  .stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    border-radius: 12px;
-    margin-bottom: 12px;
-  }
-
-  .stat {
-    padding: 9px 11px;
-  }
-
-  .stat .v {
-    font-size: 17px;
-  }
-
-  .box {
-    border-radius: 12px;
-    margin-bottom: 12px;
-  }
-
-  .box > header {
-    gap: 6px 8px;
-    padding: 9px 11px;
-  }
-
-  .box > header h3 {
-    font-size: 12.5px;
-    white-space: normal;
-  }
-
-  .box > header .note {
-    white-space: normal;
-  }
-
-  .box .pad {
-    padding: 11px;
-  }
-
-  .fbar {
-    padding: 8px 10px;
-    gap: 6px;
-  }
-
-  .fbar > input,
-  .fbar > select {
-    padding: 5px 8px;
-    font-size: 12px;
-  }
-
-  .fbar > input[type='search'],
-  .fbar > input.search-input {
-    min-width: 0;
-    flex: 1 1 160px;
-  }
-
+  .dock,.dock-mode {display:none}
+  .compact-filter {display:block}
+  .compact-filter + .chips {display:none}
+  .tools .nav-btn {display:inline-flex}
+  .shell {padding:18px 24px 40px}
+  .tools {position:sticky;top:0;z-index:30;background:var(--bg);padding-block:8px}
+  .tools button,.drawer-body button,.page-links a {min-height:42px}
+  .tools button.icon {width:42px}
+  .tools,.page-heading {margin-bottom:16px}
+}
+@media (max-width:960px) {
+  .stats, .stats.s4, .stats.s5 {grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:16px}
+  .stat {padding:12px;min-height:88px}
+  .stat .v {font-size:20px}
+  .box {margin-bottom:16px}
+  .box > header {gap:8px;padding:12px}
+  .box > header :is(h3,.note) {white-space:normal}
+  .box > header h3 .hint {display:block;margin:4px 0 0}
+  .box .pad {padding:12px}
+  .box button, .dlg button,.box a.btn {min-height:36px}
+  .fbar {padding:10px 12px}
+  .fbar > :is(input,select),.fbar input[type=search] {min-width:0;flex:1 1 140px}
+  .quick-search span, kbd {display:none}
+  .quick-search {width:42px}
+  .acc tr :is(td,th):first-child,.acc tr .mark + td,.acc tr td:last-child {padding-inline:0}
   .tbl-wrap {
     overflow: visible;
   }
@@ -189,8 +102,7 @@
     padding: 9px 11px;
     margin: 8px;
     background: var(--surface-2);
-    border: 1px solid var(--line);
-    border-radius: 10px;
+    border-radius: 14px;
   }
 
   .acc tbody tr:hover,
@@ -280,7 +192,7 @@
   }
 
   .dlg {
-    max-height: 92vh;
+    max-height: 94dvh;
   }
 
   .dlg header {
@@ -312,20 +224,6 @@
     max-width: 100%;
   }
 }
-
-.nav-group {
-  font-size: 11px;
-  letter-spacing: 0.08em;
-  color: var(--ink-3);
-  padding: 13px 12px 6px;
-}
-.nav {
-  overflow-y: auto;
-}
-.nav .dismiss {
-  margin: 10px 12px 0;
-  align-self: flex-end;
-}
 .log-time {
   display: flex;
   align-items: center;
@@ -343,8 +241,6 @@
   white-space: normal;
 }
 @media (max-width: 960px), (orientation: portrait) {
-  .nav a,
-  .nav .dismiss,
   .nav-btn,
   .fbar button {
     min-height: 42px;
@@ -368,7 +264,19 @@
   .box header {
     flex-wrap: wrap;
   }
-  .shell {
-    grid-template-columns: minmax(0, 1fr);
-  }
+
+}
+
+@media (max-width:600px) {
+  .shell {padding:4px 16px 32px}
+  .stat .k {flex-wrap:wrap}
+  .acc td:not(.who) {min-width:0;white-space:normal}
+  .acc td > * {max-width:100%}
+  .acc .who {display:block}
+  .acc .c-acts {white-space:normal}
+  .url-strip,.chips,.inline {flex-wrap:wrap}
+  .url-strip code {overflow-wrap:anywhere;min-width:0}
+  .grid2 {grid-template-columns:minmax(0,1fr)}
+  .dlg .acts,.dlg footer {white-space:normal}
+  .dlg .body > button {min-height:44px}
 }
