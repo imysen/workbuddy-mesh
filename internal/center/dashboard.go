@@ -3,10 +3,8 @@ package center
 import (
 	"database/sql"
 	"encoding/json"
-
 	"math/big"
 	"net/http"
-
 	"time"
 )
 
@@ -33,6 +31,9 @@ func (s *server) sampleBalance(tx *sql.Tx, now time.Time) error {
 		val := amount(&sum)
 		v = &val
 	}
+	if _, err = tx.Exec(`DELETE FROM credit_changes WHERE at<?`, now.Add(-8*24*time.Hour).UnixMilli()); err != nil {
+		return err
+	}
 	if _, err = tx.Exec(`DELETE FROM balance_history WHERE at<?`, now.Add(-8*24*time.Hour).UnixMilli()); err != nil {
 		return err
 	}
@@ -43,7 +44,8 @@ func (s *server) trend(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	step := time.Hour
 	size := 24
-	if r.URL.Query().Get("range") == "7d" {
+	weekly := r.URL.Query().Get("range") == "7d"
+	if weekly {
 		step = 6 * time.Hour
 		size = 28
 	}
@@ -82,26 +84,32 @@ func (s *server) trend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows.Close()
-	rows, err = s.db.Query(`SELECT (created-?)/?,credits,count(*) FROM executions WHERE created BETWEEN ? AND ? AND conflict=0 AND settlement='confirmed' GROUP BY 1,credits`, start.UnixMilli(), step.Milliseconds(), start.UnixMilli(), now.UnixMilli())
+	flow := newFlow(now, weekly)
+	// Preserve the rolling six-hour balance buckets. Daily flows use Beijing midnight.
+	from := min(start.UnixMilli(), flow.Points[0].At.UnixMilli())
+	rows, err = s.db.Query(`SELECT (created/3600000)*3600000,credits,count(*) FROM executions WHERE created BETWEEN ? AND ? AND conflict=0 AND settlement='confirmed' GROUP BY 1,credits`, from, now.UnixMilli())
 	if err != nil {
 		report(w, err)
 		return
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var i int
+		var at, n int64
 		var credits string
-		var n int64
-		if err = rows.Scan(&i, &credits, &n); err != nil {
+		if err = rows.Scan(&at, &credits, &n); err != nil {
 			report(w, err)
 			return
 		}
 		var v big.Rat
 		if addAmount(&v, credits) {
-			p := &points[i]
-			p.sum.Add(&p.sum, v.Mul(&v, big.NewRat(n, 1)))
-			a := amount(&p.sum)
-			p.Cost = &a
+			v.Mul(&v, big.NewRat(n, 1))
+			if at >= start.UnixMilli() {
+				p := &points[(at-start.UnixMilli())/step.Milliseconds()]
+				p.sum.Add(&p.sum, &v)
+				a := amount(&p.sum)
+				p.Cost = &a
+			}
+			flow.addCost(at, &v)
 		}
 	}
 	if err = rows.Err(); err != nil {
@@ -109,7 +117,11 @@ func (s *server) trend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows.Close()
-	rows, err = s.db.Query(`SELECT model,node,account,receipt FROM executions WHERE created BETWEEN ? AND ? AND conflict=0 AND json_extract(receipt,'$.errorCode') IN ('upstreamQueued','modelLimited') ORDER BY created DESC`, now.Add(-48*time.Hour).UnixMilli(), now.UnixMilli())
+	if err = flow.loadIncome(s.db, now); err != nil {
+		report(w, err)
+		return
+	}
+	rows, err = s.db.Query(`SELECT model,node,account,receipt FROM executions WHERE created BETWEEN ? AND ? AND conflict=0 AND json_extract(receipt,'$.errorCode') IN ('upstreamQueued','modelLimited') ORDER BY created DESC`, now.Add(-8*24*time.Hour).UnixMilli(), now.UnixMilli())
 	if err != nil {
 		report(w, err)
 		return
@@ -128,7 +140,7 @@ func (s *server) trend(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		key := [3]string{m, n, a}
-		if seen[key] || json.Unmarshal([]byte(raw), &rec) != nil || rec.RetryAfterSeconds < 1 || rec.RetryAfterSeconds > 86400 {
+		if seen[key] || json.Unmarshal([]byte(raw), &rec) != nil || rec.RetryAfterSeconds < 1 || rec.RetryAfterSeconds > 2147483647 {
 			continue
 		}
 		until := rec.FinishedAt.Add(time.Duration(rec.RetryAfterSeconds) * time.Second)
@@ -141,5 +153,5 @@ func (s *server) trend(w http.ResponseWriter, r *http.Request) {
 		report(w, err)
 		return
 	}
-	respond(w, 200, map[string]any{"points": points, "limits": limits})
+	respond(w, 200, map[string]any{"points": points, "limits": limits, "flow": flow})
 }

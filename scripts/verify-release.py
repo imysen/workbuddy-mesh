@@ -9,6 +9,7 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path, PurePosixPath
+from package import LEGACY_ARCHES, WORKER_ARCHES
 
 
 def require(ok, message):
@@ -35,7 +36,8 @@ def files(path):
 
 def elf(data, arch):
     machine = int.from_bytes(data[18:20], 'little')
-    require(data[:6] == b'\x7fELF\x02\x01' and machine == {'amd64':62,'arm64':183}[arch], 'incorrect ELF architecture')
+    elf_class, expected = {'amd64': (2, 62), 'arm64': (2, 183), 'armv7': (1, 40)}[arch]
+    require(data[:6] == b'\x7fELF' + bytes([elf_class, 1]) and machine == expected, 'incorrect ELF architecture')
     for forbidden in (b'127.0.0.1:18444',b'loopbackTransport',b'-----BEGIN OPENSSH PRIVATE KEY-----\n'):
         require(forbidden not in data, 'dev stub or embedded credential in binary')
 
@@ -44,7 +46,8 @@ def verify_workers(bucket, manifest):
     script=bucket/'install.sh'
     require(sha(script)==manifest['script'] and b'\r' not in script.read_bytes(), 'bad install.sh')
     expected = {'install.sh': manifest['script']}
-    for arch in ('amd64','arm64'):
+    arches = WORKER_ARCHES if 'armv7' in manifest else LEGACY_ARCHES
+    for arch in arches:
         name=f'mesh-worker-linux-{arch}.tar.gz'
         expected[name]=manifest[arch]
         require(sha(bucket/name)==manifest[arch], 'bad ' + name)
@@ -61,7 +64,7 @@ def verify_workers(bucket, manifest):
     require(set(x.name for x in bucket.iterdir()) == set(expected)|{'SHA256SUMS'}, 'unexpected upload item')
     sums=''.join(f'{v}  {k}\n' for k,v in sorted(expected.items()))
     require((bucket/'SHA256SUMS').read_bytes()==sums.encode(), 'checksum list mismatch')
-    print('PASS: upload directory, two Worker architectures, checksums and production-only binaries',flush=True)
+    print(f'PASS: upload directory, {len(arches)} Worker architectures, checksums and production-only binaries',flush=True)
     return binary
 
 

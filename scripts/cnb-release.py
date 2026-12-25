@@ -24,6 +24,8 @@ import tempfile
 import urllib.error
 import urllib.request
 
+from package import LEGACY_ARCHES, WORKER_ARCHES, linux_env
+
 ROOT = Path(__file__).resolve().parents[1]
 GO = os.environ.get('MESH_GO', 'go')
 
@@ -150,8 +152,9 @@ def inputs():
             files.update(['deploy/Dockerfile.center','web/pnpm-lock.yaml','web/package.json'])
             meta.add(('web',hashes['web']))
         else:
+            meta.add(('platforms', 'amd64,arm64,armv7-goarm7'))
             files.update('deploy/'+name for name in ('Dockerfile.worker','mesh-worker.service','worker.dockerignore','compose.worker.yml','worker-docker.sh','install.sh'))
-        for arch in (['amd64'] if role=='center' else ['amd64','arm64']):
+        for arch in (['amd64'] if role=='center' else WORKER_ARCHES):
             raw = subprocess.check_output([GO,'list','-mod=readonly','-deps','-json=Dir,Module,GoFiles,EmbedFiles,SFiles,SysoFiles','./cmd/'+role],
                                           cwd=ROOT,env=linux_env(arch),text=True,encoding='utf8')
             decoder = json.JSONDecoder()
@@ -544,10 +547,6 @@ def verify_public(url, path):
             raise SystemExit('Unexpected public download: ' + path.name)
 
 
-def linux_env(arch):
-    return {**os.environ, 'GOOS': 'linux', 'GOARCH': arch, 'CGO_ENABLED': '0', 'GOFLAGS': '', 'GOWORK': 'off'}
-
-
 def lf_bytes(path):
     return path.read_text(encoding='utf-8-sig').replace('\r\n', '\n').encode('utf-8')
 
@@ -626,9 +625,15 @@ def cmd_stage(args):
     print(f'Staged {args.version}: {plan["build"]}')
 
 
+def binary_arches(binary):
+    # Existing releases predate ARMv7. A partial entry must still be validated.
+    return WORKER_ARCHES if 'armv7Url' in binary or 'armv7Sha256' in binary else LEGACY_ARCHES
+
+
 def legacy_manifest(plan,bucket):
     hashes = {'version':plan['manifest']['workerVersion'], 'script':sha256_file(bucket/'install.sh')}
-    for arch in ('amd64','arm64'):
+    arches = WORKER_ARCHES if plan['build']['worker'] else binary_arches(plan['previous']['binary'])
+    for arch in arches:
         hashes[arch] = (sha256_file(bucket/f'mesh-worker-linux-{arch}.tar.gz') if plan['build']['worker']
                         else plan['previous']['binary'][arch+'Sha256'])
     return hashes
@@ -638,8 +643,9 @@ def stage_worker(out,bucket,version):
     worker_ctx = out / 'docker' / 'worker'
     worker_ctx.mkdir(parents=True)
 
-    for arch in ('amd64', 'arm64'):
-        bin_path = worker_ctx / f'mesh-worker-{arch}'
+    for arch in WORKER_ARCHES:
+        # BuildKit uses TARGETARCH=arm for linux/arm/v7.
+        bin_path = worker_ctx / ('mesh-worker-' + linux_env(arch)['GOARCH'])
         build_go('worker', arch, bin_path, version)
         items = [
             ('mesh-worker', bin_path.read_bytes(), 0o755),
@@ -708,9 +714,9 @@ def cmd_manifest(args):
     legacy = legacy_manifest(plan,bucket)
     names = ['install.sh']
     if plan['build']['worker']:
-        names += ['mesh-worker-linux-amd64.tar.gz','mesh-worker-linux-arm64.tar.gz']
-        binary = {arch+'Url':f'{script_base}/mesh-worker-linux-{arch}.tar.gz' for arch in ('amd64','arm64')}
-        binary.update({arch+'Sha256':legacy[arch] for arch in ('amd64','arm64')})
+        names += [f'mesh-worker-linux-{arch}.tar.gz' for arch in WORKER_ARCHES]
+        binary = {arch+'Url':f'{script_base}/mesh-worker-linux-{arch}.tar.gz' for arch in WORKER_ARCHES}
+        binary.update({arch+'Sha256':legacy[arch] for arch in WORKER_ARCHES})
     else:
         binary = plan['previous']['binary']
     for name in names:
@@ -744,9 +750,9 @@ def validate_pair(data, repo):
         image = data['docker'][role+'Image']
         if not OCI_DIGEST_RE.fullmatch(image) or not image.startswith(f'docker.cnb.cool/{repo}/{role}:{v}@'):
             raise SystemExit('Unexpected image origin or version: '+role)
-    for arch in ('amd64','arm64'):
+    for arch in binary_arches(data['binary']):
         url = f"https://cnb.cool/{repo}/-/releases/download/{data['workerRelease']}/mesh-worker-linux-{arch}.tar.gz"
-        if data['binary'][arch+'Url']!=url or not SHA256_RE.fullmatch(data['binary'][arch+'Sha256']):
+        if data['binary'].get(arch+'Url')!=url or not SHA256_RE.fullmatch(data['binary'].get(arch+'Sha256','')):
             raise SystemExit('Invalid Worker archive origin or checksum')
 
 
@@ -767,16 +773,17 @@ def cmd_verify(args):
         raise SystemExit('Invalid docker.centerImage in manifest')
     bn = data.get('binary') or {}
     if bn:
-        for k in ('amd64Url', 'arm64Url'):
+        for arch in binary_arches(bn):
+            k = arch+'Url'
             if not HTTPS_URL_RE.fullmatch(str(bn.get(k, ''))):
                 raise SystemExit(f'Invalid binary.{k} in manifest')
-        for k in ('amd64Sha256', 'arm64Sha256'):
+            k = arch+'Sha256'
             if not SHA256_RE.fullmatch(str(bn.get(k, ''))):
                 raise SystemExit(f'Invalid binary.{k} in manifest')
     if args.check_files:
         folder = Path(args.manifest).resolve().parent
         expected = {'install.sh': data['scriptSha256']}
-        for arch in ('amd64', 'arm64'):
+        for arch in binary_arches(bn):
             if data.get('workerRelease')==data.get('release'):
                 expected[f'mesh-worker-linux-{arch}.tar.gz'] = bn[arch + 'Sha256']
         lines = ''.join(f'{expected[name]}  {name}\n' for name in sorted(expected))
@@ -832,7 +839,7 @@ def cmd_publish_cnb(args):
             if source!=subprocess.check_output(['git','rev-parse','HEAD'],cwd=clone_dir,text=True).strip():
                 raise SystemExit('main advanced during release, retry on the current commit')
             if not plan['build']['worker']:
-                for arch in ('amd64','arm64'):
+                for arch in binary_arches(manifest['binary']):
                     with urllib.request.urlopen(manifest['binary'][arch+'Url'],timeout=90) as response:
                         if not response.url.startswith('https://') or hashlib.file_digest(response,'sha256').hexdigest()!=manifest['binary'][arch+'Sha256']:
                             raise SystemExit('Reused Worker archive verification failed')
@@ -856,9 +863,8 @@ def cmd_publish_cnb(args):
         })
         release_id = rel['id']
 
-        for filename in ('install.sh', 'mesh-worker-linux-amd64.tar.gz', 'mesh-worker-linux-arm64.tar.gz', 'SHA256SUMS', 'latest.json', 'release.json'):
-            if filename.endswith('.tar.gz') and not plan['build']['worker']:
-                continue
+        archives = [f'mesh-worker-linux-{arch}.tar.gz' for arch in WORKER_ARCHES] if plan['build']['worker'] else []
+        for filename in ('install.sh', *archives, 'SHA256SUMS', 'latest.json', 'release.json'):
             fpath = pub / filename
             size = fpath.stat().st_size
             upload_meta = cnb_api(

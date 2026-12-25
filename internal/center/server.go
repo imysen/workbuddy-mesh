@@ -43,17 +43,22 @@ func (s *server) console(lan bool) http.Handler {
 	origin := s.consoleOrigin(lan)
 	api := http.NewServeMux()
 	api.HandleFunc("POST /api/v1/nodes/{id}/pair", s.pairHost)
+	api.HandleFunc("POST /api/v1/nodes/{id}/enrollment", s.readEnrollment)
 	api.HandleFunc("POST /api/v1/nodes/{id}/reissue", s.reissueEnrollment)
 	api.HandleFunc("GET /api/v1/nodes", s.nodes)
 	api.HandleFunc("POST /api/v1/nodes", s.create)
 	api.HandleFunc("PATCH /api/v1/nodes/{id}", s.update)
 	api.HandleFunc("DELETE /api/v1/nodes/{id}", s.update)
 	api.HandleFunc("GET /api/v1/nodes/{id}/install", s.install)
+	api.HandleFunc("POST /api/v1/nodes/{id}/check", s.checkNode)
 	api.HandleFunc("POST /api/v1/nodes/{id}/upgrade", s.upgradeNode)
 	api.HandleFunc("POST /api/v1/nodes/{id}/confirm", s.confirm)
 	api.HandleFunc("PUT /api/v1/nodes/{id}/ssh", s.configure)
 	api.HandleFunc("POST /api/v1/nodes/{id}/terminal", s.issue)
 	api.HandleFunc("GET /api/v1/nodes/{id}/terminal", s.connect)
+	api.HandleFunc("/api/v1/settings/passkey", func(w http.ResponseWriter, r *http.Request) {
+		s.passkey(w, r, current(r), true)
+	})
 	api.HandleFunc("GET /api/v1/settings", s.getSettings)
 	api.HandleFunc("PUT /api/v1/settings", s.putSettings)
 	api.HandleFunc("PUT /api/v1/settings/cdn", s.putAssetSettings)
@@ -199,6 +204,22 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	runCtx, cancelRun := context.WithCancel(ctx)
 	admin.BaseContext = func(net.Listener) context.Context { return runCtx }
+	samplesDone := make(chan struct{})
+	go func() {
+		defer close(samplesDone)
+		tick := time.NewTicker(time.Minute)
+		defer tick.Stop()
+		for {
+			if err := s.sampleNodes(runCtx, time.Now()); err != nil && runCtx.Err() == nil {
+				log.Printf("节点可用率采样失败: %v", err)
+			}
+			select {
+			case <-runCtx.Done():
+				return
+			case <-tick.C:
+			}
+		}
+	}()
 	reconciled := make(chan struct{})
 	go func() { defer close(reconciled); s.reconcile(runCtx) }()
 	catalogDone := make(chan struct{})
@@ -215,7 +236,7 @@ func Run(ctx context.Context, cfg Config) error {
 			}
 		}
 	}()
-	defer func() { cancelRun(); <-reconciled; <-catalogDone }()
+	defer func() { cancelRun(); <-samplesDone; <-reconciled; <-catalogDone }()
 	done := make(chan error, 4)
 	if direct != nil {
 		direct.BaseContext = admin.BaseContext

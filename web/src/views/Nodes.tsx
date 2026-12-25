@@ -1,16 +1,15 @@
-import {Server, CircleCheck, Clock, WifiOff, CirclePause, RefreshCw, Plus} from 'lucide-react';
+import {Choice} from '@/components/Choice';
+import {Server, CircleCheck, Clock, WifiOff, CirclePause, RefreshCw, Plus, Download, RotateCw, Settings2, TerminalSquare, Trash2, ChevronDown, ArrowUpRight, Activity} from 'lucide-react';
 import {StatCard, PageHeader} from '@/components/shared';
-import {lazy, Suspense, useState} from 'react';
+import {lazy, Suspense, useState, type Dispatch, type SetStateAction} from 'react';
 import {center, type MeshNode} from '@/api/center';
-import {duration, formatTime, hashParam} from '@/utils';
+import {accountState, healthClass} from '@/labels';
+import type {AccountRow} from '@/api/contracts';
+import './nodes.css';
+import {amount, duration, formatTime, hashParam} from '@/utils';
 import {CopyText, Fields, Notice, pushToast, Sheet, useAction, useResource} from '@/components/shared';
 
 const Shell = lazy(() => import('@/components/Terminal'));
-
-const updates = {
-  current: ['ok', '已是推荐版'], available: ['warn', '可更新'], ahead: ['health node', '高于推荐版 · 兼容'],
-  incompatible: ['health bad', '需检查版本或协议'], unknown: ['mute', '等待上报'],
-} as const;
 
 const states = {
   clock_skew: '时间异常',
@@ -29,13 +28,6 @@ interface NodeDialogProps {
   refresh: () => Promise<void>;
 }
 
-function nodeRowClass(state: MeshNode['state']) {
-  if (state === 'online') return '';
-  if (state === 'pending') return 'cool';
-  if (state === 'offline') return 'off';
-  return 'mute';
-}
-
 function nodeTagClass(state: MeshNode['state']) {
   if (state === 'online') return 'tag ok';
   if (state === 'pending') return 'tag warn';
@@ -43,9 +35,112 @@ function nodeTagClass(state: MeshNode['state']) {
   return 'tag mute';
 }
 
+function AvailabilityChart({sla}: {sla: MeshNode['sla']}) {
+  const [hover, point] = useState<number>();
+  const pct = sla?.samples ? `${(100 * sla.online / sla.samples).toFixed(2)}%` : '—';
+  const slot = hover != null && sla ? new Date(Date.parse(sla.start) + hover * 3600000) : null;
+  const time = slot?.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false});
+  const v = hover == null ? null : sla?.hourly[hover];
+  return <div className="node-sla">
+    <div className="node-line"><span>24h SLA</span><strong>{pct}</strong>
+      <span className="node-sla-readout">{time ? `${time} 起 · ${v == null ? '无采样' : v.toFixed(2)+'%'}` : sla ? `${sla.samples} 次采样` : '暂无采样'}</span>
+    </div>
+    <svg role="img" aria-label={`近 24 小时节点在线率 ${pct}`} viewBox="0 0 240 38" preserveAspectRatio="none"
+      onPointerLeave={() => point(undefined)} onPointerMove={e => {
+        const box = e.currentTarget.getBoundingClientRect();
+        point(Math.min(23,Math.max(0,Math.floor((e.clientX-box.left)*24/box.width))));
+      }}>
+      <title>每分钟采样一次，按小时展示。未采样时段不计入在线率。</title>
+      <path d="M0 4H240 M0 19H240 M0 34H240" fill="none" stroke="var(--line)" strokeDasharray="2 3"/>
+      {sla?.hourly.map((value,i) => {
+        if (value == null) return null;
+        const prev = sla.hourly[i-1];
+        const x=i*10, y=34-value*.3, y0=prev==null?y:34-prev*.3;
+        const line=`M${x} ${y0} L${x+5} ${y} H${x+10}`;
+        return <g key={i} color={value===100?'var(--ok)':value===0?'var(--bad)':'var(--warn)'}>
+          <path d={`${line} V36 H${x} Z`} fill="currentColor" opacity=".09"/>
+          <path d={line} fill="none" stroke="currentColor" vectorEffect="non-scaling-stroke" strokeWidth="1.8"/>
+        </g>;
+      })}
+      {hover!=null && <rect x={hover*10} width="10" height="38" fill="var(--ink)" opacity=".09"/>}
+    </svg>
+  </div>;
+}
+
+function NodeCard({n, rows, show, refresh, accountError}: {
+  n: MeshNode; rows?: AccountRow[]; show: Dispatch<SetStateAction<DialogState | undefined>>; refresh:()=>Promise<void>; accountError:boolean;
+}) {
+  const check = useAction();
+  const [result, setResult] = useState<{ms:number; time:string; note:string}>();
+  const m = n.machine;
+  const pending = n.state === 'pending';
+  const disabled = n.state === 'disabled';
+  const retry = !pending && !disabled && n.state !== 'online';
+  const ssh = !n.ssh.enabled ? '未启用' : !n.ssh.keyAvailable ? '缺少密钥' : !n.ssh.hostKeySha256 ? '缺少指纹' : '已配置';
+  const open = (type:Exclude<DialogState['type'],'add'>) => show({type,node:n});
+  const checkNow = () => check.run(async () => {
+    setResult(undefined);
+    try {
+      const {node,latencyMs} = await center.checkNode(n.nodeId);
+      const note = node.state === 'online' ? '连接已恢复' : `可连接，${states[node.state]}，等待心跳恢复`;
+      setResult({ms:latencyMs,time:new Date().toLocaleTimeString('zh-CN',{hour12:false}),note});
+    } finally { await refresh(); }
+  });
+  const mem = m?.memoryMiB;
+  const machine = [m?.os,n.arch,m && `${m.cpus} 核`,mem && (mem>=1024?`${Number((mem/1024).toFixed(1))} GiB`:`${mem} MiB`),m && (m.mode==='docker'?'Docker':'二进制')].filter(Boolean);
+  const href=`#accounts?node=${encodeURIComponent(n.nodeId)}`;
+  return <article className="node-card" aria-label={n.name}>
+    <div className="node-line node-title"><h4>{n.name}</h4><span className={nodeTagClass(n.state)}>{states[n.state]}</span>
+      {retry && <span className="node-latency">{check.busy?'重试中…':check.error?'重试失败':result?'已重试':'未重试'}</span>}
+      {n.version && <span className="node-version">{n.version}</span>}
+      {result && <span className="node-latency" title={`最近检测 ${result.time}，含 TLS 握手`}><Activity size={13}/>{result.ms} ms</span>}
+    </div>
+    <div className="node-id">{n.nodeId} · {n.wireGuardIp}</div>
+    <div className="node-line node-spec">{machine.length ? machine.join(' · ') : '等待设备上报'}
+
+    </div>
+    <div className="node-line node-meta"><span>{n.lastSeenAt ? `上报 ${formatTime(n.lastSeenAt)}` : '尚未上报'}</span>
+      {n.uptimeSeconds>0 && <span>运行 {duration(n.uptimeSeconds)}</span>}
+      <button type="button" className="link-btn" onClick={()=>open('ssh')}>SSH {ssh}</button>
+    </div>
+    <AvailabilityChart sla={n.sla}/>
+    <details className="node-accounts">
+      <summary><ChevronDown size={14}/>绑定账号 {rows?.length ?? '—'}
+        <span>{accountError ? '快照读取失败' : !rows ? '读取中…' : `${rows.filter(a=>a.availability==='ready').length} 可用`}</span>
+      </summary>
+      {rows?.map(a => <div className="node-account" key={a.account.accountRef}>
+        <div><strong>{a.label || a.account.accountRef}</strong><small>{a.label && `${a.account.accountRef} · `}{a.account.inFlight}/{a.account.capacity} 并发</small>
+          <small>快照 {formatTime(a.generatedAt)}{a.availability !== a.account.state && ` · 当时${accountState[a.account.state]}`}</small></div>
+        <div><span className={healthClass(a.availability)}>{accountState[a.availability]}</span><small>{amount(a.availableCredits)} 积分</small></div>
+      </div>)}
+      {rows && !rows.length && <p>该节点尚未绑定账号</p>}
+      <a href={href}>查看账号详情 <ArrowUpRight size={13}/></a>
+    </details>
+    {retry && check.error && <p role="alert" className="node-failure">{check.error}</p>}
+    {retry && result && <p className="node-result">{result.time} · {result.note}</p>}
+    <div className="node-actions">
+      {disabled ? <button className="xs" onClick={()=>open('manage')}>启用节点</button> : pending ?
+        <button className="primary xs" onClick={()=>open('install')}><Download size={14}/>安装</button> :
+        retry && <button className="xs" title="通过隧道检测 Worker 连通性" disabled={check.busy} onClick={checkNow}>
+          <RotateCw size={14}/>{check.busy?'重试中…':'手动重试'}</button>}
+      <button className="xs" disabled={ssh!=='已配置'} onClick={()=>open('terminal')}><TerminalSquare size={14}/>终端</button>
+      <button className="xs" aria-label={`管理 ${n.name}`} onClick={()=>open('manage')}><Settings2 size={14}/>管理</button>
+      <button className="xs ghost danger" aria-label={`删除节点 ${n.name}`} onClick={()=>open('remove')}><Trash2 size={14}/>删除</button>
+    </div>
+  </article>;
+}
+
 export default function Nodes() {
   const s = useResource(center.nodes);
+  const accounts = useResource(center.accounts);
+  const refresh = async () => {await Promise.all([s.refresh(), accounts.refresh()]);};
   const nodes = s.data ?? [];
+  const byNode = new Map<string, AccountRow[]>();
+  for (const row of accounts.data ?? []) {
+    const list = byNode.get(row.nodeId) ?? [];
+    list.push(row);
+    byNode.set(row.nodeId, list);
+  }
   const [status, filter] = useState('');
   const [q, type] = useState('');
   const [d, show] = useState<DialogState | undefined>(hashParam('add') === '1' ? {type: 'add'} : undefined);
@@ -61,12 +156,12 @@ export default function Nodes() {
       (!status || n.state === status) &&
       [n.name, n.nodeId, n.wireGuardIp].some((x) => x.toLowerCase().includes(q.trim().toLowerCase())),
   );
-  const props = d && d.type !== 'add' ? {node: d.node, close, refresh: s.refresh} : null;
+  const props = d && d.type !== 'add' ? {node: d.node, close, refresh} : null;
 
   return (
     <div>
       <PageHeader id="nodes">
-        <button disabled={s.loading} onClick={() => s.refresh()}><RefreshCw size={15} />刷新</button>
+        <button disabled={s.loading || accounts.loading} onClick={refresh}><RefreshCw size={15} />刷新</button>
         <button className="primary" onClick={add}><Plus size={16} />添加节点</button>
       </PageHeader>
       <Notice {...s} loading={!s.data && s.loading} />
@@ -81,7 +176,7 @@ export default function Nodes() {
             <StatCard icon={CirclePause} label="已停用" value={nodes.filter(n => n.state === 'disabled').length} />
           </div>
 
-          <div className="box">
+          <div className="box node-list">
             <header>
               <h3>
                 节点列表
@@ -99,11 +194,11 @@ export default function Nodes() {
                 onChange={(e) => type(e.target.value)}
                 placeholder="搜索名称 / 标识 / WireGuard IP"
               />
-              <select className="compact-filter" aria-label="节点状态" value={status} onChange={e => filter(e.target.value)}>
+              <Choice className="compact-filter" aria-label="节点状态" value={status} onValueChange={selectedValue => filter(selectedValue)}>
                 {Object.entries({'':'全部状态', ...states}).map(([id, name]) => <option key={id} value={id}>{name} ({nodes.filter(n => !id || id === n.state).length})</option>)}
-              </select>
+              </Choice>
               <span className="chips">
-                {Object.entries({'': '全部', ...states}).map(([id, name]) => (
+                {Object.entries({'': '全部', ...states}).filter(([id]) => !id || id === status || ['online','offline','pending','disabled'].includes(id) || nodes.some(n => n.state === id)).map(([id, name]) => (
                   <button
                     key={id}
                     type="button"
@@ -118,113 +213,11 @@ export default function Nodes() {
               </span>
             </div>
 
+            {accounts.error && <Notice error={`无法读取账号快照：${accounts.error}`} refresh={accounts.refresh} />}
             {filtered.length ? (
-              <div className="tbl-wrap">
-                <table className="acc">
-                  <thead>
-                    <tr>
-                      <th className="mark" aria-hidden="true" />
-                      <th>节点</th>
-                      <th>Worker 状态</th>
-                      <th>版本 / 架构</th>
-                      <th>最近上报</th>
-                      <th>SSH</th>
-                      <th className="c-acts">操作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filtered.map((n) => {
-                      const ssh = !n.ssh.enabled
-                        ? '未启用'
-                        : !n.ssh.keyAvailable
-                          ? '缺少密钥'
-                          : !n.ssh.hostKeySha256
-                            ? '缺少指纹'
-                            : '已配置';
-                      return (
-                        <tr key={n.nodeId} className={nodeRowClass(n.state)}>
-                          <td className="mark">
-                            <i />
-                          </td>
-                          <td className="who">
-                            <a
-                              href={`#accounts?node=${encodeURIComponent(n.nodeId)}`}
-                              style={{textDecoration: 'none', display: 'block'}}
-                            >
-                              <div className="nm">{n.name}</div>
-                              <div className="id">
-                                {n.nodeId} · {n.wireGuardIp}
-                              </div>
-                            </a>
-                          </td>
-                          <td data-l="状态">
-                            <span className={nodeTagClass(n.state)}>{states[n.state]}</span>
-                          </td>
-                          <td className="num" data-l="版本">
-                            {[n.version, n.arch, n.state === 'protocol_incompatible' && n.protocol && `P${n.protocol}`].filter(Boolean).join(' / ') || '—'}
-                            {n.updateState && <div><span className={'tag ' + updates[n.updateState][0]}>
-                              {updates[n.updateState][1]}{n.updateState === 'available' && ` → ${n.targetVersion}`}
-                            </span></div>}
-                          </td>
-                          <td data-l="上报">
-                            <div className="num" style={{fontSize: 12.5}}>
-                              {n.lastSeenAt ? formatTime(n.lastSeenAt) : '尚未上报'}
-                            </div>
-                            {n.uptimeSeconds > 0 && (
-                              <div className="hint" style={{marginTop: 2}}>
-                                运行 {duration(n.uptimeSeconds)}
-                              </div>
-                            )}
-                          </td>
-                          <td data-l="SSH">
-                            <button
-                              type="button"
-                              className="xs ghost"
-                              onClick={() => show({type: 'ssh', node: n})}
-                            >
-                              {ssh}
-                            </button>
-                          </td>
-                          <td className="c-acts">
-                            <div className="acts">
-                              <button
-                                type="button"
-                                className="xs"
-                                onClick={() => show({type: 'install', node: n})}
-                              >
-                                安装
-                              </button>
-                              <button
-                                type="button"
-                                className="xs"
-                                disabled={ssh !== '已配置'}
-                                onClick={() => show({type: 'terminal', node: n})}
-                              >
-                                终端
-                              </button>
-                              <button
-                                type="button"
-                                className="xs"
-                                aria-label={`管理 ${n.name}`}
-                                onClick={() => show({type: 'manage', node: n})}
-                              >
-                                管理
-                              </button>
-                              <button
-                                type="button"
-                                className="xs danger"
-                                aria-label={`删除节点 ${n.name}`}
-                                onClick={() => show({type: 'remove', node: n})}
-                              >
-                                删除
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+              <div className="node-grid">
+                {filtered.map(n => <NodeCard key={`${n.nodeId}:${n.state}:${n.version}`} n={n} rows={accounts.data ? byNode.get(n.nodeId) ?? [] : undefined}
+                  accountError={!!accounts.error} show={show} refresh={refresh} />)}
               </div>
             ) : nodes.length ? (
               <div className="empty">
@@ -327,10 +320,10 @@ function Create({close, saved}: {close: () => void; saved: (n: MeshNode) => void
         </label>
         <label className="fld">
           <span className="lb">接入方式</span>
-          <select value={auto ? 'auto' : 'manual'} onChange={(e) => toggle(e.target.value === 'auto')}>
+          <Choice aria-label="接入方式" value={auto ? 'auto' : 'manual'} onValueChange={selectedValue => toggle(selectedValue === 'auto')}>
             <option value="manual">已有 WireGuard · 手工登记</option>
             <option value="auto">新宿主机 · 自动分配 WireGuard 与 SSH</option>
-          </select>
+          </Choice>
         </label>
         {auto ? (
           <p className="hint">
@@ -375,12 +368,15 @@ function Create({close, saved}: {close: () => void; saved: (n: MeshNode) => void
 
 function Install({node, close, refresh}: NodeDialogProps) {
   const pending = node.managed && !node.certificateSha256;
-  const [enrollment, setEnrollment] = useState(node);
+  const [issued, setIssued] = useState(node.enrollCommand);
+  const saved = useResource(async () => pending && !issued ? center.enrollment(node.nodeId) : undefined, 0);
+  const command = issued || saved.data?.enrollCommand;
+  const reading = pending && !issued && saved.loading;
   const [replace, setReplace] = useState(false);
   const retry = useAction();
   const s = useResource(async () => pending ? undefined : center.install(node.nodeId), 0);
   const a = useAction();
-  const [pin, set] = useState('');
+  const canPair = node.managed || (node.ssh.enabled && node.ssh.keyAvailable && !!node.ssh.hostKeySha256);
   const d = s.data;
 
   function download() {
@@ -395,23 +391,26 @@ function Install({node, close, refresh}: NodeDialogProps) {
 
   return (
     <Sheet
-      title={pending && !enrollment.enrollCommand ? '绑定已安装的 Worker' : '安装 Worker'}
+      title="安装 Worker"
       description={`${node.name} · ${node.wireGuardIp}`}
       busy={a.busy || retry.busy}
       close={close}
     >
       {!pending && <Notice {...s} />}
-      {pending && enrollment.enrollCommand && (
+      {reading && <p role="status" className="hint">正在读取原安装命令…</p>}
+      {pending && !issued && !reading && (saved.error ? (
+        <Notice error={saved.error} refresh={saved.refresh} />
+      ) : !command && (
+        <p className="hint">此节点由旧版创建，未留存安装命令。已安装可直接绑定；未安装请使用之前复制的命令，或在下方重新生成。</p>
+      ))}
+      {pending && command && (
         <>
-          <h3>一条命令安装</h3>
+          <h3>{issued ? '一条命令安装' : '原安装命令'}</h3>
           <p>将整段 Shell 原文一次粘贴到新宿主机的交互终端运行。自动配置 wg0 和 SSH，下载并校验安装脚本，选 1 安装二进制，选 2 使用 Docker。</p>
-          <CopyText className="primary" label="一键复制安装命令" text={enrollment.enrollCommand} />
-          <p className="hint">命令含节点私钥，仅本次显示。请使用不记录历史的终端，勿转发或粘贴到日志。</p>
-          <details>
-            <summary>查看 Shell 原文与脚本来源</summary>
-            <p className="hint" style={{overflowWrap: 'anywhere'}}>{enrollment.installerUrl}</p>
-            <pre className="code-box accent" tabIndex={0}>{enrollment.enrollCommand}</pre>
-          </details>
+          <pre className="code-box accent command-preview">{command}</pre>
+          <CopyText className="primary" label="一键复制安装命令" text={command} />
+          <p className="hint">命令含节点私钥，绑定前可再次复制，绑定后自动清除。请勿分享或写入日志。</p>
+
         </>
       )}
       {d && !pending && (
@@ -421,7 +420,7 @@ function Install({node, close, refresh}: NodeDialogProps) {
           </div>
           {d.releaseReady && d.command ? (
             <>
-              <pre className="code-box accent" tabIndex={0}>
+              <pre className="code-box accent command-preview">
                 {d.command}
               </pre>
               <div className="acts" style={{justifyContent: 'flex-start'}}>
@@ -460,10 +459,10 @@ function Install({node, close, refresh}: NodeDialogProps) {
 
       {node.certificateSha256 ? (
         <Fields rows={[['已确认指纹', node.certificateSha256]]} />
-      ) : node.managed ? (
+      ) : canPair ? (
         <>
-          <p>{enrollment.enrollCommand ? '安装完成后，点击下方按钮绑定。' : '已运行过安装命令？直接绑定即可。重新登录不会让原 wg0 配置失效。'}</p>
-          <p className="hint">中控通过现有 WireGuard 隧道验证宿主机 SSH 身份并读取 Worker 证书指纹，无需手动输入。</p>
+          <p>已经运行过安装命令？直接验证并绑定即可，无需重复安装。</p>
+          <p className="hint">中控通过现有 WireGuard 隧道验证 SSH 身份并读取 Worker 证书指纹。</p>
           <Notice error={a.error} />
           {node.isEnabled === false && <p className="hint">节点已停用，请先在「管理」中启用。</p>}
           <button type="button" className="primary" disabled={a.busy || retry.busy || node.isEnabled === false}
@@ -475,11 +474,11 @@ function Install({node, close, refresh}: NodeDialogProps) {
             })}>
             {a.busy ? '正在验证宿主机…' : '验证宿主机并绑定'}
           </button>
-          {!enrollment.enrollCommand && node.isEnabled !== false && (
-            <details onToggle={(e) => { if (!e.currentTarget.open) setReplace(false); }}>
-              <summary>还没安装且丢失命令？重新生成 wg0 配置</summary>
-              <p>中控不保存节点私钥。重新生成会保留地址，但旧安装命令和旧 wg0 配置立即失效。已安装的节点请使用上方绑定。</p>
-              <label>
+          {pending && !reading && node.isEnabled !== false && (
+            <details className="replace-install" key={command ? 'saved' : 'missing'} onToggle={(e) => { if (!e.currentTarget.open) setReplace(false); }}>
+              <summary>重新生成 wg0 配置</summary>
+              <p>仅在需要更换密钥时使用。节点地址不变，旧命令和旧隧道将立即失效。</p>
+              <label className="check-item">
                 <input type="checkbox" checked={replace} disabled={retry.busy || a.busy}
                   onChange={(e) => setReplace(e.target.checked)} /> 我确认作废此节点的旧 wg0 配置
               </label>
@@ -488,46 +487,17 @@ function Install({node, close, refresh}: NodeDialogProps) {
                 <button type="button" className="danger" disabled={!replace || retry.busy || a.busy}
                   onClick={() => retry.run(async () => {
                     a.clear();
-                    setEnrollment(await center.reissue(node.nodeId));
+                    const next = await center.reissue(node.nodeId);
+                    setIssued(next.enrollCommand);
+                    setReplace(false);
+                    pushToast('新安装命令已生成，旧配置已作废', 'ok');
                   })}>作废旧配置并生成安装命令</button>
               </div>
             </details>
           )}
         </>
       ) : (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void a.run(async () => {
-              await center.confirm(node.nodeId, pin.trim());
-              pushToast('Worker 证书指纹已确认', 'ok');
-              close();
-              await refresh();
-            });
-          }}
-        >
-          <label className="fld">
-            <span className="lb">Worker 证书指纹</span>
-            <input
-              required
-              pattern="[0-9a-fA-F]{64}"
-              autoComplete="off"
-              maxLength={64}
-              placeholder="请核对并粘贴节点显示的 64 位 SHA-256 指纹"
-              value={pin}
-              onChange={(e) => set(e.target.value)}
-            />
-          </label>
-          <Notice error={a.error} />
-          <div className="acts" style={{justifyContent: 'flex-end'}}>
-            <button type="button" disabled={a.busy || retry.busy} onClick={close}>
-              稍后确认
-            </button>
-            <button type="submit" className="primary" disabled={a.busy || !pin}>
-              确认指纹
-            </button>
-          </div>
-        </form>
+        <p className="hint">已有隧道的节点需先在节点卡片的 SSH 设置中配置可信主机和专用密钥。完成后重新打开此窗口，即可自动读取 Worker 证书并绑定。</p>
       )}
     </Sheet>
   );
@@ -602,6 +572,8 @@ function Manage({node: n, close, refresh, remove}: NodeDialogProps & {remove: ()
           ['WireGuard', n.wireGuardIp],
           ['状态', states[n.state]],
           ['当前 Worker', n.version || '尚未上报'],
+          ['系统内核', n.machine?.kernel || '未上报'],
+          ['通信协议', n.protocol && n.version ? `P${n.protocol}` : '未上报'],
           ['推荐 Worker', n.targetVersion || '未激活兼容版本'],
           ...(n.clockOffsetMs != null ? [['与中控观测偏差', n.clockOffsetMs + ' ms · 请检查校时及网络延迟'] as [string,string]] : []),
           ['Worker 指纹', n.certificateSha256 || '未确认'],
@@ -609,7 +581,8 @@ function Manage({node: n, close, refresh, remove}: NodeDialogProps & {remove: ()
       />
       <Notice error={a.error} />
       {mode === 'retire' && n.managed && <HostCleanup n={n} />}
-      {!mode && n.ssh.enabled && n.ssh.keyAvailable && (
+
+      {!mode && n.version && n.targetVersion && n.ssh.enabled && n.ssh.keyAvailable && (
         <form
           className="fbar"
           onSubmit={(e) => {
@@ -624,13 +597,13 @@ function Manage({node: n, close, refresh, remove}: NodeDialogProps & {remove: ()
         >
           <input
             type="password"
-            placeholder="中控密码"
+            placeholder="中控密码或动态码"
             autoComplete="current-password"
             required
             value={password}
             onChange={(e) => pw(e.target.value)}
           />
-          {guarded && <label><input type="checkbox" checked={force} onChange={e => setForce(e.target.checked)} />
+          {guarded && <label className="check-item"><input type="checkbox" checked={force} onChange={e => setForce(e.target.checked)} />
             {n.updateState === 'ahead' ? '确认回退至推荐版' : '确认重新安装'}</label>}
           <button disabled={a.busy || (guarded && !force)}>{guarded ? '安装推荐版本' : '升级至激活版本'}</button>
         </form>
@@ -648,7 +621,7 @@ function Manage({node: n, close, refresh, remove}: NodeDialogProps & {remove: ()
         }}>
           <p className="state warn">仅在节点丢失身份、无法恢复时使用。将解除该节点全部账号绑定并释放地址，保留账单。无法擦除离线磁盘；重建后需重新扫码。</p>
           <label className="fld">输入节点 ID 确认：{n.nodeId}<input required value={confirmId} onChange={event=>setConfirmId(event.target.value)} autoComplete="off" /></label>
-          <label className="fld">中控密码<input type="password" name="retirePassword" required autoComplete="current-password" /></label>
+          <label className="fld">中控密码或动态码<input type="password" name="retirePassword" required autoComplete="current-password" /></label>
           <div className="acts"><button type="button" disabled={a.busy} onClick={()=>set(undefined)}>返回</button><button className="danger" disabled={a.busy || confirmId!==n.nodeId}>确认废弃节点</button></div>
         </form>
       ) : mode ? (
@@ -779,7 +752,7 @@ function SSH({node, close, refresh}: NodeDialogProps) {
         </div>
 
         <label className="fld">
-          <span className="lb">中控管理员密码</span>
+          <span className="lb">中控密码或动态码</span>
           <input
             name="password"
             type="password"

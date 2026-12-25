@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -35,6 +36,23 @@ func (e *engine) post(ctx context.Context, path string, in, out any) (int, error
 	}
 	defer resp.Body.Close()
 	if out == nil && resp.StatusCode == 204 {
+		if path == "snapshots" {
+			capLimit, err := strconv.Atoi(resp.Header.Get("X-Mesh-Concurrency"))
+			if err != nil || capLimit < 0 || capLimit > 32 {
+				capLimit = 1
+			}
+			if capLimit == 0 {
+				capLimit = nodeCapacity
+			}
+			empty, err := strconv.Atoi(resp.Header.Get("X-Mesh-Empty-Seconds"))
+			e.mu.Lock()
+			e.accountCapacity = min(nodeCapacity, capLimit)
+			e.emptySeconds = nil
+			if err == nil && empty >= 0 && empty <= 604800 {
+				e.emptySeconds = &empty
+			}
+			e.mu.Unlock()
+		}
 		return 204, nil
 	}
 	if out == nil || resp.StatusCode != 200 {
@@ -388,6 +406,16 @@ func (e *engine) maintainFor(ctx context.Context, ref string, demand *p.CatalogR
 		a.Observed = observed
 		a.RetryAt = time.Time{}
 	}
+	if e.emptySeconds != nil && (f.code == "quotaExhausted" || f.code == "" && !modelsOnly && observed != nil && knownEmpty(packages, time.Now())) {
+		a.State = "exhausted"
+		a.RetryAt = quotaRetry(time.Now(), *e.emptySeconds)
+	}
+	if f.wait > 0 {
+		until := time.Now().Add(time.Duration(f.wait) * time.Second)
+		if until.After(a.RetryAt) {
+			a.RetryAt = until
+		}
+	}
 	_ = e.saveLocked()
 }
 func minTime(a, b time.Time) time.Time {
@@ -408,7 +436,7 @@ func (e *engine) snapshot() p.Snapshot {
 			continue
 		}
 		state := a.State
-		if (a.inFlight > 0 || a.refreshing) && state == "ready" {
+		if (a.inFlight >= max(1, e.accountCapacity) || a.refreshing) && state == "ready" {
 			state = "busy"
 		}
 		if e.adapter == nil {
@@ -417,7 +445,7 @@ func (e *engine) snapshot() p.Snapshot {
 		if state == "ready" && a.Secret.ExpiresAt != nil && !a.Secret.ExpiresAt.After(out.GeneratedAt.Add(leaseMargin)) {
 			state = "unavailable"
 		}
-		item := p.Account{CredentialExpiresAt: a.Secret.ExpiresAt, AccountRef: a.Ref, OwnerEpoch: a.Owner, State: state, Models: a.Models, Capacity: 1, InFlight: a.inFlight, QuotaObservedAt: a.Observed, Packages: a.Packages}
+		item := p.Account{CredentialExpiresAt: a.Secret.ExpiresAt, AccountRef: a.Ref, OwnerEpoch: a.Owner, State: state, Models: a.Models, Capacity: max(1, e.accountCapacity), InFlight: a.inFlight, QuotaObservedAt: a.Observed, Packages: a.Packages}
 		if state == "auth_pending" {
 			t := a.RetryAt.UTC()
 			item.ReviewAt = &t
@@ -486,7 +514,7 @@ func (e *engine) syncLoop(ctx context.Context) {
 				changed = true
 			}
 			if t.Progress.Status == "pending" && e.session && (!active || t.Request.Epoch != e.state.Epoch) {
-				t.finish("expired", "staleOwner", "")
+				t.finish("failed", "staleOwner", "")
 				changed = true
 			}
 			if time.Since(t.Progress.ExpiresAt) > time.Hour {

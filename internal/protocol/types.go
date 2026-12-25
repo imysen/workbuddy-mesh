@@ -104,15 +104,17 @@ type AuthorizationProgress struct {
 }
 
 type ExecutionRequest struct {
-	ExecutionID string          `json:"executionId"`
-	RequestID   string          `json:"requestId"`
-	NodeID      string          `json:"nodeId"`
-	Epoch       int64           `json:"epoch"`
-	AccountRef  string          `json:"accountRef"`
-	OwnerEpoch  int64           `json:"ownerEpoch"`
-	Deadline    time.Time       `json:"deadline"`
-	Operation   string          `json:"operation"`
-	Payload     json.RawMessage `json:"payload"`
+	Options     *ExecutionOptions `json:"-"`
+	ClientIP    string            `json:"-"`
+	ExecutionID string            `json:"executionId"`
+	RequestID   string            `json:"requestId"`
+	NodeID      string            `json:"nodeId"`
+	Epoch       int64             `json:"epoch"`
+	AccountRef  string            `json:"accountRef"`
+	OwnerEpoch  int64             `json:"ownerEpoch"`
+	Deadline    time.Time         `json:"deadline"`
+	Operation   string            `json:"operation"`
+	Payload     json.RawMessage   `json:"payload"`
 }
 
 type ExecutionProgress struct {
@@ -142,6 +144,7 @@ type ExecutionReceipt struct {
 }
 
 type Usage struct {
+	CachedTokens *int64  `json:"cachedTokens,omitempty"`
 	InputTokens  *int64  `json:"inputTokens"`
 	OutputTokens *int64  `json:"outputTokens"`
 	Credits      *string `json:"credits"`

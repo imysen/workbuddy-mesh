@@ -44,7 +44,7 @@ export default function Console({logout}: {logout: () => Promise<void>}) {
     <div className="shell">
       <ManagementBar page={page} logout={logout} add={() => setAddOpen(true)} />
       <main className="view">
-        {!['accounts', 'nodes', 'overview'].includes(page.id) && <PageHeader id={page.id} />}
+        {!['accounts', 'nodes', 'overview','usage'].includes(page.id) && <PageHeader id={page.id} />}
         <Suspense fallback={<Notice loading />}>
           <View key={hash} />
         </Suspense>

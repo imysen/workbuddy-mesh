@@ -1,3 +1,5 @@
+import {useState} from 'react';
+import {center} from '@/api/center';
 import {useAction} from '@/components/shared';
 import {useTheme} from '@/lib/theme';
 
@@ -7,11 +9,21 @@ export function Login({
   offline,
   retry,
 }: {
-  login: (p: string) => Promise<void>;
+  login: (p: string | null) => Promise<void>;
   loading: boolean;
   offline: string;
   retry: () => void;
 }) {
+  const methods = [
+    ...(center.hasPasskey() ? [{id: 'passkey', name: '通行密钥'}] : []),
+    ...(center.hasTotp() ? [{id: 'totp', name: '动态码'}] : []),
+    {id: 'password', name: '管理员密码'},
+  ];
+  // The session arrives after the first render. Only store an explicit user choice.
+  const [choice, choose] = useState('');
+  const method = methods.find(m => m.id === choice)?.id ?? methods[0]?.id ?? 'password';
+  const code = method === 'totp';
+  const passkey = method === 'passkey';
   const action = useAction();
   const theme = useTheme();
   const {busy} = action;
@@ -19,9 +31,14 @@ export function Login({
 
   function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (busy || loading || offline) return;
+    if (passkey) {
+      void action.run(() => login(null));
+      return;
+    }
     const form = event.currentTarget;
     const password = new FormData(form).get('password');
-    if (!busy && !loading && !offline && typeof password === 'string' && password) {
+    if (typeof password === 'string' && password) {
       form.reset();
       void action.run(() => login(password));
     }
@@ -50,19 +67,31 @@ export function Login({
         </header>
         <form onSubmit={submit} method="post">
           <div className="body">
-            <label className="fld" style={{marginBottom: 0}}>
-              <span className="lb">管理员密码</span>
+            {!loading && methods.length > 1 && (
+              <div className="chips" role="group" aria-label="登录方式" style={{marginBottom:14}}>
+                {methods.map(({id, name}) => (
+                  <button key={id} type="button" disabled={busy} aria-pressed={method === id}
+                    className={'chip xs ' + (method === id ? 'on' : '')}
+                    onClick={() => { action.clear(); choose(id); }}>{name}</button>
+                ))}
+              </div>
+            )}
+            {loading ? <div className="hint">正在读取登录方式…</div> : passkey ? (
+              <div className="hint">使用设备上的指纹、面容、PIN 或安全密钥登录。</div>
+            ) : <label className="fld" style={{marginBottom: 0}}>
+              <span className="lb">{code?'验证器动态码':'管理员密码'}</span>
               <input
-                id="password"
+                id={code ? 'otp' : 'password'}
                 name="password"
-                type="password"
-                autoComplete="current-password"
+                key={String(code)} type={code?'text':'password'}
+                inputMode={code?'numeric':undefined} maxLength={code?6:undefined} pattern={code?'[0-9]{6}':undefined}
+                autoComplete={code?'one-time-code':'current-password'}
                 autoFocus
                 required
                 disabled={loading || busy || !!offline}
-                placeholder="请输入管理员密码"
+                placeholder={code?'请输入 6 位动态码':'请输入管理员密码'}
               />
-            </label>
+            </label>}
             {error && (
               <div className="state err" role="alert">
                 {error}
@@ -77,7 +106,7 @@ export function Login({
               </button>
             ) : (
               <button type="submit" className="primary" disabled={busy || loading}>
-                {busy || loading ? '连接中…' : '进入'}
+                {busy || loading ? '连接中…' : passkey ? '使用通行密钥登录' : '进入'}
               </button>
             )}
           </footer>

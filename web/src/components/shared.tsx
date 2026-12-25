@@ -103,7 +103,7 @@ export function Sheet({
 }) {
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (e.key === 'Escape' && !busy && !keepEscape) {
+      if (e.key === 'Escape' && !e.defaultPrevented && !document.querySelector('.choice-menu') && !busy && !keepEscape) {
         e.preventDefault();
         close();
       }

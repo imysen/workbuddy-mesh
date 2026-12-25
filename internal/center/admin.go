@@ -10,11 +10,12 @@ import (
 )
 
 type policy struct {
-	Version     int64  `json:"version"`
-	Strategy    string `json:"strategy"`
-	Sticky      int    `json:"stickySeconds"`
-	SnapshotTTL int    `json:"snapshotTtlSeconds"`
-	QuotaTTL    int    `json:"quotaTtlSeconds"`
+	Advanced    *options `json:"advanced"`
+	Version     int64    `json:"version"`
+	Strategy    string   `json:"strategy"`
+	Sticky      int      `json:"stickySeconds"`
+	SnapshotTTL int      `json:"snapshotTtlSeconds"`
+	QuotaTTL    int      `json:"quotaTtlSeconds"`
 }
 type queryer interface {
 	QueryRow(string, ...any) *sql.Row
@@ -22,8 +23,13 @@ type queryer interface {
 }
 
 func readPolicy(db queryer) (policy, error) {
-	var p policy
-	err := db.QueryRow(`SELECT version,strategy,sticky,snapshot_ttl,quota_ttl FROM policy WHERE id=1`).Scan(&p.Version, &p.Strategy, &p.Sticky, &p.SnapshotTTL, &p.QuotaTTL)
+	p := policy{Advanced: defaultOptions()}
+	var raw string
+	err := db.QueryRow(`SELECT version,strategy,sticky,snapshot_ttl,quota_ttl,(SELECT data FROM policy_options WHERE id=1) FROM policy WHERE id=1`).Scan(&p.Version, &p.Strategy, &p.Sticky, &p.SnapshotTTL, &p.QuotaTTL, &raw)
+	if err == nil {
+		err = json.Unmarshal([]byte(raw), p.Advanced)
+		p.Advanced.rawModelNames()
+	}
 	return p, err
 }
 func (s *server) getPolicy(w http.ResponseWriter, r *http.Request) {
@@ -36,21 +42,36 @@ func (s *server) getPolicy(w http.ResponseWriter, r *http.Request) {
 }
 func (s *server) putPolicy(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Version     int64  `json:"version"`
-		Strategy    string `json:"strategy"`
-		Sticky      *int   `json:"stickySeconds"`
-		SnapshotTTL int    `json:"snapshotTtlSeconds"`
-		QuotaTTL    int    `json:"quotaTtlSeconds"`
+		Advanced    *options `json:"advanced"`
+		Version     int64    `json:"version"`
+		Strategy    string   `json:"strategy"`
+		Sticky      *int     `json:"stickySeconds"`
+		SnapshotTTL int      `json:"snapshotTtlSeconds"`
+		QuotaTTL    int      `json:"quotaTtlSeconds"`
 	}
-	if !decode(w, r, &req) {
+	if !decodeLimited(w, r, &req, 128<<10) {
 		return
 	}
 	if req.Version < 1 || (req.Strategy != "earliest_expiry" && req.Strategy != "least_busy") || req.Sticky == nil || *req.Sticky < 0 || *req.Sticky > 86400 || req.SnapshotTTL < 15 || req.SnapshotTTL > 3600 || req.QuotaTTL < 15 || req.QuotaTTL > 86400 {
 		report(w, invalid("请检查策略、版本和有效期"))
 		return
 	}
-	p := policy{req.Version + 1, req.Strategy, *req.Sticky, req.SnapshotTTL, req.QuotaTTL}
+	p := policy{req.Advanced, req.Version + 1, req.Strategy, *req.Sticky, req.SnapshotTTL, req.QuotaTTL}
 	if s.manage(w, r, "policy.update", "", func(tx *sql.Tx) error {
+		prev, err := readPolicy(tx)
+		if err != nil {
+			return err
+		}
+		if p.Advanced == nil {
+			p.Advanced = prev.Advanced
+		} else if p.Advanced.LimitAction == "" {
+			p.Advanced.LimitAction = prev.Advanced.LimitAction
+			p.Advanced.AccountLimit = prev.Advanced.AccountLimit
+		}
+		p.Advanced.rawModelNames()
+		if err := p.Advanced.validate(); err != nil {
+			return err
+		}
 		res, err := tx.Exec(`UPDATE policy SET version=version+1,strategy=?,sticky=?,snapshot_ttl=?,quota_ttl=? WHERE id=1 AND version=?`, p.Strategy, p.Sticky, p.SnapshotTTL, p.QuotaTTL, req.Version)
 		if err != nil {
 			return err
@@ -58,7 +79,16 @@ func (s *server) putPolicy(w http.ResponseWriter, r *http.Request) {
 		if n, _ := res.RowsAffected(); n != 1 {
 			return conflict("策略已被修改，请刷新后重试")
 		}
-		_, err = tx.Exec(`DELETE FROM affinity`)
+		if _, err = tx.Exec(`UPDATE policy_options SET data=? WHERE id=1`, jsonText(p.Advanced)); err != nil {
+			return err
+		}
+		if prev.Sticky != p.Sticky {
+			if _, err = tx.Exec(`DELETE FROM affinity`); err != nil {
+				return err
+			}
+			// Late receipts may still arrive for requests started under the old TTL.
+			_, err = tx.Exec(`UPDATE executions SET sticky_hash='' WHERE receipt IS NULL AND sticky_hash!=''`)
+		}
 		return err
 	}) {
 		respond(w, 200, p)
@@ -80,6 +110,7 @@ func parseKey(row interface{ Scan(...any) error }) (apiKey, error) {
 		return k, err
 	}
 	err := json.Unmarshal([]byte(models), &k.Models)
+	k.Models = rawIDs(k.Models)
 	return k, err
 }
 
@@ -123,7 +154,9 @@ func (s *server) createKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	seen := map[string]bool{}
-	for _, m := range req.Models {
+	for i, m := range req.Models {
+		m = strings.TrimPrefix(m, "cn:")
+		req.Models[i] = m
 		if strings.TrimSpace(m) != m || m == "" || m == "*" || strings.ContainsAny(m, "\r\n\x00") || utf8.RuneCountInString(m) > 160 || seen[m] {
 			report(w, invalid("模型名称无效或重复"))
 			return

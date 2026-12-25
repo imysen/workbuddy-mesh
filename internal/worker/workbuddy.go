@@ -4,8 +4,10 @@ package worker
 // No browser emulation, redirects, alternate identities or hidden retries.
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -27,6 +29,27 @@ func init() {
 	official = workBuddy{&http.Client{Transport: &http.Transport{TLSHandshakeTimeout: 7 * time.Second, ResponseHeaderTimeout: 90 * time.Second, IdleConnTimeout: 30 * time.Second, MaxResponseHeaderBytes: 32 << 10}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 func (w workBuddy) request(ctx context.Context, method, endpoint string, c credential, data []byte) (*http.Response, failure) {
+	return w.send(ctx, method, endpoint, c, data, p.ExecutionRequest{})
+}
+
+var chatTransports = map[bool]*http.Transport{false: chatTransport(false), true: chatTransport(true)}
+
+func chatTransport(h2 bool) *http.Transport {
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetHTTP2(h2)
+	return &http.Transport{Protocols: protocols, TLSHandshakeTimeout: 7 * time.Second, IdleConnTimeout: 30 * time.Second, MaxResponseHeaderBytes: 32 << 10}
+}
+func (w workBuddy) send(ctx context.Context, method, endpoint string, c credential, data []byte, in p.ExecutionRequest) (*http.Response, failure) {
+	compressed := in.Options != nil && in.Options.Gzip && len(data) > 64<<10
+	if compressed {
+		var buf bytes.Buffer
+		z := gzip.NewWriter(&buf)
+		if _, err := z.Write(data); err != nil || z.Close() != nil {
+			return nil, failure{"invalidRequest", 400, 0}
+		}
+		data = buf.Bytes()
+	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(data))
 	if err != nil {
 		return nil, failure{"invalidRequest", 400, 0}
@@ -46,7 +69,25 @@ func (w workBuddy) request(ctx context.Context, method, endpoint string, c crede
 	if endpoint == workOrigin+"/v2/chat/completions" {
 		req.Header.Set("Accept", "text/event-stream")
 	}
-	res, err := w.client.Do(req)
+	client := *w.client
+	if o := in.Options; o != nil {
+		if _, ok := client.Transport.(*http.Transport); ok {
+			client.Transport = chatTransports[o.HTTP2]
+		}
+		if compressed {
+			req.Header.Set("Content-Encoding", "gzip")
+		}
+		for k, v := range map[string]string{"User-Agent": o.UserAgent, "X-Product": o.ClientName, "X-IDE-Name": o.ClientName, "X-IDE-Type": o.ClientName, "X-IDE-Version": o.ClientVersion, "X-CLI-Version": o.CLIVersion} {
+			if strings.TrimSpace(v) != "" {
+				req.Header.Set(k, v)
+			}
+		}
+		if o.ForwardIP && in.ClientIP != "" {
+			req.Header.Set("X-Forwarded-For", in.ClientIP)
+			req.Header.Set("X-Real-IP", in.ClientIP)
+		}
+	}
+	res, err := client.Do(req)
 	if err != nil {
 		return nil, failure{"networkError", 502, 0}
 	}
@@ -96,6 +137,18 @@ func classifyWB(status, code int) failure {
 		return failure{"upstreamError", 502, 0}
 	}
 }
+func retryDelay(res *http.Response, f failure) failure {
+	if f.code != "upstreamQueued" && f.code != "modelLimited" && f.code != "quotaExhausted" && f.code != "upstreamError" {
+		return f
+	}
+	raw := res.Header.Get("Retry-After")
+	if delay, err := strconv.ParseInt(raw, 10, 32); err == nil && delay > 0 {
+		f.wait = int(delay)
+	} else if date, err := http.ParseTime(raw); err == nil && time.Until(date) > 0 {
+		f.wait = int(min(int64(2147483647), int64(time.Until(date)/time.Second)+1))
+	}
+	return f
+}
 func (w workBuddy) read(ctx context.Context, method, endpoint string, c credential, data []byte, out any) failure {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
@@ -114,34 +167,62 @@ func (w workBuddy) read(ctx context.Context, method, endpoint string, c credenti
 		Message string
 		Data    json.RawMessage
 	}
-	if json.Unmarshal(b, &env) != nil || env.Code == nil {
-		return classifyResponse(res, -1, "")
-	}
 	polling := method == http.MethodGet && (strings.HasPrefix(endpoint, loginOrigin+"/v2/plugin/auth/token?state=") || strings.HasPrefix(endpoint, loginOrigin+"/v2/plugin/login/account?state="))
-	if polling && (*env.Code == 11217 || *env.Code == 12151) && res.StatusCode == 200 {
-		return failure{"waitingForScan", 202, 0}
+	if polling && res.StatusCode == http.StatusGone {
+		return failure{"authorizationExpired", 403, 0}
+	}
+	if json.Unmarshal(b, &env) != nil || env.Code == nil {
+		return retryDelay(res, classifyResponse(res, -1, ""))
+	}
+	if env.Msg == "" {
+		env.Msg = env.Message
+	}
+	if polling && (*env.Code != 0 || res.StatusCode != 200) {
+		switch *env.Code {
+		case 11212:
+			return failure{"licenseExpired", 403, 0}
+		case 11216:
+			return failure{"trialExpired", 403, 0}
+		}
+		if scanExpired(env.Msg) {
+			return failure{"authorizationExpired", 403, 0}
+		}
+		if (*env.Code == 11217 || *env.Code == 12151) && res.StatusCode == 200 {
+			return failure{"waitingForScan", 202, 0}
+		}
 	}
 	if *env.Code != 0 || res.StatusCode != 200 {
-		if env.Msg == "" {
-			env.Msg = env.Message
-		}
-		return classifyResponse(res, *env.Code, env.Msg)
+		return retryDelay(res, classifyResponse(res, *env.Code, env.Msg))
 	}
 	if json.Unmarshal(env.Data, out) != nil {
 		return failure{"invalidResponse", 502, 0}
 	}
 	return failure{}
 }
-func (w workBuddy) Begin(ctx context.Context, _ p.AuthorizationRequest) (string, time.Time, []byte, failure) {
+
+func scanExpired(message string) bool {
+	text := strings.ToLower(message)
+	if !strings.Contains(text, "过期") && !strings.Contains(text, "失效") && !strings.Contains(text, "expired") {
+		return false
+	}
+	for _, subject := range []string{"二维码", "扫码链接", "登录链接", "授权链接", "state", "qr code", "qrcode"} {
+		if strings.Contains(text, subject) {
+			return true
+		}
+	}
+	return false
+}
+
+func (w workBuddy) Begin(ctx context.Context, _ p.AuthorizationRequest) (string, []byte, failure) {
 	var auth struct{ State, AuthURL string }
 	f := w.read(ctx, "POST", loginOrigin+"/v2/plugin/auth/state?platform=workbuddy", credential{}, []byte("{}"), &auth)
 	if f.code != "" {
-		return "", time.Time{}, nil, f
+		return "", nil, f
 	}
 	if auth.State == "" || p.LoginState(auth.AuthURL) != auth.State {
-		return "", time.Time{}, nil, failure{"invalidAuthorizationLink", 502, 0}
+		return "", nil, failure{"invalidAuthorizationLink", 502, 0}
 	}
-	return auth.AuthURL, time.Now().UTC().Add(5 * time.Minute), []byte(auth.State), failure{}
+	return auth.AuthURL, []byte(auth.State), failure{}
 }
 
 type wbGrant struct {
@@ -279,7 +360,9 @@ func (data catalogPayload) visible(enterprise bool) []string {
 		}) {
 			continue
 		}
-		ids = append(ids, m.ID)
+		if raw := strings.TrimPrefix(m.ID, "cn:"); p.ValidModel(raw) {
+			ids = append(ids, raw)
+		}
 	}
 	return ids
 }
@@ -374,15 +457,40 @@ func (w workBuddy) Quota(ctx context.Context, c credential) ([]p.Package, *time.
 	}
 	return nil, nil, failure{"incompleteQuota", 502, 0}
 }
+
+type timedBody struct {
+	io.Reader
+	io.Closer
+	cancel context.CancelCauseFunc
+}
+
+func (b *timedBody) Close() error { defer b.cancel(nil); return b.Closer.Close() }
+
+var errFirstFrame = errors.New("首帧超时")
+
 func (w workBuddy) Execute(ctx context.Context, c credential, in p.ExecutionRequest) (*http.Response, failure) {
 	body, err := p.ChatPayload(in.Operation, in.Payload)
 	if err != nil {
 		return nil, failure{"invalidRequest", 400, 0}
 	}
-	res, f := w.request(ctx, "POST", workOrigin+"/v2/chat/completions", c, body)
+	wait := 120
+	if in.Options != nil {
+		wait = in.Options.FirstSeconds
+	}
+	call, cancel := context.WithCancelCause(ctx)
+	timer := time.AfterFunc(time.Duration(wait)*time.Second, func() { cancel(errFirstFrame) })
+	defer timer.Stop()
+	timedOut := failure{"firstFrameTimeout", 504, 0}
+	res, f := w.send(call, "POST", workOrigin+"/v2/chat/completions", c, body, in)
 	if f.code != "" {
+		cancel(nil)
+		if context.Cause(call) == errFirstFrame {
+			return nil, timedOut
+		}
 		return nil, f
 	}
+	wrapped := &timedBody{res.Body, res.Body, cancel}
+	res.Body = wrapped
 	// An upstream business error may use HTTP 200 and a JSON envelope. It
 	// must not be mistaken for a broken SSE stream and retried as a transport error.
 	media, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
@@ -396,14 +504,29 @@ func (w workBuddy) Execute(ctx context.Context, c credential, in p.ExecutionRequ
 		if env.Msg == "" {
 			env.Msg = env.Message
 		}
-		f = classifyResponse(res, env.Code, env.Msg)
-		if f.code == "upstreamQueued" || f.code == "modelLimited" {
-			if wait, e := strconv.Atoi(res.Header.Get("Retry-After")); e == nil && wait > 0 {
-				f.wait = min(wait, 86400)
-			}
+		if context.Cause(call) == errFirstFrame {
+			return nil, timedOut
 		}
-		return nil, f
+		f = classifyResponse(res, env.Code, env.Msg)
+		if in.Options != nil && (f.code == "upstreamQueued" || f.code == "modelLimited") {
+			f.wait = in.Options.SoftSeconds
+		}
+		return nil, retryDelay(res, f)
 	}
+	if media != "text/event-stream" {
+		res.Body.Close()
+		return nil, failure{"incompleteResponse", 502, 0}
+	}
+	first, err := p.FirstChatFrame(wrapped.Reader)
+	if !timer.Stop() {
+		res.Body.Close()
+		return nil, timedOut
+	}
+	if err != nil {
+		res.Body.Close()
+		return nil, failure{"incompleteResponse", 502, 0}
+	}
+	wrapped.Reader = first
 	result, err := p.ConvertChat(ctx, res, in)
 	if err != nil {
 		res.Body.Close()

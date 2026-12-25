@@ -3,6 +3,8 @@ import argparse
 import json
 import importlib.util
 import os
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -22,6 +24,127 @@ CNB = dict(CNB_EVENT='tag_push', CNB_BRANCH=VERSION, CNB_REPO_SLUG_LOWERCASE=REP
 BUCKET = dict(S3_ENDPOINT='https://s3.example.org', S3_BUCKET='example',
               AWS_ACCESS_KEY_ID='test-id', AWS_SECRET_ACCESS_KEY='test-secret',
               BUCKET_PUBLIC_URL='https://cdn.example.org/mesh', PUBLISH_WEB_ASSETS='1')
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'Linux Worker installer')
+class InstallerTest(unittest.TestCase):
+    def test_platform(self):
+        installer = release.ROOT / 'deploy/install.sh'
+        image = 'example.invalid/worker@sha256:' + 'a' * 64
+        for machine, abi, expected in [
+            ('aarch64', 'arm64', 'arm64, docker, linux/arm64'),
+            ('aarch64', 'armhf', 'armv7, docker, linux/arm/v7'),
+            ('armv7l', 'armhf', 'armv7, docker, linux/arm/v7'),
+            ('armv8l', 'armhf', 'armv7, docker, linux/arm/v7'),
+            ('x86_64', 'amd64', 'amd64, docker, linux/amd64'),
+            ('armv6l', 'armhf', None), ('armv7l', 'armel', None),
+        ]:
+            with self.subTest(machine=machine, abi=abi), tempfile.TemporaryDirectory() as directory:
+                for name, body in [('uname', 'case "$1" in -m) echo "$MACHINE";; *) echo Linux;; esac'),
+                                   ('dpkg', 'test "$1" = --print-architecture && echo "$ABI"')]:
+                    tool = Path(directory) / name
+                    tool.write_text('#!/bin/sh\n' + body + '\n')
+                    tool.chmod(0o755)
+                env = dict(os.environ, PATH=directory + ':' + os.environ['PATH'], MACHINE=machine, ABI=abi)
+                proc = subprocess.run(['sh', installer, '--check', '--mode', 'docker', '--image', image],
+                                      env=env, capture_output=True, text=True, timeout=10)
+                if expected:
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn(expected, proc.stdout)
+                else:
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn('armel' if abi == 'armel' else machine, proc.stderr)
+
+    def test_wireguard_preflight(self):
+        bootstrap = (release.ROOT / 'internal/center/bootstrap.sh').read_text(encoding='utf-8')
+        probe = bootstrap[bootstrap.index('ensure_tools()'):bootstrap.index('install -d -m 700')]
+        # Keep every kernel, package and interface operation inside a private fixture.
+        probe = (probe.replace('/sys/module/wireguard', './module').replace('/dev/net/tun', './tun')
+                 .replace('/var/run/wireguard/', './').replace('/run/mesh-wg.', './mesh-wg.'))
+        harness = r"""set -eu
+export scenario
+armbian=1
+ca_bundle=bundle
+fail(){ echo "$1" >&2; exit 1; }
+ip(){
+    [ "$1" = link ] && [ "$3" = dev ] || exit 2
+    if [ "$2" = show ]; then
+        if [ "$4" = wg0 ]; then [ "$scenario" = conflict ]; else [ -e interface ]; fi
+        return
+    fi
+    case "$4" in meshwg[0-9]*) ;; *) exit 2;; esac
+    echo "$2" >>events
+    if [ "$2" = del ]; then rm -f interface; return; fi
+    case "$scenario" in
+        native) : >interface ;;
+        denied) echo 'RTNETLINK answers: Operation not permitted' >&2; return 1 ;;
+        *) return 1 ;;
+    esac
+}
+"""
+        wg = r"""#!/bin/sh
+[ "$1" = show ] && [ "$3" = public-key ] || exit 2
+if [ "$2" = wg0 ]; then [ "$scenario" = existing ]; exit $?; fi
+echo verify >>events
+[ -e interface ] && [ "$scenario" != broken ]
+"""
+        quick = r"""#!/bin/sh
+set -eu
+[ "$(cat "$2")" = '[Interface]' ] || exit 2
+case "$2" in ./mesh-wg.*/meshwg*.conf) ;; *) exit 2;; esac
+command -v wireguard-go >/dev/null || exit 2
+echo "$1" >>events
+if [ "$1" = up ]; then
+    : >interface
+    [ "$scenario" != up_failure ]
+else
+    rm -f interface
+fi
+"""
+        apt = r"""#!/bin/sh
+set -eu
+echo "$*" >>events
+[ "$1" = install ] || exit 0
+[ "$scenario" != no_package ] || exit 100
+ln -s /bin/true wireguard-go
+"""
+        install = 'update install -y --no-install-recommends wireguard-go'
+        cases = [
+            ('existing', '', ''), ('native', 'add del', ''),
+            ('conflict', '', '拒绝接管'), ('denied', 'add', '权限'),
+            ('module', 'add', '内核模块'), ('no_tun', 'add', 'TUN'),
+            ('preinstalled', 'add up verify down', ''),
+            ('install', 'add ' + install + ' up verify down', ''),
+            ('no_package', 'add ' + install, '安装 wireguard-go 失败'),
+            ('broken', 'add up verify down', '隧道验证失败'),
+            ('up_failure', 'add up down', '隧道验证失败'),
+        ]
+        for scenario, expected, error in cases:
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / 'bundle').write_text('test')
+                (root / 'events').touch()
+                if scenario != 'no_tun':
+                    (root / 'tun').symlink_to('/dev/null')
+                if scenario == 'module':
+                    (root / 'module').touch()
+                if scenario not in ('install', 'no_package'):
+                    (root / 'wireguard-go').symlink_to('/bin/true')
+                for tool in ('mktemp', 'cat', 'rm', 'rmdir', 'ln', 'timeout'):
+                    (root / tool).symlink_to('/usr/bin/' + tool if Path('/usr/bin/' + tool).exists() else '/bin/' + tool)
+                for tool in ('curl', 'flock', 'tar', 'gzip', 'python3'):
+                    (root / tool).symlink_to('/bin/true')
+                for name, body in [('wg', wg), ('wg-quick', quick), ('apt-get', apt)]:
+                    (root / name).write_text(body)
+                    (root / name).chmod(0o755)
+                proc = subprocess.run(['/bin/sh', '-c', harness + probe], cwd=directory,
+                                      env={'scenario':scenario, 'PATH':directory}, capture_output=True,
+                                      text=True, encoding='utf-8', timeout=10)
+                self.assertEqual(proc.returncode, int(bool(error)), proc.stderr)
+                self.assertIn(error, proc.stderr)
+                self.assertEqual(' '.join((root / 'events').read_text().split()), expected, proc.stderr)
+                self.assertFalse((root / 'interface').exists())
+                self.assertEqual(list(root.glob('mesh-wg.*')), [])
 
 
 class ReleaseTest(unittest.TestCase):
@@ -256,7 +379,7 @@ class ReleaseTest(unittest.TestCase):
         pub = self.root / 'publish'
         bucket = self.root / 'bucket'
         bucket.mkdir()
-        for name in ('install.sh', 'mesh-worker-linux-amd64.tar.gz', 'mesh-worker-linux-arm64.tar.gz'):
+        for name in ('install.sh', 'mesh-worker-linux-amd64.tar.gz', 'mesh-worker-linux-arm64.tar.gz', 'mesh-worker-linux-armv7.tar.gz'):
             (bucket / name).write_bytes(name.encode())
         base = f'https://cnb.cool/{REPO}/-/releases/download/{VERSION}'
         release.cmd_preflight(self.opts)
@@ -295,6 +418,13 @@ class ReleaseTest(unittest.TestCase):
                     self.assertIn('HEAD:main', calls[-1])
                     self.assertTrue(all(c[0] == 'git' for c in calls))
         first = json.loads(opts.manifest.read_bytes())
+        self.assertEqual(first['binary']['armv7Url'], base + '/mesh-worker-linux-armv7.tar.gz')
+        old = dict(first, binary=first['binary'].copy())
+        old['binary'].pop('armv7Sha256')
+        with self.assertRaises(SystemExit):
+            release.validate_pair(old, REPO)
+        old['binary'].pop('armv7Url')
+        release.validate_pair(old, REPO)
         plan = release.make_plan(first,dict(HASHES,center='new'))
         Path(os.environ['RELEASE_PLAN']).write_text(json.dumps(plan))
         second = self.root/'center-only'

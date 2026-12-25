@@ -1,0 +1,20 @@
+.snapshot > header {border-bottom:0;padding-bottom:12px}
+.snapshot-counts,.snapshot .health,.snapshot-line {display:flex;align-items:center}
+.snapshot-counts {gap:6px 14px;flex-wrap:wrap}
+.snapshot .health {gap:5px;color:var(--health-ink);font-size:11px;white-space:nowrap;font-weight:500}
+.snapshot .health::before {content:'';width:5px;height:5px;border-radius:50%;background:currentColor}
+.snapshot-grid {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;padding:0 16px 16px}
+.snapshot .snapshot-card {display:block;min-width:0;padding:12px;border:1px solid transparent;border-radius:16px;box-shadow:none;font-size:12px;font-variant-numeric:tabular-nums;text-align:left}
+.snapshot .snapshot-card:hover {background:var(--surface-2);border-color:var(--ink-3)}
+.snapshot-line {justify-content:space-between;gap:8px;overflow-wrap:anywhere}
+.snapshot-line strong {font-size:14px;font-weight:550;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.snapshot-line > span:last-child {text-align:right}
+.snapshot-card .bar {display:block;height:6px;max-width:none;margin:9px 0 6px;border-radius:4px}
+.snapshot-card .bar i {border-radius:inherit}
+@media (max-width:960px) {
+  .snapshot-grid {grid-template-columns:repeat(2,minmax(0,1fr));padding:0 12px 12px}
+}
+@media (max-width:650px) {
+  .snapshot-grid {grid-template-columns:minmax(0,1fr)}
+  .snapshot-counts {order:2;width:100%}
+}

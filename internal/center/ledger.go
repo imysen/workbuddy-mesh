@@ -17,6 +17,7 @@ type evidence struct {
 	Credits string `json:"credits"`
 }
 type execution struct {
+	Estimate     *float64            `json:"estimatedCny,omitempty"`
 	KeyID        string              `json:"keyId"`
 	KeyName      string              `json:"keyName"`
 	KeyPrefix    string              `json:"keyPrefix"`
@@ -55,17 +56,21 @@ func (s *server) executions(w http.ResponseWriter, r *http.Request) {
 	}
 	// Only fixed predicates enter the SQL. Keep optional clauses separate so SQLite
 	// can use log_key, log_model and log_time for selective queries.
-	const selectLogs = `SELECT e.rowid,e.key_id,coalesce(k.name,''),coalesce(k.prefix,''),e.id,e.request,e.node,e.epoch,e.account,e.owner,e.model,e.created,e.deadline,e.state,e.released,e.settlement,e.receipt,e.evidence,e.credits,e.supplemented,e.conflict FROM executions e LEFT JOIN api_keys k ON k.id=e.key_id WHERE 1=1`
+	const selectLogs = `SELECT e.rowid,e.key_id,coalesce(k.name,''),coalesce(k.prefix,''),e.id,e.request,e.node,e.epoch,e.account,e.owner,e.model,e.created,e.deadline,e.state,e.released,e.settlement,e.receipt,e.evidence,e.credits,e.supplemented,e.conflict,pr.hit,pr.miss,pr.output FROM executions e LEFT JOIN execution_prices pr ON pr.id=e.id LEFT JOIN api_keys k ON k.id=e.key_id WHERE 1=1`
 	clauses := []string{selectLogs}
 	args := []any{}
 	for _, f := range []struct{ key, predicate string }{
 		{"settlement", "AND e.settlement=?"}, {"requestId", "AND e.request=?"},
-		{"keyId", "AND e.key_id=?"}, {"model", "AND e.model=?"}, {"nodeId", "AND e.node=?"},
+		{"keyId", "AND e.key_id=?"}, {"nodeId", "AND e.node=?"},
 	} {
 		if v := q.Get(f.key); v != "" {
 			clauses = append(clauses, f.predicate)
 			args = append(args, v)
 		}
+	}
+	if v := strings.TrimPrefix(q.Get("model"), "cn:"); v != "" {
+		clauses = append(clauses, `AND e.model IN (?,?)`)
+		args = append(args, v, "cn:"+v)
 	}
 	if v := q.Get("accountRef"); v != "" {
 		clauses = append(clauses, `AND (e.account=? OR json_extract(e.receipt,'$.actualAccountRef')=?)`)
@@ -108,7 +113,8 @@ func (s *server) executions(w http.ResponseWriter, r *http.Request) {
 		var created, deadline int64
 		var released, supplemented *int64
 		var receipt, ref, credits *string
-		if err = rows.Scan(&rowid, &v.KeyID, &v.KeyName, &v.KeyPrefix, &v.ID, &v.Request, &v.Node, &v.Epoch, &v.Account, &v.Owner, &v.Model, &created, &deadline, &v.State, &released, &v.Settlement, &receipt, &ref, &credits, &supplemented, &v.Conflict); err != nil {
+		var hit, miss, out *float64
+		if err = rows.Scan(&rowid, &v.KeyID, &v.KeyName, &v.KeyPrefix, &v.ID, &v.Request, &v.Node, &v.Epoch, &v.Account, &v.Owner, &v.Model, &created, &deadline, &v.State, &released, &v.Settlement, &receipt, &ref, &credits, &supplemented, &v.Conflict, &hit, &miss, &out); err != nil {
 			report(w, err)
 			return
 		}
@@ -123,6 +129,9 @@ func (s *server) executions(w http.ResponseWriter, r *http.Request) {
 				report(w, err)
 				return
 			}
+		}
+		if hit != nil && miss != nil && out != nil && v.Receipt != nil && !v.Conflict {
+			v.Estimate = (rate{*hit, *miss, *out}).estimate(v.Receipt.Usage)
 		}
 		if ref != nil && credits != nil && supplemented != nil {
 			v.Supplement = &evidence{*ref, *credits}
@@ -276,7 +285,20 @@ func (s *server) maintain() error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, q := range []string{`DELETE FROM idempotency WHERE expires<=?`, `DELETE FROM affinity WHERE expires<=?`, `DELETE FROM auth_tasks WHERE expires+3600000<=?`, `UPDATE executions SET state='unknown',released=? WHERE released IS NULL AND deadline+5000<=?`} {
+	pol, err := readPolicy(tx)
+	if err != nil {
+		return err
+	}
+	res, err := tx.Exec(`UPDATE policy_options SET cleaned=? WHERE id=1 AND cleaned<=?`, now.Unix(), now.Unix()-int64(pol.Advanced.Cleanup))
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 1 {
+		if _, err = tx.Exec(`DELETE FROM affinity WHERE expires<=?`, now.UnixMilli()); err != nil {
+			return err
+		}
+	}
+	for _, q := range []string{`DELETE FROM idempotency WHERE expires<=?`, `DELETE FROM auth_tasks WHERE expires+3600000<=?`, `UPDATE executions SET state='unknown',released=? WHERE released IS NULL AND deadline+5000<=?`} {
 		args := []any{now.UnixMilli()}
 		if q[0] == 'U' {
 			args = append(args, now.UnixMilli())

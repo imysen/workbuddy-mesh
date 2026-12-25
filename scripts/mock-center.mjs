@@ -15,25 +15,27 @@ const DAY = 86400 * 1000;
 const HOUR = 3600 * 1000;
 
 const MODELS = [
-  'cn:deepseek-v4.1-flash',
-  'cn:deepseek-v4-flash',
-  'cn:kimi-k3.1-pro',
-  'cn:glm-5.3',
-  'cn:glm-5.3-flash',
-  'cn:hy4flash-free',
-  'cn:hy3',
-  'cn:mimo-v2.6-pro',
-  'cn:space-bunny',
-  'cn:auto',
+  'deepseek-v4.1-flash',
+  'deepseek-v4-flash',
+  'kimi-k3.1-pro',
+  'glm-5.3',
+  'glm-5.3-flash',
+  'hy4flash-free',
+  'hy3',
+  'mimo-v2.6-pro',
+  'space-bunny',
+  'auto',
 ];
 
 let authenticated = true;
-let rules = {version:1,mode:'passthrough',prompt:'',replaceIdentity:false,identity:'',historyTurns:0,stripNames:false,blockedModels:[]};
+let rules = {version:1,mode:'passthrough',prompt:'',replaceIdentity:true,identity:'You are CodeBuddy Code.',historyTurns:0,stripNames:false,blockedModels:[]};
 let assets = {version:1,mode:'local',baseUrl:'',effectiveUrl:''};
-function previewEnrollment(node) {
-  return {...node, installerUrl:'https://demo.invalid/enroll.sh',
-    enrollCommand: `# WorkBuddy Mesh · 本地预览，不会安装或连接主机
-printf '%s\\n' 'Worker preview: ${node.wireGuardIp}'`};
+const enrollments = new Map();
+function previewEnrollment(node, rotate = false) {
+  const command = `# WorkBuddy Mesh · 本地预览，不会安装或连接主机
+${rotate ? `# ${node.wireGuardIp} · ${crypto.randomBytes(4).toString('hex')}\n` : ''}printf '%s\\n' 'Worker preview: ${node.wireGuardIp}'`;
+  enrollments.set(node.nodeId, command);
+  return {...node, installerUrl:'https://demo.invalid/enroll.sh', enrollCommand: command};
 }
 const csrfToken = 'mock-csrf-demo-token';
 
@@ -78,7 +80,7 @@ const nodes = [
     ssh: {user: 'root', port: 22, hostKeySha256: '', enabled: true, keyAvailable: false},
   },
   {
-    nodeId: 'arm-box-01',
+    nodeId: 'arm-box-01', managed:true,
     name: '备用 ARM 盒子',
     wireGuardIp: '10.77.61.5',
     isEnabled: true,
@@ -92,6 +94,16 @@ const nodes = [
   },
 ];
 
+for (const n of nodes) if (n.managed && n.state === 'pending') previewEnrollment(n);
+for (const [i,n] of nodes.slice(0,3).entries()) {
+  const hourly = Array.from({length:24},(_,j)=>i===2 && j>=22 ? 0 : j===6+i ? 85 : j===7+i ? 95 : 100);
+  Object.assign(n,{
+    machine:{os:['Debian 12','Linux','Armbian / Ubuntu 24.04'][i],kernel:'6.6.51',cpus:[4,2,4][i],memoryMiB:[8192,2048,512][i],mode:i===1?'docker':'binary'},
+    arch:i===2?'arm64':'amd64', protocol:1, targetVersion:'v1.0.0',version:i===1?'v0.9.1':'v1.0.0',
+    updateState:i===1?'available':'current',sla:{start:iso(-DAY),online:Math.round(hourly.reduce((a,b)=>a+b,0)*.6),samples:1440,hourly},
+  });
+}
+Object.assign(nodes[2], {state:'offline', lastSeenAt:iso(-2*HOUR)});
 const accounts = [
   {
     label: '演示主力号-01',
@@ -163,8 +175,8 @@ const accounts = [
     label: '宁波演示号-01',
     nodeId: 'ningbo-edge',
     isEnabled: true,
-    generatedAt: iso(-20000),
-    availability: 'ready',
+    generatedAt: iso(-2 * HOUR),
+    availability: 'offline',
     availableCredits: '5845.75',
     nextExpiry: iso(27 * DAY),
     account: {
@@ -173,8 +185,8 @@ const accounts = [
       state: 'ready',
       models: MODELS.slice(0, 9),
       capacity: 3,
-      inFlight: 1,
-      quotaObservedAt: iso(-45000),
+      inFlight: 0,
+      quotaObservedAt: iso(-2 * HOUR),
       packages: [
         {packageRef: 'pkg-demo-nb-1', remainingCredits: '5845.75', expiresAt: iso(27 * DAY)},
       ],
@@ -222,7 +234,34 @@ const accounts = [
   },
 ];
 
+// Credential lifetime is independent of credit package expiry.
+[18.7, 26, 18.7, 15.5, null, 19.1].forEach((days, index) => {
+  if (days != null) accounts[index].account.credentialExpiresAt = iso(days * DAY);
+});
+
+function demoFlow(weekly) {
+  const end = weekly ? Math.floor((now + 8 * HOUR) / DAY) * DAY - 8 * HOUR : Math.floor(now / HOUR) * HOUR;
+  const income = weekly ? [20800, 0, 21200, 21400, 21200, 21300, 800] :
+    Array.from({length: 24}, (_, i) => [2, 9, 14, 19].includes(i) ? 8500 + i * 140 : 0);
+  const expense = weekly ? [2700, 44200, 6000, 250, 300, 250, 236] :
+    income.map((_, i) => Math.round(1200 * (1 + Math.sin(i * 1.3))) + (i === 6 ? 8100 : 0));
+  const values = (a, b) => ({income: String(a / 100), expense: String(b / 100), net: String((a-b) / 100)});
+  const sum = xs => xs.reduce((s, n) => s+n, 0);
+  return {
+    points: income.map((n, i) => ({at: new Date(end + (i+1-income.length) * (weekly ? DAY : HOUR)).toISOString(), ...values(n, expense[i])})),
+    total: values(sum(income), sum(expense)),
+  };
+}
+
 let policy = {
+  advanced: {
+    accountLimit:5,limitAction:"warn",concurrency:3, softSeconds:600, backoffSeconds:7200, emptySeconds:0,
+    failures:3, breakSeconds:1800, breakMaxSeconds:21600, firstSeconds:120,
+    reasoningFallback:true, gzip:true, http2:false, forwardIp:false,
+    userAgent:'WorkBuddyMesh/0.2', clientName:'WorkBuddyMesh', clientVersion:'', cliVersion:'',
+    cleanupSeconds:300, creditFloor:0, idleWeight:0.5, idleMax:5, expiryHours:168,
+    exploreSeconds:1800, bodyMiB:4, aliases:{},prices:{},
+  },
   version: 3,
   strategy: 'earliest_expiry',
   stickySeconds: 900,
@@ -235,27 +274,27 @@ const apiKeys = [
     keyId: 'key-demo-01',
     name: 'CLIProxyAPI 生产对接（演示）',
     prefix: 'wbm_demo_cpa',
-    models: ['cn:deepseek-v4.1-flash', 'cn:kimi-k3.1-pro', 'cn:glm-5.3', 'cn:hy4flash-free'],
+    models: ['deepseek-v4.1-flash', 'kimi-k3.1-pro', 'glm-5.3', 'hy4flash-free'],
     isRevoked: false,
   },
   {
     keyId: 'key-demo-02',
     name: '本地开发调试',
     prefix: 'wbm_demo_dev',
-    models: ['cn:deepseek-v4.1-flash', 'cn:hy4flash-free'],
+    models: ['deepseek-v4.1-flash', 'hy4flash-free'],
     isRevoked: false,
   },
   {
     keyId: 'key-demo-03',
     name: '已废弃旧测试密钥',
     prefix: 'wbm_demo_old',
-    models: ['cn:hy3'],
+    models: ['hy3'],
     isRevoked: true,
   },
 ];
 
 const executions = [];
-const demoModels = ['cn:deepseek-v4.1-flash', 'cn:kimi-k3.1-pro', 'cn:glm-5.3', 'cn:hy4flash-free', 'cn:mimo-v2.6-pro'];
+const demoModels = ['deepseek-v4.1-flash', 'kimi-k3.1-pro', 'glm-5.3', 'hy4flash-free', 'mimo-v2.6-pro'];
 const demoTargets = [
   ['j4125-local', 'demo-cn-acct-01'],
   ['j4125-local', 'demo-cn-acct-02'],
@@ -264,13 +303,12 @@ const demoTargets = [
 ];
 
 for (let i = 0; i < 64; i++) {
-  const dayOffset = Math.floor(i / 5);
-  const createdMs = -(dayOffset * DAY + (i % 5) * 2.5 * HOUR + 15 * 60000);
+  const createdMs = i < 26 ? -i*0.73*HOUR : -(i-23)*7*HOUR;
   const [nodeId, accountRef] = demoTargets[i % demoTargets.length];
   const model = demoModels[i % demoModels.length];
   const isFail = i % 13 === 4;
   const isPending = !isFail && i < 3;
-  const isFree = model === 'cn:hy4flash-free';
+  const isFree = model === 'hy4flash-free';
   const inputTokens = isFail ? 0 : 1200 + ((i * 379) % 8400);
   const outputTokens = isFail ? 0 : 320 + ((i * 211) % 2400);
   const credits = isFail || isFree ? '0' : isPending ? null : ((inputTokens * 0.0004 + outputTokens * 0.0012).toFixed(2));
@@ -372,6 +410,20 @@ async function readJson(req) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
+function demoUsage(start,end){
+ const empty=()=>({requests:0,successful:0,failed:0,input:0,output:0,missing:0,cost:0,priced:0,credits:0,pending:0});
+ const out={today:empty(),week:empty(),period:empty(),buckets:{},models:{},keys:{},nodes:{},accounts:{},pairs:{}};
+ const cn=new Date(Date.now()+8*HOUR),today=cn.toISOString().slice(0,10),monday=new Date(cn.getTime()-((cn.getUTCDay()+6)%7)*DAY).toISOString().slice(0,10);
+ for(const e of executions){
+  const dt=new Date(Date.parse(e.createdAt)+8*HOUR).toISOString(),date=dt.slice(0,10),v=e.receipt.usage;
+  const inc=r=>{r.requests++;r[e.receipt.outcome==='failed'?'failed':'successful']++;r.input+=v.inputTokens;r.output+=v.outputTokens;if(e.settlement==='pending')r.pending++;else r.credits+=Number(v.credits);if(e.model.startsWith('deepseek')){r.cost+=(2*v.inputTokens+8*v.outputTokens)/1e6;r.priced++}};
+  if(date===today)inc(out.today);if(date>=monday)inc(out.week);if(date<start || date>end)continue;
+  inc(out.period);const bucket=start===end?dt.slice(11,13)+':00':date;
+  const group=(rows,key,name,detail='')=>inc(rows[key]??={...empty(),name,detail});
+  group(out.buckets,bucket,bucket);group(out.models,e.model,e.model);group(out.keys,e.keyId,e.keyName,e.keyId);group(out.nodes,e.nodeId,e.nodeId);
+  group(out.accounts,date+e.accountRef,e.accountRef,date);group(out.pairs,e.accountRef+e.model,e.accountRef,e.model);
+ }return out;
+}
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url || '/', `http://${HOST}:${PORT}`);
@@ -395,6 +447,10 @@ const server = http.createServer(async (req, res) => {
       return send(res, 401, {errorCode: 'unauthenticated', message: '请先登录'});
     }
 
+    if(path==='/api/v1/usage')return send(res,200,demoUsage(url.searchParams.get('start'),url.searchParams.get('end')));
+    if(path==='/api/v1/settings/passkey')return send(res,200,{enabled:false,available:false});
+    if(path==='/api/v1/settings/totp')return send(res,200,{enabled:false,demo:true});
+    if(path==='/api/v1/account-capacity')return send(res,200,{limit:policy.advanced.accountLimit,action:policy.advanced.limitAction,counts:Object.fromEntries(nodes.map(n=>[n.nodeId,accounts.filter(a=>a.nodeId===n.nodeId).length])),pending:{}});
     if (path === '/api/v1/settings/requests') {
       if (method === 'PUT') rules = {...await readJson(req), version:rules.version+1};
       return send(res,200,rules);
@@ -414,7 +470,7 @@ const server = http.createServer(async (req, res) => {
         cost: String(i*7+29), unknown: 0,
       }));
       const {model,nodeId,accountRef}=executions[4];
-      return send(res,200,{points,limits:[{model,nodeId,accountRef,until:new Date(Date.now()+60000).toISOString()}]});
+      return send(res,200,{points,flow:demoFlow(weekly),limits:[{model,nodeId,accountRef,until:new Date(Date.now()+60000).toISOString()}]});
     }
     if (path === '/api/v1/models/refresh' || path === '/api/v1/models/catalog') {
       return send(res,200,{models:MODELS,source:'demo',updatedAt:null,cached:false,attempts:0,partial:false,stopped:false});
@@ -455,8 +511,25 @@ const server = http.createServer(async (req, res) => {
       const node = nodes.find((n) => n.nodeId === nodeId);
       if (!node) return send(res, 404, {errorCode: 'not_found', message: '节点不存在'});
 
-      if (sub === '/reissue' && method === 'POST') return send(res,200,previewEnrollment(node));
+      if (sub === '/check' && method === 'POST') {
+        if (node.state === 'offline') return send(res,502,{errorCode:'unreachable',message:'无法连接 Worker，请检查 WireGuard、证书及 Worker 服务。'});
+        return send(res,200,{node,latencyMs:nodeId==='j4125-local'?3:36});
+      }
+      if (sub === '/upgrade' && method === 'POST') {
+        Object.assign(node,{version:node.targetVersion,updateState:'current'});
+        return send(res,200,{version:node.version});
+      }
+      if ((sub === '/enrollment' || sub === '/reissue') && method === 'POST') {
+        if (!node.managed || node.state !== 'pending') return send(res,409,{message:'节点不在待接入状态'});
+        if (sub === '/enrollment') {
+          const enrollCommand = enrollments.get(nodeId);
+          return enrollCommand ? send(res,200,{enrollCommand}) : send(res,204);
+        }
+        if ((await readJson(req)).replaceWireGuard !== true) return send(res,400,{message:'请确认作废旧配置'});
+        return send(res,200,previewEnrollment(node,true));
+      }
       if (sub === '/pair' && method === 'POST') {
+        enrollments.delete(nodeId);
         Object.assign(node, {certificateSha256:'demo',state:'online',version:'dev',lastSeenAt:iso(0)});
         return send(res,200,node);
       }
@@ -467,6 +540,7 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, node);
       }
       if (!sub && method === 'DELETE') {
+        enrollments.delete(nodeId);
         const idx = nodes.indexOf(node);
         if (idx >= 0) nodes.splice(idx, 1);
         return send(res, 204);
@@ -517,6 +591,10 @@ const server = http.createServer(async (req, res) => {
       if (method === 'GET') {
         const task = authTasks.get(id);
         if (!task) return send(res, 404, {errorCode: 'not_found', message: '任务不存在'});
+        if (Date.now() >= Date.parse(task.expiresAt)) {
+          task.status = 'expired';
+          delete task.verificationUri;
+        }
         task.polls++;
         return send(res, 200, {
           authorizationId: task.authorizationId,
@@ -544,11 +622,6 @@ const server = http.createServer(async (req, res) => {
         row.label = String(body.label ?? '');
         return send(res, 204);
       }
-      if (sub === '/reissue' && method === 'POST') return send(res,200,previewEnrollment(node));
-      if (sub === '/pair' && method === 'POST') {
-        Object.assign(node, {certificateSha256:'demo',state:'online',version:'dev',lastSeenAt:iso(0)});
-        return send(res,200,node);
-      }
       if (!sub && method === 'PATCH') {
         const body = await readJson(req);
         row.isEnabled = !!body.isEnabled;
@@ -565,7 +638,8 @@ const server = http.createServer(async (req, res) => {
       if (method === 'GET') return send(res, 200, policy);
       if (method === 'PUT') {
         const body = await readJson(req);
-        policy = {...body, version: policy.version + 1};
+        if (body.version !== policy.version) return send(res,409,{error:{code:'conflict',message:'策略已更改'}});
+        policy = {...policy,...body, version: policy.version + 1};
         auditEvents.unshift({time: new Date().toISOString(), action: 'policy.update', nodeId: '', result: 'success'});
         return send(res, 200, policy);
       }

@@ -160,7 +160,7 @@ func (r ExecutionReceipt) Validate() error {
 	}
 }
 func (u Usage) Validate() error {
-	return valid((u.InputTokens == nil || *u.InputTokens >= 0) && (u.OutputTokens == nil || *u.OutputTokens >= 0) && (u.Credits == nil || ValidCredits(*u.Credits)))
+	return valid((u.CachedTokens == nil || *u.CachedTokens >= 0 && (u.InputTokens == nil || *u.CachedTokens <= *u.InputTokens)) && (u.InputTokens == nil || *u.InputTokens >= 0) && (u.OutputTokens == nil || *u.OutputTokens >= 0) && (u.Credits == nil || ValidCredits(*u.Credits)))
 }
 func (w WorkerError) Validate() error {
 	return valid(tagPattern.MatchString(w.ErrorCode) && validPhase(w.Phase) && utf8.RuneCountInString(w.Message) <= 256 && w.RetryAfterSeconds >= 0)

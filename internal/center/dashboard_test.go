@@ -53,7 +53,7 @@ func TestLogReportingAndLimits(t *testing.T) {
 	}
 	q.Del("from")
 	q.Del("to")
-	q.Set("model", special)
+	q.Set("model", strings.TrimPrefix(special, "cn:"))
 	q.Set("settlement", "confirmed")
 	w = httptest.NewRecorder()
 	s.executions(w, httptest.NewRequest("GET", "/?"+q.Encode(), nil))
@@ -205,7 +205,7 @@ func TestManagedEnrollmentLifecycle(t *testing.T) {
 	}
 	list := b.call("GET", "/nodes", "", 200, nil).Body.String()
 	if strings.Contains(list, "PrivateKey") || strings.Contains(list, "enrollCommand") {
-		t.Fatal("private configuration persisted")
+		t.Fatal("node list leaked private configuration")
 	}
 	post := `{"replaceWireGuard":true}`
 	stale := b
@@ -216,10 +216,26 @@ func TestManagedEnrollmentLifecycle(t *testing.T) {
 	b.csrf = ss.CSRF
 	badCSRF := b
 	badCSRF.csrf = stale.csrf
-	for path, body := range map[string]string{"/nodes/test/pair": `{}`, "/nodes/test/reissue": post} {
+	for path, body := range map[string]string{"/nodes/test/enrollment": `{}`, "/nodes/test/pair": `{}`, "/nodes/test/reissue": post} {
 		stale.call("POST", path, body, 401, nil)
 		badCSRF.call("POST", path, body, 403, nil)
 	}
+	readOriginal := func(expected string) {
+		t.Helper()
+		var saved enrollment
+		b.call("POST", "/nodes/test/enrollment", `{}`, 200, &saved)
+		if saved.EnrollCommand != expected || saved.WGConfig != "" || saved.Bootstrap != "" {
+			t.Fatal("unexpected restored install command")
+		}
+	}
+	readOriginal(out.EnrollCommand)
+	var sealed []byte
+	if err := db.QueryRow(`SELECT sealed FROM pending_install WHERE node='test'`).Scan(&sealed); err != nil || strings.Contains(string(sealed), "PrivateKey") {
+		t.Fatal("expected encrypted pending command")
+	}
+	runSQL(t, s, `UPDATE pending_install SET sealed=X'01' WHERE node='test'`)
+	b.call("POST", "/nodes/test/enrollment", `{}`, 409, nil)
+	runSQL(t, s, `UPDATE pending_install SET sealed=? WHERE node='test'`, sealed)
 	b.call("POST", "/nodes/test/reissue", `{}`, 400, nil)
 	var failed struct{ ErrorCode string }
 	b.call("POST", "/nodes/test/pair", `{}`, 409, &failed)
@@ -239,14 +255,21 @@ func TestManagedEnrollmentLifecycle(t *testing.T) {
 	if peerKey() != old {
 		t.Fatal("failed replacement changed peer")
 	}
+	readOriginal(out.EnrollCommand)
 	var next enrollment
 	b.call("POST", "/nodes/test/reissue", post, 200, &next)
 	if next.WireGuardIP != out.WireGuardIP || next.WGConfig == out.WGConfig || next.EnrollCommand == "" || peerKey() == old {
 		t.Fatal("incorrect pending peer rotation")
 	}
+	readOriginal(next.EnrollCommand)
 	b.call("PATCH", "/nodes/test", `{"isEnabled":false}`, 200, nil)
+	b.call("POST", "/nodes/test/enrollment", `{}`, 409, nil)
 	b.call("POST", "/nodes/test/reissue", post, 409, nil)
 	b.call("DELETE", "/nodes/test", "", 204, nil)
+	var remaining int
+	if err := db.QueryRow(`SELECT count(*) FROM pending_install`).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatal("deleted node retained enrollment")
+	}
 	for _, want := range []string{"scope", "preview", "add", "verify", "scope", "remove", "add", "add", "scope", "remove", "add", "scope", "remove"} {
 		select {
 		case a := <-actions:
@@ -276,20 +299,20 @@ cat <<'NESTED'
 MESH_ENROLL
 '$HOME' $(echo literal)
 NESTED
-read answer
-printf 'choice:%s' "$answer"`
-	cmd := strings.Replace(enrollmentCommand(script), "</dev/tty", "<choice", 1)
+if read answer; then exit 1; fi
+printf 'choice:%s' "$1"`
+	cmd := strings.Replace(enrollmentCommand(script, "1"), "</dev/tty", "<choice", 1)
 	for _, uid := range []string{"0", "1000"} {
 		prefix := `id(){ echo ` + uid + `; }; sudo(){ "$@"; }; echo 2 >choice; `
 		dir := t.TempDir()
 		run := exec.Command(shell, "-c", prefix+cmd)
 		run.Dir = dir
-		got, err := run.CombinedOutput()
-		if err != nil || string(got) != "MESH_ENROLL\n'$HOME' $(echo literal)\nchoice:2" {
+		got, err := run.Output()
+		if err != nil || string(got) != "MESH_ENROLL\n'$HOME' $(echo literal)\nchoice:docker" {
 			t.Fatalf("installer tty failed: %v %s", err, got)
 		}
 	}
-	for _, bad := range []string{strings.Replace(cmd, "read answer", "echo ran >marker", 1), cmd[:strings.Index(cmd, "read answer")]} {
+	for _, bad := range []string{strings.Replace(cmd, "if read answer; then exit 1; fi", "echo ran >marker", 1), cmd[:strings.Index(cmd, "read answer")]} {
 		run := exec.Command(shell, "-c", `id(){ echo 0; }; echo 2 >choice; `+bad)
 		run.Dir = t.TempDir()
 		if got, err := run.Output(); err == nil || len(got) != 0 {
@@ -363,7 +386,11 @@ func TestEnrollmentTools(t *testing.T) {
 	}{
 		{"opencloudos", "dnf", "ip curl", "install -y wireguard-tools\n", ""},
 		{"partial", "yum", "wg-quick", "install -y wireguard-tools iproute curl\n", ""},
+		{"armbian-minimal", "apt-get", "", "update\ninstall -y --no-install-recommends wireguard-tools iproute2 curl ca-certificates util-linux tar gzip jq\n", ""},
+		{"armbian-ready", "apt-get", "wg wg-quick ip curl flock tar gzip python3", "", ""},
 		{"debian", "apt-get", "wg wg-quick", "update\ninstall -y iproute2 curl\n", ""},
+		{"apt-lock", "apt-get", "wg wg-quick", "update\nupdate\ninstall -y iproute2 curl\ninstall -y iproute2 curl\n", ""},
+		{"apt-error", "apt-get", "wg wg-quick", "update\n", "更新软件源失败"},
 		{"ready", "", "wg wg-quick ip curl", "", ""},
 		{"unsupported", "", "ip curl", "", "未找到"},
 		{"repo-error", "dnf", "ip curl", "install -y wireguard-tools\n", "安装 wireguard-tools 失败"},
@@ -379,10 +406,17 @@ func TestEnrollmentTools(t *testing.T) {
 			if tc.manager != "" {
 				mock := `#!/bin/sh
 printf '%s\n' "$*" >>calls
+if [ "$scenario" = apt-lock ] && [ ! -f "$1.locked" ]; then
+  : >"$1.locked"
+  echo 'E: Could not get lock /var/lib/apt/lists/lock' >&2
+  exit 100
+fi
+if [ "$scenario" = apt-error ]; then echo 'E: repository error' >&2; exit 100; fi
 [ "$1" = install ] || exit 0
 case "$scenario" in repo-error) exit 1;; incomplete) exit 0;; esac
-for tool in wg wg-quick ip curl; do printf '#!/bin/sh\nexit 0\n' >"$tool"; done
-"$chmod" +x wg wg-quick ip curl
+if [ "$scenario" = armbian-minimal ]; then printf 'test' >bundle; fi
+for tool in wg wg-quick ip curl flock tar gzip jq; do printf '#!/bin/sh\nexit 0\n' >"$tool"; done
+"$chmod" +x wg wg-quick ip curl flock tar gzip jq
 `
 				if err := os.WriteFile(filepath.Join(dir, tc.manager), []byte(mock), 0755); err != nil {
 					t.Fatal(err)
@@ -393,6 +427,11 @@ umask 077
 fail(){ echo "$1" >&2; exit 1; }
 export chmod="$(command -v chmod)" scenario="$1"
 PATH="$PWD"
+armbian=0
+ca_bundle=bundle
+case "$scenario" in armbian-*) armbian=1;; esac
+if [ "$scenario" = armbian-ready ]; then printf 'test' >bundle; fi
+sleep(){ [ "$1" = 5 ]; }
 ensure_tools()`+fn+`
 ensure_tools
 ensure_tools

@@ -78,8 +78,11 @@ func TestHeartbeatAndHealthRequirePinBothWays(t *testing.T) {
 		if r.Method != "POST" || r.URL.Path != "/internal/v1/heartbeats" {
 			t.Errorf("unexpected target %s %s", r.Method, r.URL.Path)
 		}
+		if r.Header.Get("X-Mesh-Machine") == "" {
+			t.Error("missing machine metadata")
+		}
 		var msg health
-		if err := json.NewDecoder(r.Body).Decode(&msg); err != nil || msg.NodeID != "node-a" || msg.Version != "v1.2.3" || msg.Arch != runtime.GOARCH || msg.UptimeSeconds < 0 {
+		if err := json.NewDecoder(r.Body).Decode(&msg); err != nil || msg.NodeID != "node-a" || msg.Version != "v1.2.3" || msg.Arch != workerArch || msg.UptimeSeconds < 0 {
 			t.Errorf("bad heartbeat %+v %v", msg, err)
 		}
 		w.WriteHeader(http.StatusNoContent)

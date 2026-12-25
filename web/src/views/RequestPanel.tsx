@@ -1,6 +1,10 @@
+import {RotateCcw,Save} from 'lucide-react';
+import {Choice} from '@/components/Choice';
 import {useState} from 'react';
 import {ApiError, center, type RequestPolicy} from '@/api/center';
 import {Notice, pushToast, useAction, useResource} from '@/components/shared';
+
+const defaultIdentity = 'You are CodeBuddy Code.';
 
 function formData(value: RequestPolicy) {
   return {...value, blockedModels: value.blockedModels.join(', ')};
@@ -27,7 +31,7 @@ export function RequestPanel() {
   const identity = draft.mode !== 'replace' && draft.replaceIdentity;
 
   return (
-    <form className="box request-panel" onSubmit={(e) => {
+    <form className="cfg-group request-panel" onSubmit={(e) => {
       e.preventDefault();
       if (locked || !dirty) return;
       void a.run(async () => {
@@ -45,22 +49,23 @@ export function RequestPanel() {
         }
       });
     }}>
-      <header>
-        <h3>模型与提示词<span className="hint">适用于所有密钥的 Chat Completions 和 Responses 请求</span></h3>
-        <span className="grow" />
-        <span className="note">{dirty ? '有未保存的更改' : '保存后即时生效'}</span>
+      <header><div><h3>系统提示词</h3><p>适用于所有密钥的 Chat Completions 和 Responses 请求。</p></div>
+        {dirty && <button type="button" disabled={locked} onClick={() => {set(formData(saved)); a.clear();}}><RotateCcw size={14}/>撤销</button>}
+        <button className={dirty?'primary':''} aria-label="保存请求配置" disabled={locked || !dirty || size > 16384 || (custom && !draft.prompt.trim()) || (identity && !draft.identity.trim())}>
+          <Save size={14}/>保存
+        </button>
       </header>
-      <div className="pad">
+      <div className="cfg-request">
         <fieldset disabled={locked} style={{border: 'none', minWidth: 0}}>
-          <div className="grid2">
+          <div className="cfg-request-rows">
             <label className="fld">
               <span className="lb">系统提示词模式</span>
-              <select aria-label="系统提示词模式" value={draft.mode}
-                onChange={(e) => set({...draft, mode: e.target.value as RequestPolicy['mode']})}>
+              <Choice aria-label="系统提示词模式" value={draft.mode}
+                onValueChange={selectedValue => set({...draft, mode: selectedValue as RequestPolicy['mode']})}>
                 <option value="passthrough">透传 · 保留客户端提示词</option>
                 <option value="append">追加 · 在开头的指令之后补充</option>
                 <option value="replace">替换 · 使用中控提示词</option>
-              </select>
+              </Choice>
               <span className="hint">替换仅覆盖 system 和 instructions，保留 developer 指令。</span>
             </label>
             <label className="fld">
@@ -94,17 +99,24 @@ export function RequestPanel() {
               <span className="hint">导入只更新草稿。保存后提示词存入中控，并随请求发往上游。</span>
             </label>
           </>}
-          {draft.mode !== 'replace' && <label className="switch">
+          {draft.mode !== 'replace' && <label className="cfg-row switch">
             <span className="lb">替换第一条系统消息的身份首句</span>
-            <input type="checkbox" checked={draft.replaceIdentity} onChange={(e) => set({...draft, replaceIdentity: e.target.checked})} />
+            <input type="checkbox" checked={draft.replaceIdentity} onChange={(e) => {
+              const enabled = e.target.checked;
+              set({
+                ...draft,
+                replaceIdentity: enabled,
+                identity: enabled && !draft.identity.trim() ? defaultIdentity : draft.identity,
+              });
+            }} />
           </label>}
           {identity && <label className="fld">
             <span className="lb">新身份首句</span>
-            <input aria-label="新身份首句" required value={draft.identity} placeholder="例如：你是团队的代码助手。"
+            <input aria-label="新身份首句" required value={draft.identity} placeholder={defaultIdentity}
               onChange={(e) => set({...draft, identity: e.target.value})} />
             <span className="hint">仅匹配以 You are 开头的首句，其余内容保留。</span>
           </label>}
-          <label className="switch">
+          <label className="cfg-row switch">
             <span className="lb">出站消息脱敏<span className="hint">移除对话消息的 name 字段，保留工具名和调用 ID。客户端请求头始终隔离。</span></span>
             <input aria-label="出站消息脱敏" type="checkbox" checked={draft.stripNames}
               onChange={(e) => set({...draft, stripNames: e.target.checked})} />
@@ -122,13 +134,6 @@ export function RequestPanel() {
           其他会话已更改配置。重新读取将丢弃当前草稿。
           <button type="button" className="xs" onClick={() => load.refresh()} disabled={load.loading}>读取最新请求配置</button>
         </div>}
-      </div>
-      <div className="savebar">
-        <span className="grow" />
-        <button type="button" disabled={locked || !dirty} onClick={() => {set(formData(saved)); a.clear();}}>放弃修改</button>
-        <button className="primary" disabled={locked || !dirty || size > 16384 || (custom && !draft.prompt.trim()) || (identity && !draft.identity.trim())}>
-          保存请求配置
-        </button>
       </div>
     </form>
   );

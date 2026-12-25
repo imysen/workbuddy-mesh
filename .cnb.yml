@@ -95,7 +95,7 @@ main:
             fi
             if [ "$BUILD_WORKER" = 1 ]; then
               docker buildx build \
-                --platform linux/amd64,linux/arm64 \
+                --platform linux/amd64,linux/arm64,linux/arm/v7 \
                 --file .cnb-stage/docker/worker/Dockerfile \
                 --tag "${WORKER_REPO}:${WORKER_VERSION}" \
                 --metadata-file .cnb-stage/worker-meta.json \

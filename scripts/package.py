@@ -16,10 +16,13 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 GO = os.environ.get('MESH_GO', 'go')
+LEGACY_ARCHES = ('amd64', 'arm64')
+WORKER_ARCHES = (*LEGACY_ARCHES, 'armv7')
 
 
 def linux_env(arch):
-    return {**os.environ, 'GOOS': 'linux', 'GOARCH': arch, 'CGO_ENABLED': '0', 'GOFLAGS': '', 'GOWORK': 'off'}
+    target = {'GOARCH': 'arm', 'GOARM': '7'} if arch == 'armv7' else {'GOARCH': arch}
+    return {**os.environ, 'GOOS': 'linux', **target, 'CGO_ENABLED': '0', 'GOFLAGS': '', 'GOWORK': 'off'}
 
 
 def license_files(directory, key):
@@ -104,7 +107,7 @@ def package_workers(out, version):
     manifest = {'version': version, 'script': digest(script)}
     with tempfile.TemporaryDirectory() as tmp:
         binary = Path(tmp) / 'mesh-worker'
-        for arch in ('amd64', 'arm64'):
+        for arch in WORKER_ARCHES:
             build('worker', arch, binary, version)
             file = bucket / f'mesh-worker-linux-{arch}.tar.gz'
             archive(file, [('mesh-worker', binary.read_bytes(), 0o755),
@@ -157,10 +160,10 @@ def read_manifest(path):
         data = json.loads(raw)
     except (OSError, ValueError) as exc:
         raise SystemExit(f'Cannot read Worker release manifest {path}: {exc}') from exc
-    if (not isinstance(data, dict) or set(data) != {'version', 'script', 'amd64', 'arm64'}
+    if (not isinstance(data, dict) or set(data) not in ({'version', 'script', *LEGACY_ARCHES}, {'version', 'script', *WORKER_ARCHES})
             or not re.fullmatch(r'v[0-9][a-zA-Z0-9.+_-]{0,60}', str(data['version']))
             or not all(isinstance(data[k], str) and re.fullmatch('[0-9a-f]{64}', data[k])
-                       for k in ('script', 'amd64', 'arm64'))):
+                       for k in data if k != 'version')):
         raise SystemExit(f'Invalid Worker release manifest: {path}')
     return raw
 

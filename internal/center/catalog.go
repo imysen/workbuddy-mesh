@@ -6,9 +6,23 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 	p "workbuddymesh/internal/protocol"
 )
+
+func rawIDs(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	seen := map[string]bool{}
+	for _, id := range ids {
+		m := strings.TrimPrefix(id, "cn:")
+		if m != "" && !seen[m] {
+			out = append(out, m)
+			seen[m] = true
+		}
+	}
+	return out
+}
 
 type catalogView struct {
 	Models    []string   `json:"models"`
@@ -31,7 +45,7 @@ func (s *server) refreshModels(w http.ResponseWriter, r *http.Request) {
 		report(w, err)
 		return
 	}
-	out.Models = rules.visible(out.Models)
+	out.Models = rules.visible(rawIDs(out.Models))
 	respond(w, 200, out)
 }
 
@@ -66,7 +80,7 @@ func (s *server) catalog(ctx context.Context, force bool, probe modelProbe) (cat
 	candidates := []accountView{}
 	for _, a := range rows {
 		expiry := a.Account.CredentialExpiresAt
-		if (a.Availability == "ready" || a.Availability == "unknown_quota") && expiry != nil && expiry.After(now.Add(45*time.Second)) {
+		if (a.Availability == "ready" || a.Availability == "unknown_quota") && a.busy == 0 && expiry != nil && expiry.After(now.Add(45*time.Second)) {
 			candidates = append(candidates, a)
 		}
 	}

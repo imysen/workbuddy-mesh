@@ -63,6 +63,7 @@ export interface AccountRow {
     ownerEpoch: number;
     state: AccountState;
     reviewAt?: string;
+    credentialExpiresAt?: string;
     modelLimits?: Record<string, string>;
     models: string[];
     capacity: number;
@@ -83,7 +84,20 @@ export type Authorization = {
   | {status: 'denied' | 'expired' | 'failed'}
 );
 
+export interface Rate {hit:number; miss:number; output:number}
+export interface Price {peak:Rate; offPeak:Rate}
+export interface Advanced {
+  accountLimit?:number; limitAction?:'block'|'warn';
+  concurrency:number; softSeconds:number; backoffSeconds:number; emptySeconds:number;
+  failures:number; breakSeconds:number; breakMaxSeconds:number; firstSeconds:number;
+  reasoningFallback:boolean; gzip:boolean; http2:boolean; forwardIp:boolean;
+  userAgent:string; clientName:string; clientVersion:string; cliVersion:string;
+  cleanupSeconds:number; creditFloor:number; idleWeight:number; idleMax:number;
+  expiryHours:number; exploreSeconds:number; bodyMiB:number;
+  aliases:Record<string,string>; prices:Record<string,Price>;
+}
 export interface Policy {
+  advanced?:Advanced;
   version: number;
   strategy: 'earliest_expiry' | 'least_busy';
   stickySeconds: number;
@@ -115,7 +129,7 @@ export interface Receipt extends Assignment {
   finishedAt: string;
   errorCode: string | null;
   retryAfterSeconds?: number;
-  usage: {inputTokens: number | null; outputTokens: number | null; credits: Credits} | null;
+  usage: {cachedTokens?:number; inputTokens: number | null; outputTokens: number | null; credits: Credits} | null;
 }
 
 export interface Evidence {
@@ -129,11 +143,22 @@ export interface TrendPoint {
   cost: Credits;
   unknown: number;
 }
+export interface FlowAmounts {
+  income: Credits;
+  expense: string;
+  net: Credits;
+}
+export interface CreditFlow {
+  total: FlowAmounts;
+  points: (FlowAmounts & {at: string})[];
+}
 export interface Trend {
+  flow?: CreditFlow;
   points: TrendPoint[];
   limits: {model: string; nodeId: string; accountRef: string; until: string}[];
 }
 export interface Execution extends Assignment {
+  estimatedCny?:number;
   keyId?: string;
   keyPrefix?: string;
   keyName?: string;

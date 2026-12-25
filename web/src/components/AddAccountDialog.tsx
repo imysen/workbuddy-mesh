@@ -1,8 +1,9 @@
+import {Choice} from '@/components/Choice';
 import {useEffect, useRef, useState} from 'react';
 import QRCode from 'qrcode';
 import {center, ApiError, errorText, type MeshNode} from '@/api/center';
 import type {Authorization} from '@/api/contracts';
-import {Sheet, Notice, useResource, pushToast} from './shared';
+import {CopyText, Sheet, Notice, useResource, pushToast} from './shared';
 
 interface Props {
   close: () => void;
@@ -47,19 +48,22 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
   const [chosen, select] = useState(initialNode || '');
   const nodeId = chosen || (online.length === 1 ? online[0]!.nodeId : '');
   const selected = list.find((n) => n.nodeId === nodeId);
-  const [qr, setQR] = useState('');
+  const capacity = useResource(center.capacity, 0);
+  const caps = capacity.data;
+  const used = caps?.counts[nodeId];
+  const reserved = caps?.pending[nodeId] ?? 0;
+  const full = !!(!accountRef && caps?.limit && used != null && used + reserved >= caps.limit);
+  const blocked = full && caps?.action === 'block';
+  const [qr, setQR] = useState<{image: string; url: string}>();
   const [pending, startWait] = useState(false);
   const [error, fail] = useState('');
-  const [remaining, count] = useState(0);
   const [phase, show] = useState<Authorization['status']>();
   const current = useRef<Authorization | undefined>(undefined);
   const gen = useRef(0);
-  const ticker = useRef(0);
   const next = useRef(0);
 
   function clear() {
     gen.current++;
-    clearInterval(ticker.current);
     clearTimeout(next.current);
     const old = current.current;
     current.current = undefined;
@@ -74,10 +78,10 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
   );
 
   async function start() {
-    if (pending || selected?.state !== 'online') return;
+    if (blocked || pending || selected?.state !== 'online') return;
     const old = clear();
     const revision = gen.current;
-    setQR('');
+    setQR(undefined);
     fail('');
     show(undefined);
     startWait(true);
@@ -87,7 +91,7 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
       if (!valid()) return;
       const task = clear();
       if (state === 'failed' || state === 'expired') void discard(task);
-      setQR('');
+      setQR(undefined);
       show(state);
       startWait(false);
       fail(message);
@@ -97,14 +101,6 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
       }
     }
 
-    function tick() {
-      const task = current.current;
-      if (!valid() || task?.status !== 'pending') return;
-      const ttl = Math.ceil((Date.parse(task.expiresAt) - Date.now()) / 1000);
-      if (!(ttl > 0)) finish('expired');
-      else count(ttl);
-    }
-
     async function poll() {
       const task = current.current;
       if (!valid() || !task) return;
@@ -112,7 +108,8 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
         await accept(await center.progress(task.authorizationId));
       } catch (e) {
         if (!valid()) return;
-        if (e instanceof ApiError && (e.status === 404 || e.status === 410)) return finish('expired');
+        if (e instanceof ApiError && e.status === 410) return finish('expired');
+        if (e instanceof ApiError && e.status === 404) return finish('failed', '扫码任务已失效，请刷新二维码。');
         if (e instanceof ApiError && e.status < 500 && e.status !== 429) {
           return finish('failed', errorText(e));
         }
@@ -135,12 +132,18 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
       current.current = value;
       fail('');
       if (value.status !== 'pending') {
-        return finish(value.status, value.errorCode ? '错误代码：' + value.errorCode : '');
+        if (value.status === 'expired') return finish('expired');
+        const reason: Record<string, string> = {
+          licenseExpired: '账号许可证已过期，请检查授权。',
+          trialExpired: '账号试用期已结束。',
+          scanInactive: '扫码任务长时间未查询，请刷新二维码。',
+          staleOwner: '节点会话已变更，请刷新二维码。',
+        };
+        const code = value.errorCode;
+        return finish(value.status, code ? (reason[code] ?? '错误代码：' + code) : '');
       }
-      tick();
-      if (!valid()) return;
       if (previous?.status !== 'pending' || previous.verificationUri !== value.verificationUri) {
-        setQR('');
+        setQR(undefined);
         try {
           const safe = checkedURL(value.verificationUri);
           const image = await QRCode.toDataURL(safe, {
@@ -149,7 +152,7 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
             errorCorrectionLevel: 'M',
           });
           if (!valid()) return;
-          setQR(image);
+          setQR({image, url: safe});
         } catch {
           return finish('failed', '登录地址无效或二维码生成失败，请核对节点配置。');
         }
@@ -167,7 +170,6 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
         void discard(task);
         return;
       }
-      ticker.current = window.setInterval(tick, 1000);
       await accept(task);
     } catch (e) {
       finish('failed', errorText(e));
@@ -180,7 +182,7 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
   const available = selected?.state === 'online';
   const messages = {
     authorized: '授权完成',
-    pending: `等待扫码 · ${remaining} 秒`,
+    pending: '等待扫码',
     expired: '二维码已过期',
     denied: '授权被拒绝',
     failed: '授权失败',
@@ -213,34 +215,48 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
         ) : (
           <label className="fld" style={{marginBottom: 0}}>
             <span className="lb">归属节点</span>
-            <select
+            <Choice
               aria-label="归属节点"
               value={nodeId}
+              suffix={
+                selected && used != null
+                  ? `已配置 ${used}${caps?.limit ? ` / ${caps.limit}` : ''} 个`
+                  : undefined
+              }
               disabled={waiting || pending || ok || !online.length}
-              onChange={(e) => select(e.target.value)}
+              onValueChange={(selectedValue) => select(selectedValue)}
             >
-              {!nodeId && (
-                <option value="">{online.length ? '选择在线节点' : '暂无在线节点'}</option>
-              )}
+              {!nodeId && <option value="">{online.length ? '选择在线节点' : '暂无在线节点'}</option>}
               {list.map((n) => (
                 <option key={n.nodeId} value={n.nodeId} disabled={n.state !== 'online'}>
                   {n.name} · {n.wireGuardIp}
                   {n.state === 'online' ? '' : '（未就绪）'}
                 </option>
               ))}
-            </select>
+            </Choice>
           </label>
         )}
 
+        {full && !waiting && !ok && (
+          <div role="alert" className="cap-warning">
+            {reserved > 0 && `${reserved} 个待扫码，`}已达到设备账号上限。
+            {blocked ? '请选择其他节点。' : '当前仅警告，可继续添加。'}{' '}
+            <button type="button" className="xs" onClick={() => void capacity.refresh()}>
+              刷新名额
+            </button>
+          </div>
+        )}
         <div className="qr-stage">
           {pending ? (
             <span style={{color: '#545c6e', fontSize: 12.5}}>正在生成…</span>
           ) : ok ? (
             <span style={{color: '#0f9d63', fontSize: 15, fontWeight: 600}}>✓ 已授权</span>
+          ) : phase === 'expired' ? (
+            <span aria-hidden="true" style={{color: '#545c6e', fontSize: 13}}>请刷新二维码</span>
           ) : failed ? (
             <span style={{color: '#cf3b34', fontSize: 13, fontWeight: 600}}>! 授权未完成</span>
           ) : qr ? (
-            <img width={188} height={188} alt="WorkBuddy 登录二维码" src={qr} />
+            <img width={188} height={188} alt="WorkBuddy 登录二维码" src={qr.image} />
           ) : (
             <svg
               viewBox="0 0 24 24"
@@ -259,11 +275,7 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
           )}
         </div>
 
-        <div
-          className={ok ? 'state center ok' : 'state center'}
-          role="status"
-          style={{fontSize: 12.5}}
-        >
+        <div className={ok ? 'state center ok' : 'state center'} role="status" style={{fontSize: 12.5}}>
           {phase ? (
             messages[phase]
           ) : pending ? (
@@ -271,11 +283,7 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
           ) : !online.length || (accountRef && !available) ? (
             <span>
               请先让归属节点上线。{' '}
-              <a
-                href="#nodes"
-                style={{color: 'var(--accent)'}}
-                onClick={close}
-              >
+              <a href="#nodes" style={{color: 'var(--accent)'}} onClick={close}>
                 前往节点管理
               </a>
             </span>
@@ -284,14 +292,31 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
           )}
         </div>
 
-        <Notice error={error} />
+        {waiting && qr && (
+          <div className="qr-link">
+            <a
+              href={qr.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              referrerPolicy="no-referrer"
+              aria-label="打开原始登录链接"
+            >
+              {qr.url}
+            </a>
+            <CopyText label="复制链接" text={qr.url} />
+          </div>
+        )}
+        <Notice
+          error={error || capacity.error}
+          refresh={capacity.error ? () => void capacity.refresh() : undefined}
+        />
 
         <div className="acts" style={{justifyContent: 'flex-end'}}>
           <button type="button" onClick={close}>
             {ok ? '完成' : '关闭'}
           </button>
           {!ok && (
-            <button type="submit" className="primary" disabled={!available || pending}>
+            <button type="submit" className="primary" disabled={!available || pending || blocked}>
               {phase ? '刷新二维码' : '获取登录二维码'}
             </button>
           )}

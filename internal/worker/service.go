@@ -13,7 +13,9 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -36,8 +38,21 @@ type service struct {
 	engine  *engine
 }
 
+var workerArch = func() string {
+	if runtime.GOARCH == "arm" {
+		if info, ok := debug.ReadBuildInfo(); ok {
+			for _, setting := range info.Settings {
+				if setting.Key == "GOARM" && strings.Split(setting.Value, ",")[0] == "7" {
+					return "armv7"
+				}
+			}
+		}
+	}
+	return runtime.GOARCH
+}()
+
 func (s *service) status() health {
-	return health{NodeID: s.cfg.NodeID, Version: s.version, Arch: runtime.GOARCH, UptimeSeconds: int64(time.Since(s.start) / time.Second)}
+	return health{NodeID: s.cfg.NodeID, Version: s.version, Arch: workerArch, UptimeSeconds: int64(time.Since(s.start) / time.Second)}
 }
 
 func (s *service) handler() http.Handler {
@@ -67,6 +82,7 @@ func (s *service) heartbeat(ctx context.Context) error {
 	req.Header.Set("Content-Type", "application/json")
 	// Protocol 1 receivers reject unknown JSON fields; keep the heartbeat body stable.
 	req.Header.Set("X-Mesh-Protocol", strconv.Itoa(workerProtocol))
+	req.Header.Set("X-Mesh-Machine", machineHeader)
 	resp, err := s.client.Do(req)
 	if err != nil {
 		return err

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -44,19 +45,19 @@ func (s *server) infer(w http.ResponseWriter, r *http.Request) {
 		inferError(w, 503, "storage", "无法读取请求配置")
 		return
 	}
+	pol, err := readPolicy(s.db)
+	if err != nil {
+		inferError(w, 503, "storage", "无法读取策略")
+		return
+	}
 	if r.URL.Path == "/v1/models" {
-		pol, err := readPolicy(s.db)
-		if err != nil {
-			inferError(w, 503, "storage", "无法读取策略")
-			return
-		}
 		list, err := s.inventory(s.db, pol, time.Now(), "")
 		if err != nil {
 			inferError(w, 503, "storage", "无法读取模型目录")
 			return
 		}
 		data := []map[string]any{}
-		for _, m := range rules.visible(modelList(list, key.Models)) {
+		for _, m := range pol.Advanced.visible(modelList(list, key.Models), rules) {
 			data = append(data, map[string]any{"id": m, "object": "model", "created": 0, "owned_by": "workbuddy"})
 		}
 		respond(w, 200, map[string]any{"object": "list", "data": data})
@@ -69,7 +70,7 @@ func (s *server) infer(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	typ, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, p.MaxRequestBytes))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(pol.Advanced.BodyMB)<<20))
 	var large *http.MaxBytesError
 	if errors.As(err, &large) {
 		inferError(w, 413, "request_too_large", "请求正文超过限制")
@@ -88,16 +89,27 @@ func (s *server) infer(w http.ResponseWriter, r *http.Request) {
 		inferError(w, 400, "invalid_request", "模型请求无效或包含不支持的字段")
 		return
 	}
+	original := req.Model
+	req.Model = pol.Advanced.resolve(strings.TrimPrefix(original, "cn:"), key.Models)
 	if !slices.Contains(key.Models, req.Model) {
 		inferError(w, 403, "model_denied", "密钥未获授权使用此模型")
 		return
 	}
-	if rules.denies(req.Model) {
+	if rules.denies(original) || rules.denies(req.Model) {
 		inferError(w, 403, "model_blocked", "此模型已被中控禁用")
 		return
 	}
+	if req.Model != original {
+		var body promptFields
+		if p.Decode(raw, &body) != nil {
+			inferError(w, 400, "invalid_request", "请求无效")
+			return
+		}
+		body["model"] = []byte(jsonText(req.Model))
+		raw = []byte(jsonText(body))
+	}
 	raw, err = rules.apply(op, raw)
-	if errors.Is(err, p.ErrTooLarge) {
+	if errors.Is(err, p.ErrTooLarge) || len(raw) > pol.Advanced.BodyMB<<20 {
 		inferError(w, 413, "request_too_large", "应用系统提示词后请求过大")
 		return
 	}
@@ -106,11 +118,12 @@ func (s *server) infer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in := p.ExecutionRequest{RequestID: requestID, ExecutionID: "exec_" + token()[:22], Operation: op, Payload: raw}
-	n, err := s.reserve(r, key.ID, req.Model, &in)
+	reserve := func() (node, error) { return s.reserveVersion(r, key.ID, req.Model, &in, pol.Version, rules.Version) }
+	n, err := reserve()
 	var unavailable *problem
 	if errors.As(err, &unavailable) && unavailable.code == "unavailable" && s.checkBalance(r.Context(), req.Model) {
 		// No dispatch has taken place. Recheck the API key, ownership, lease and quota in a new transaction.
-		n, err = s.reserve(r, key.ID, req.Model, &in)
+		n, err = reserve()
 	}
 	if err != nil {
 		var e *problem
@@ -149,6 +162,9 @@ func (s *server) checkBalance(ctx context.Context, model string) bool {
 	return false
 }
 func (s *server) reserve(r *http.Request, keyID, model string, in *p.ExecutionRequest) (node, error) {
+	return s.reserveVersion(r, keyID, model, in, 0, 0)
+}
+func (s *server) reserveVersion(r *http.Request, keyID, model string, in *p.ExecutionRequest, version, rulesVersion int64) (node, error) {
 	var n node
 	err := s.write(r, func(tx *sql.Tx) error {
 		now := time.Now().UTC()
@@ -176,6 +192,15 @@ func (s *server) reserve(r *http.Request, keyID, model string, in *p.ExecutionRe
 		if err != nil {
 			return err
 		}
+		if version != 0 {
+			rules, err := readRequestPolicy(tx)
+			if err != nil {
+				return err
+			}
+			if pol.Version != version || rules.Version != rulesVersion {
+				return conflict("请求配置已变化，请重新提交")
+			}
+		}
 		var sticky, session string
 		if user := r.Header.Get("X-Session-ID"); user != "" && pol.Sticky > 0 {
 			session = hashText(keyID + "\x00" + model + "\x00" + user)
@@ -185,6 +210,9 @@ func (s *server) reserve(r *http.Request, keyID, model string, in *p.ExecutionRe
 		}
 		list, err := s.inventory(tx, pol, now, "")
 		if err != nil {
+			return err
+		}
+		if err = rankCandidates(tx, list, model, pol.Advanced, now); err != nil {
 			return err
 		}
 		a, busy := choose(list, model, sticky, pol.Strategy)
@@ -199,7 +227,18 @@ func (s *server) reserve(r *http.Request, keyID, model string, in *p.ExecutionRe
 		in.Epoch = a.epoch
 		in.AccountRef = a.Account.AccountRef
 		in.OwnerEpoch = a.Account.OwnerEpoch
-		in.Deadline = now.Add(5 * time.Minute)
+		in.Options = &pol.Advanced.ExecutionOptions
+		if in.Options.ForwardIP {
+			if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && net.ParseIP(host) != nil {
+				in.ClientIP = host
+			}
+		}
+		in.Deadline = now.Add(max(5*time.Minute, time.Duration(in.Options.FirstSeconds+120)*time.Second))
+		if rate, ok := pol.Advanced.rateAt(model, now); ok {
+			if _, err = tx.Exec(`INSERT INTO execution_prices VALUES(?,?,?,?)`, in.ExecutionID, rate.Hit, rate.Miss, rate.Output); err != nil {
+				return err
+			}
+		}
 		_, err = tx.Exec(`INSERT INTO executions(id,request,key_id,node,epoch,account,owner,model,created,deadline,state,sticky_hash,sticky_ttl) VALUES(?,?,?,?,?,?,?,?,?,?,'dispatched',?,?)`, in.ExecutionID, in.RequestID, keyID, n.ID, in.Epoch, in.AccountRef, in.OwnerEpoch, model, now.UnixMilli(), in.Deadline.UnixMilli(), session, pol.Sticky)
 		return err
 	})

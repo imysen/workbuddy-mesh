@@ -54,6 +54,9 @@ type localAccount struct {
 	CheckScope     string
 	Limited        map[string]time.Time
 	NeedsBalance   bool
+	Failures       int
+	Queues         int
+	Limits         map[string]int
 	// 只在当前进程有效。重启绝不借用旧租约。
 	lease      time.Time
 	inFlight   int
@@ -77,24 +80,26 @@ type privateState struct {
 	Tasks       map[string]*authorization
 }
 type engine struct {
-	publishMu   sync.Mutex
-	manualMu    sync.Mutex
-	mu          sync.Mutex // 只在内存及短事务期间持有，禁止带锁发网络请求。
-	svc         *service
-	db          *sql.DB
-	seal        cipher.AEAD
-	state       privateState
-	identityKey []byte // 仅通过已认证的 mTLS 会话领取，不落盘
-	lastClock   time.Time
-	bootID      string
-	session     bool
-	enabled     bool
-	sequence    int64
-	total       int
-	broken      bool
-	adapter     officialAdapter
-	updates     chan struct{}
-	receipts    chan struct{}
+	publishMu       sync.Mutex
+	manualMu        sync.Mutex
+	mu              sync.Mutex // 只在内存及短事务期间持有，禁止带锁发网络请求。
+	svc             *service
+	db              *sql.DB
+	seal            cipher.AEAD
+	state           privateState
+	identityKey     []byte // 仅通过已认证的 mTLS 会话领取，不落盘
+	lastClock       time.Time
+	bootID          string
+	session         bool
+	enabled         bool
+	sequence        int64
+	total           int
+	accountCapacity int
+	emptySeconds    *int
+	broken          bool
+	adapter         officialAdapter
+	updates         chan struct{}
+	receipts        chan struct{}
 }
 
 func newEngine(s *service, pair tls.Certificate) (*engine, error) {

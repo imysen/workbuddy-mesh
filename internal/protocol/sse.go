@@ -9,6 +9,33 @@ import (
 	"unicode/utf8"
 )
 
+// FirstChatFrame buffers through the first data event so that comment
+// heartbeats alone cannot disable the first-frame deadline.
+func FirstChatFrame(src io.Reader) (io.Reader, error) {
+	r := bufio.NewReader(src)
+	for {
+		frame, err := readEvent(r)
+		if err != nil {
+			return nil, err
+		}
+		frame = bytes.TrimPrefix(frame, []byte{0xef, 0xbb, 0xbf})
+		if _, _, err := parseEvent(ChatCompletions, frame); err != nil {
+			return nil, err
+		}
+		hasData := false
+		for line := range bytes.SplitSeq(bytes.ReplaceAll(frame, []byte("\r"), []byte("\n")), []byte("\n")) {
+			if v, ok := bytes.CutPrefix(line, []byte("data:")); ok && len(bytes.TrimSpace(v)) > 0 {
+				hasData = true
+				break
+			}
+		}
+		if !hasData {
+			continue
+		}
+		return io.MultiReader(bytes.NewReader(frame), r), nil
+	}
+}
+
 // RelaySSE 逐事件转发原始字节。emit 应同步写出并刷新；一旦失败立刻停止，不能补发。
 // 调用方负责给上游 HTTP 请求绑定 context，使阻塞中的读取也可以取消。
 // 仅收到本协议的完整终止事件才返回 nil 错误，失败仍返回已观测到的用量。

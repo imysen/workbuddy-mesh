@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"workbuddymesh/internal/protocol"
+
 	"golang.org/x/crypto/bcrypt"
 	_ "modernc.org/sqlite"
 )
@@ -16,12 +18,20 @@ import (
 const schema = `
 PRAGMA busy_timeout=5000;
 PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS admin_passkey(id INTEGER PRIMARY KEY CHECK(id=1), origin TEXT NOT NULL, handle BLOB NOT NULL, credential BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS admin_totp(id INTEGER PRIMARY KEY CHECK(id=1), secret BLOB NOT NULL, last_step INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS admin (id INTEGER PRIMARY KEY CHECK(id=1), hash BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS nodes (
  id TEXT PRIMARY KEY, name TEXT NOT NULL, ip TEXT UNIQUE NOT NULL, enabled BOOLEAN NOT NULL DEFAULT 1,
  pin TEXT UNIQUE, version TEXT NOT NULL DEFAULT '', arch TEXT NOT NULL DEFAULT '', seen INTEGER, uptime INTEGER NOT NULL DEFAULT 0,
  ssh_user TEXT NOT NULL DEFAULT 'root', ssh_port INTEGER NOT NULL DEFAULT 22, ssh_key TEXT NOT NULL DEFAULT '', ssh_enabled BOOLEAN NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS node_machine(node TEXT PRIMARY KEY, info TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS node_samples(minute INTEGER NOT NULL, node TEXT NOT NULL, online INTEGER NOT NULL, PRIMARY KEY(minute,node)) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS remove_node_metrics AFTER DELETE ON nodes BEGIN
+ DELETE FROM node_machine WHERE node=old.id;
+ DELETE FROM node_samples WHERE node=old.id;
+END;
 CREATE TABLE IF NOT EXISTS clock_alerts(node TEXT PRIMARY KEY, offset_ms INTEGER NOT NULL);
 CREATE TRIGGER IF NOT EXISTS remove_clock_alert AFTER DELETE ON nodes BEGIN DELETE FROM clock_alerts WHERE node=old.id; END;
 CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY, time INTEGER NOT NULL, action TEXT NOT NULL, node TEXT NOT NULL, result TEXT NOT NULL);
@@ -40,7 +50,16 @@ CREATE TABLE IF NOT EXISTS asset_settings (
  id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, mode TEXT NOT NULL, base_url TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS managed_peers(node TEXT PRIMARY KEY,ip TEXT UNIQUE NOT NULL,pub TEXT UNIQUE NOT NULL);
+CREATE TABLE IF NOT EXISTS pending_install(node TEXT PRIMARY KEY, sealed BLOB NOT NULL);
+CREATE TRIGGER IF NOT EXISTS forget_install_on_bind AFTER UPDATE OF pin ON nodes WHEN new.pin IS NOT NULL BEGIN
+ DELETE FROM pending_install WHERE node=new.id;
+END;
+CREATE TRIGGER IF NOT EXISTS forget_install_on_delete AFTER DELETE ON nodes BEGIN
+ DELETE FROM pending_install WHERE node=old.id;
+END;
 CREATE TABLE IF NOT EXISTS balance_history(at INTEGER PRIMARY KEY, balance TEXT, unknown INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS credit_changes(at INTEGER NOT NULL, income TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS credit_changes_time ON credit_changes(at);
 CREATE TABLE IF NOT EXISTS releases (
  version TEXT PRIMARY KEY,
  active INTEGER NOT NULL DEFAULT 0,
@@ -129,24 +148,26 @@ type sshOptions struct {
 	Enabled      bool   `json:"enabled"`
 }
 type node struct {
-	Managed       bool       `json:"managed"`
-	ID            string     `json:"nodeId"`
-	Name          string     `json:"name"`
-	IP            string     `json:"wireGuardIp"`
-	Enabled       bool       `json:"isEnabled"`
-	State         string     `json:"state"`
-	Pin           string     `json:"certificateSha256"`
-	Version       string     `json:"version"`
-	Protocol      int        `json:"protocol"`
-	VersionIssue  string     `json:"versionIssue,omitempty"`
-	TargetRelease string     `json:"targetRelease,omitempty"`
-	TargetVersion string     `json:"targetVersion,omitempty"`
-	UpdateState   string     `json:"updateState,omitempty"`
-	Arch          string     `json:"arch"`
-	Seen          *time.Time `json:"lastSeenAt"`
-	Skew          *int64     `json:"clockOffsetMs,omitempty"`
-	Uptime        int64      `json:"uptimeSeconds"`
-	SSH           sshOptions `json:"ssh"`
+	Machine       *protocol.Machine `json:"machine,omitempty"`
+	SLA           *nodeSLA          `json:"sla,omitempty"`
+	Managed       bool              `json:"managed"`
+	ID            string            `json:"nodeId"`
+	Name          string            `json:"name"`
+	IP            string            `json:"wireGuardIp"`
+	Enabled       bool              `json:"isEnabled"`
+	State         string            `json:"state"`
+	Pin           string            `json:"certificateSha256"`
+	Version       string            `json:"version"`
+	Protocol      int               `json:"protocol"`
+	VersionIssue  string            `json:"versionIssue,omitempty"`
+	TargetRelease string            `json:"targetRelease,omitempty"`
+	TargetVersion string            `json:"targetVersion,omitempty"`
+	UpdateState   string            `json:"updateState,omitempty"`
+	Arch          string            `json:"arch"`
+	Seen          *time.Time        `json:"lastSeenAt"`
+	Skew          *int64            `json:"clockOffsetMs,omitempty"`
+	Uptime        int64             `json:"uptimeSeconds"`
+	SSH           sshOptions        `json:"ssh"`
 }
 
 const nodeSQL = `SELECT id,name,ip,enabled,coalesce(pin,''),version,protocol,arch,seen,uptime,ssh_user,ssh_port,ssh_key,ssh_enabled,EXISTS(SELECT 1 FROM managed_peers WHERE node=nodes.id),(SELECT offset_ms FROM clock_alerts WHERE node=nodes.id) FROM nodes `
@@ -216,6 +237,10 @@ func (s *server) nodes(w http.ResponseWriter, r *http.Request) {
 		out = append(out, n)
 	}
 	if err = rows.Err(); err != nil {
+		dbError(w, err)
+		return
+	}
+	if err := s.nodeMetrics(r.Context(), out, time.Now()); err != nil {
 		dbError(w, err)
 		return
 	}

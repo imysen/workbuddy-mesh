@@ -22,7 +22,7 @@ python scripts/package.py --version {{version}}
 python scripts/verify-release.py dist/{{version}}-workers
 ```
 
-会同时生成 Linux amd64 和 arm64 发行包。已有版本目录不会被覆盖。只需当前平台的开发程序可用 `go build -o mesh-worker ./cmd/worker`，正式发布请使用打包脚本，不要启用 `meshdev`。
+会同时生成 Linux amd64、arm64 和 armv7 发行包。已有版本目录不会被覆盖。只需当前平台的开发程序可用 `go build -o mesh-worker ./cmd/worker`，正式发布请使用打包脚本，不要启用 `meshdev`。
 
 ## 交付与安装
 
@@ -30,7 +30,7 @@ python scripts/verify-release.py dist/{{version}}-workers
 
 以下是使用自建制品目录和手工配对的方式：
 
-1. 仅将 `dist/{{version}}-workers/bucket/` 中的四个文件放在存储桶同一 HTTPS 版本目录。`release.json` 留在可信机器上，提供给中控。中控可以打包时用 `--manifest` 传入，也可部署时指定 `MESH_RELEASE_FILE` 和对应的 `MESH_RELEASE_URL`。
+1. 仅将 `dist/{{version}}-workers/bucket/` 中的五个文件放在存储桶同一 HTTPS 版本目录。`release.json` 留在可信机器上，提供给中控。中控可以打包时用 `--manifest` 传入，也可部署时指定 `MESH_RELEASE_FILE` 和对应的 `MESH_RELEASE_URL`。
 2. 先建立 WireGuard 连接。在中控「节点管理」添加节点，在目标机执行生成的命令，选 `1`（二进制 + systemd）或 `2`（Docker Compose），再抄回节点证书指纹确认配对。首次回车默认 `1`，升级回车沿用原模式。无存储桶时参照[手工安装步骤](deploy/README.md)。配置示例中的证书是占位符，实际使用从中控下载的 `worker.json`。
 3. 在中控「账号管理」选择在线节点扫码。每台节点保管自己的身份与状态，不复制到其他主机。升级前先停用该节点，等在途请求完成，再执行新版本安装命令。
 

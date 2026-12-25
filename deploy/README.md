@@ -8,9 +8,9 @@
 
 | 交给谁 | 文件 | 说明 |
 |---|---|---|
-| 存储桶 | `bucket/` 下 `install.sh`、`mesh-worker-linux-amd64.tar.gz`、`mesh-worker-linux-arm64.tar.gz`、`SHA256SUMS` | 放在同一 HTTPS 版本目录，如 `https://files.example.com/mesh/v0.2.2`；不要改文件名、换行、归档内容或自动解压 |
+| 存储桶 | `bucket/` 下 `install.sh`、`mesh-worker-linux-amd64.tar.gz`、`mesh-worker-linux-arm64.tar.gz`、`mesh-worker-linux-armv7.tar.gz`、`SHA256SUMS` | 放在同一 HTTPS 版本目录，如 `https://files.example.com/mesh/v0.2.2`；不要改文件名、换行、归档内容或自动解压 |
 | J4125 | `mesh-center-linux-amd64.tar.gz`、`CENTER.SHA256` | 包内已有 Web 和中控二进制、Dockerfile、编排及 `release.json`，NAS 无须安装编译工具 |
-| 独立更新节点时交给 NAS | `release.json` | 可信的脚本与两份归档摘要。只使用本地构建产物，不从存储桶下载后直接信任 |
+| 独立更新节点时交给 NAS | `release.json` | 可信的脚本与三份归档摘要。只使用本地构建产物，不从存储桶下载后直接信任 |
 
 节点需可直接通过 HTTPS GET 读取发布文件，不依赖浏览器登录。尚未配置存储桶也能手工安装。中控不会代为上传、探测存储桶或修改节点网络。
 
@@ -83,7 +83,29 @@ location / {
 
 ## 3. 快捷添加节点
 
-1. 在 Linux amd64 或 arm64 节点上先连好宿主机 WireGuard，确保节点拥有登记的隧道 IP、能连接中控，系统时钟准确。准备 `ca-certificates`、`sh`、`curl`、`tar`、`gzip`、`flock`、`sed` 及常用命令 `stat`、`sha256sum`、`base64`、`install`。脚本不修改 WireGuard 或 sshd。
+ARMv7 使用 32 位小端 Linux（`GOARCH=arm GOARM=7`，需要 VFPv3），Docker 目标为 `linux/arm/v7`。不支持 ARMv6。旧双架构版本仍可供原节点使用；ARMv7 请先激活含 `armv7Sha256` 的新版本。自动接入先在前台选择部署方式，再进入 sudo；选择 Docker 时需预装 Docker Engine 和 Compose v2。APT 锁冲突每 5 秒重试，每个步骤最多等待 120 秒。
+
+**Armbian 节点**（Debian / Ubuntu，含 Minimal）：完成系统首次启动，确认 systemd、OpenSSH 和宿主机网络管理权限后，在中控复制自动接入命令即可。小内存板推荐选 `1`。自动接入会按需补齐 CA、`flock`、解压工具，以及缺少 Python 3 时升级所需的 `jq`。使用 `--no-install-recommends`，不主动更换板卡内核。安装包优先暂存到可写的 `/var/tmp`，避免占用 `/tmp` 内存盘。
+
+| `uname -m` | `dpkg --print-architecture` | Worker / Docker 平台 |
+|---|---|---|
+| `aarch64` / `arm64` | `arm64` | `arm64` / `linux/arm64` |
+| `aarch64` / `arm64` | `armhf` | `armv7` / `linux/arm/v7` |
+| `armv7l` / `armv8l` | `armhf` | `armv7` / `linux/arm/v7` |
+
+不支持 `armel`。二进制和 Docker 模式均在宿主机上建立隧道。自动接入在写入节点配置前按以下顺序预检：
+
+1. 已有可查询的 `wg0` 时保留原接口，后续仍须通过配置和身份核对。否则优先创建并删除一个临时内核 WireGuard 接口。
+2. 缺少内核支持时，检查 `/dev/net/tun`，必要时尝试 `modprobe tun`。优先复用 `wireguard-go`，缺失时通过系统已有的 apt、dnf 或 yum 软件源按需安装。软件源不提供对应架构的包时，需手动安装或改用支持 WireGuard 的内核。
+3. 通过 `wg-quick` 启动无密钥、无地址、无对端的临时接口，用 `wg show` 验证并清理。通过后仍由 `wg-quick@wg0` 管理正式隧道和开机启动。预检只验证本机能力，不代表已与中控握手。
+
+若系统缺少网络管理权限、接口冲突，或内核模块已加载但无法创建接口，脚本会停止并报告原因。Linux 的 `wg-quick` 在 `/sys/module/wireguard` 存在时不会自动回退。
+
+若用户态预检卡在 `wg setconf`，启动探测会在 15 秒后超时。用 `wg --version` 核对 `wireguard-tools`，优先更新发行版工具包并确认 `wireguard-go` 能在本系统运行。隔离测试中 Ubuntu 20.04 的 1.0.20200513 出现过该问题，1.0.20210914 通过；这不是对所有发行版的最低版本要求。
+
+以下为已手工配置 WireGuard 的接入流程：
+
+1. 在 Linux amd64、arm64 或 armv7 节点上先连好宿主机 WireGuard，确保节点拥有登记的隧道 IP、能连接中控，系统时钟准确。准备 `ca-certificates`、`sh`、`curl`、`tar`、`gzip`、`flock`、`sed` 及常用命令 `stat`、`sha256sum`、`base64`、`install`。脚本不修改 WireGuard 或 sshd。
 2. 在中控「节点管理 → 添加节点」录入名称、唯一的隧道 IPv4 和节点标识。标识自动生成，可改成 `beijing` 或 `ningbo`，也用作专属 SSH 密钥文件名。登记后状态为「待接入」。
 3. 点「复制命令」，在节点的 root 或可使用 sudo 的交互终端执行。命令先核对 `install.sh` 的 SHA-256，脚本显示以下菜单，选择后自动下载和校验对应架构的归档。
 
@@ -111,20 +133,16 @@ location / {
 
 ### 不使用存储桶时
 
-将同次构建的 `bucket/` 四个文件（含来源可信的 `SHA256SUMS`）和从对应节点页面下载的 `worker.json` 放在同一私有目录。用有 sudo 权限的账号在该目录执行；已是 root 时去掉 `sudo`。沿用同一套菜单、摘要校验和回退逻辑。
+将同次构建的 `bucket/` 五个文件（含来源可信的 `SHA256SUMS`）和从对应节点页面下载的 `worker.json` 放在同一私有目录。用有 sudo 权限的账号在该目录执行；已是 root 时去掉 `sudo`。`--archive .` 让安装器从当前目录自动选择对应架构的包，也可传入单个归档文件路径。沿用同一套菜单、摘要校验和回退逻辑。
 
 ```sh
 (
   set -eu
   sha256sum -c SHA256SUMS
-  case "$(uname -m)" in
-    x86_64|amd64) arch=amd64 ;;
-    aarch64|arm64) arch=arm64 ;;
-    *) exit 1 ;;
-  esac
-  sudo sh install.sh --archive "mesh-worker-linux-$arch.tar.gz" \
+  sudo sh install.sh --archive . \
     --amd64-sha "$(awk '$2=="mesh-worker-linux-amd64.tar.gz" {print $1}' SHA256SUMS)" \
     --arm64-sha "$(awk '$2=="mesh-worker-linux-arm64.tar.gz" {print $1}' SHA256SUMS)" \
+    --armv7-sha "$(awk '$2=="mesh-worker-linux-armv7.tar.gz" {print $1}' SHA256SUMS)" \
     --config-b64 "$(base64 < worker.json | tr -d '\n')"
 )
 ```
@@ -161,7 +179,7 @@ SSH 与 Worker 是两条独立通道：浏览器通过 HTTPS/WSS 访问中控，
 
 ## 5. 更新和回退
 
-- **仅更新 Worker**：`python scripts/package.py --workers-only --version v0.2.2`。将 `dist/v0.2.2-workers/bucket/` 的四个文件一起上传到新版本目录（完整构建则用 `dist/v0.2.2/bucket/`），不要单独替换 `install.sh`。把同次构建的 `release.json` 放到 NAS 固定的版本目录，在 `.env` 同时修改 `MESH_RELEASE_FILE`（宿主机清单绝对路径）和 `MESH_RELEASE_URL`。执行 `docker compose -f compose.center.yml up -d --no-build --pull never --force-recreate`，重新登录即可生成新版命令。该步骤会断开中控中已有的终端，不会自动升级任何节点。
+- **仅更新 Worker**：`python scripts/package.py --workers-only --version v0.2.2`。将 `dist/v0.2.2-workers/bucket/` 的五个文件一起上传到新版本目录（完整构建则用 `dist/v0.2.2/bucket/`），不要单独替换 `install.sh`。把同次构建的 `release.json` 放到 NAS 固定的版本目录，在 `.env` 同时修改 `MESH_RELEASE_FILE`（宿主机清单绝对路径）和 `MESH_RELEASE_URL`。执行 `docker compose -f compose.center.yml up -d --no-build --pull never --force-recreate`，重新登录即可生成新版命令。该步骤会断开中控中已有的终端，不会自动升级任何节点。
 - **逐台更新**：先在后台停用目标节点，等在途请求结束、回执送达，再执行新安装命令；检查版本、心跳和 SSH 后再启用。脚本保留已有配置、节点身份和状态，配置冲突会终止。旧服务替换后若新进程无法启动会尝试恢复；若恢复出错，按脚本提示的备份位置检查。要主动降级，切回旧发布地址和配套本地清单，执行同一部署方式支持的旧版本命令。不要覆盖同一个桶路径的文件。
 - **更换中控版本**：先保留旧目录和旧镜像。停止中控并备份整个 `center_data` 卷、`.env` 和单独的 SSH 密钥目录。到新版本解压目录，复制并核对 `.env`，按第 2 节显式构建、启动；不要重复初始化。回退时使用上一版本的编排、镜像、配套清单和兼容的数据卷备份。不要执行删除数据卷的命令。
 - **重新配对**：普通解绑要求节点停用、无绑定且已排空。身份丢失或证书到期无法恢复时，使用[废弃节点流程](../docs/operations.md)，再以新身份接入并扫码。废弃不会擦掉离线主机。

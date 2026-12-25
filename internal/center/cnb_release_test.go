@@ -86,6 +86,8 @@ func TestDynamicSettingsSyncAndRemoteUpgrade(t *testing.T) {
 				AMD64SHA256: shaB,
 				ARM64URL:    "https://cnb.cool/demo/mesh-release/-/releases/download/" + servedVersion + "/mesh-worker-linux-arm64.tar.gz",
 				ARM64SHA256: shaC,
+				ARMv7URL:    "https://cnb.cool/demo/mesh-release/-/releases/download/" + servedVersion + "/mesh-worker-linux-armv7.tar.gz",
+				ARMv7SHA256: strings.Repeat("e", 64),
 			},
 		})
 	}))
@@ -137,6 +139,11 @@ func TestDynamicSettingsSyncAndRemoteUpgrade(t *testing.T) {
 	}
 	if !strings.Contains(setup.Command, "--image '"+wantImage+"'") || !strings.Contains(setup.Command, "--manifest-url 'https://cnb.cool/demo/mesh-release/-/git/raw/main/latest.json'") {
 		t.Fatalf("missing CNB flags in install command: %s", setup.Command)
+	}
+	for _, cmd := range []string{setup.Command, setup.UpgradeCommand} {
+		if !strings.Contains(cmd, "--armv7-sha '"+strings.Repeat("e", 64)+"'") || !strings.Contains(cmd, "--armv7-url 'https://cnb.cool/demo/mesh-release/-/releases/download/v0.3.0/mesh-worker-linux-armv7.tar.gz'") {
+			t.Fatal("missing ARMv7 archive URL or checksum")
+		}
 	}
 	if !strings.Contains(setup.UpgradeCommand, "--upgrade") || strings.Contains(setup.UpgradeCommand, "--config-b64") {
 		t.Fatalf("invalid upgradeCommand: %s", setup.UpgradeCommand)

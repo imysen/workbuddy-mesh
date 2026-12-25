@@ -92,9 +92,9 @@ func (s *server) resolveRelease(versionOverride string) (*resolvedRelease, strin
 	if err != nil || !bucket.MatchString(base) || u.Hostname() == "" {
 		return nil, "请先在系统设置中配置版本清单地址（latest.json）或 MESH_RELEASE_URL。也可下载配置文件手动部署。"
 	}
-	var legacy struct{ Version, Script, AMD64, ARM64 string }
+	var legacy struct{ Version, Script, AMD64, ARM64, ARMv7 string }
 	raw, err := os.ReadFile(s.cfg.ReleaseManifest)
-	if err != nil || json.Unmarshal(raw, &legacy) != nil || !tag.MatchString(legacy.Version) || !digest.MatchString(legacy.Script) || !digest.MatchString(legacy.AMD64) || !digest.MatchString(legacy.ARM64) {
+	if err != nil || json.Unmarshal(raw, &legacy) != nil || !tag.MatchString(legacy.Version) || !digest.MatchString(legacy.Script) || !digest.MatchString(legacy.AMD64) || !digest.MatchString(legacy.ARM64) || (legacy.ARMv7 != "" && !digest.MatchString(legacy.ARMv7)) {
 		return nil, "中控本地发布清单缺失或格式无效，请同步远端 latest.json 或核对 MESH_RELEASE_MANIFEST。"
 	}
 	if workerIssue(legacy.Version, 1) != "" {
@@ -108,6 +108,7 @@ func (s *server) resolveRelease(versionOverride string) (*resolvedRelease, strin
 			Binary: &BinaryRelease{
 				AMD64SHA256: legacy.AMD64,
 				ARM64SHA256: legacy.ARM64,
+				ARMv7SHA256: legacy.ARMv7,
 			},
 		},
 		scriptURL:   base + "/install.sh",
@@ -134,11 +135,17 @@ func buildShellArgs(rel *resolvedRelease, config string, upgrade bool, mode stri
 		if b.ARM64SHA256 != "" {
 			args = append(args, fmt.Sprintf("--arm64-sha '%s'", b.ARM64SHA256))
 		}
+		if b.ARMv7SHA256 != "" {
+			args = append(args, fmt.Sprintf("--armv7-sha '%s'", b.ARMv7SHA256))
+		}
 		if b.AMD64URL != "" {
 			args = append(args, fmt.Sprintf("--amd64-url '%s'", b.AMD64URL))
 		}
 		if b.ARM64URL != "" {
 			args = append(args, fmt.Sprintf("--arm64-url '%s'", b.ARM64URL))
+		}
+		if b.ARMv7URL != "" {
+			args = append(args, fmt.Sprintf("--armv7-url '%s'", b.ARMv7URL))
 		}
 	}
 	if rel.workerImage != "" {
@@ -149,6 +156,8 @@ func buildShellArgs(rel *resolvedRelease, config string, upgrade bool, mode stri
 	}
 	if mode == "systemd" || mode == "docker" {
 		args = append(args, fmt.Sprintf("--mode '%s'", mode))
+	} else if mode == "enroll" && !upgrade {
+		args = append(args, `--mode "$mesh_mode"`)
 	}
 	if upgrade {
 		args = append(args, "--upgrade")
@@ -179,6 +188,7 @@ func buildVerifiedCommand(rel *resolvedRelease, config string, upgrade bool, mod
       --connect-timeout 15 --max-time 90 "$1" -o "$d/install.sh" &&
     printf '%%s  %%s\n' '%s' "$d/install.sh" | sha256sum -c -
   }
+  echo "正在下载并校验 Worker 安装脚本…" >&2
   download '%s' || %s
   if [ "$(id -u)" = 0 ]; then set -- sh; else set -- %s sh; fi
   "$@" "$d/install.sh" \

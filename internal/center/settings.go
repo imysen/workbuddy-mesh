@@ -52,6 +52,8 @@ type BinaryRelease struct {
 	AMD64SHA256 string `json:"amd64Sha256,omitempty"`
 	ARM64URL    string `json:"arm64Url,omitempty"`
 	ARM64SHA256 string `json:"arm64Sha256,omitempty"`
+	ARMv7URL    string `json:"armv7Url,omitempty"`
+	ARMv7SHA256 string `json:"armv7Sha256,omitempty"`
 }
 
 // ReleaseManifest is the platform-agnostic latest.json / release manifest schema.
@@ -256,7 +258,14 @@ func validateReleaseManifest(m *ReleaseManifest, allowLocal bool) error {
 		m.Binary.ARM64URL = strings.TrimSpace(m.Binary.ARM64URL)
 		m.Binary.AMD64SHA256 = strings.ToLower(strings.TrimSpace(m.Binary.AMD64SHA256))
 		m.Binary.ARM64SHA256 = strings.ToLower(strings.TrimSpace(m.Binary.ARM64SHA256))
-		if m.Binary.AMD64URL != "" || m.Binary.ARM64URL != "" || m.Binary.AMD64SHA256 != "" || m.Binary.ARM64SHA256 != "" {
+		m.Binary.ARMv7URL = strings.TrimSpace(m.Binary.ARMv7URL)
+		m.Binary.ARMv7SHA256 = strings.ToLower(strings.TrimSpace(m.Binary.ARMv7SHA256))
+		if *m.Binary != (BinaryRelease{}) {
+			if m.Binary.ARMv7URL != "" || m.Binary.ARMv7SHA256 != "" {
+				if !digest.MatchString(m.Binary.ARMv7SHA256) || (m.Binary.ARMv7URL == "" && (m.Binary.AMD64URL != "" || m.Binary.ARM64URL != "")) || (m.Binary.ARMv7URL != "" && !validRemoteURL(m.Binary.ARMv7URL, allowLocal)) {
+					return invalid("清单 armv7 下载地址或 SHA-256 无效")
+				}
+			}
 			if !digest.MatchString(m.Binary.AMD64SHA256) || !digest.MatchString(m.Binary.ARM64SHA256) {
 				return invalid("清单 binary 必须同时包含有效的 amd64 和 arm64 SHA-256")
 			}
@@ -491,11 +500,12 @@ func (s *server) fetchManifest(ctx context.Context, rawURL string) (ReleaseManif
 			Script string `json:"script"`
 			AMD64  string `json:"amd64"`
 			ARM64  string `json:"arm64"`
+			ARMv7  string `json:"armv7"`
 		}
 		if json.Unmarshal(body, &legacy) == nil && legacy.Script != "" {
 			m.ScriptSHA256 = legacy.Script
-			if m.Binary == nil && (legacy.AMD64 != "" || legacy.ARM64 != "") {
-				m.Binary = &BinaryRelease{AMD64SHA256: legacy.AMD64, ARM64SHA256: legacy.ARM64}
+			if m.Binary == nil && (legacy.AMD64 != "" || legacy.ARM64 != "" || legacy.ARMv7 != "") {
+				m.Binary = &BinaryRelease{AMD64SHA256: legacy.AMD64, ARM64SHA256: legacy.ARM64, ARMv7SHA256: legacy.ARMv7}
 			}
 		}
 	}
@@ -543,7 +553,7 @@ func (s *server) syncRelease(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		base := strings.TrimSuffix(targetURL, "/-/git/raw/main/latest.json") + "/-/releases/download/" + origin + "/"
-		if b := manifest.Binary; b != nil && (b.AMD64URL != base+"mesh-worker-linux-amd64.tar.gz" || b.ARM64URL != base+"mesh-worker-linux-arm64.tar.gz") {
+		if b := manifest.Binary; b != nil && (b.AMD64URL != base+"mesh-worker-linux-amd64.tar.gz" || b.ARM64URL != base+"mesh-worker-linux-arm64.tar.gz" || (b.ARMv7SHA256 != "" && b.ARMv7URL != base+"mesh-worker-linux-armv7.tar.gz")) {
 			report(w, invalid("二进制必须来自同一 CNB Release"))
 			return
 		}

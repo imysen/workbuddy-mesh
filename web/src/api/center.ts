@@ -56,6 +56,8 @@ export interface MeshNode extends Registration {
   arch: string;
   lastSeenAt: string | null;
   uptimeSeconds: number;
+  machine?: {os:string; kernel?:string; cpus:number; memoryMiB?:number; mode:'binary'|'docker'};
+  sla?: {start:string; online:number; samples:number; hourly:(number|null)[]};
   ssh: SshSettings & {keyAvailable: boolean};
 }
 
@@ -101,8 +103,15 @@ export interface AssetSettings {
   effectiveUrl: string;
 }
 
+export interface UsageCount {
+  requests:number; successful:number; failed:number; input:number; output:number; missing:number;
+  cost:number; priced:number; credits:number; pending:number;
+}
+export type UsageEntry=UsageCount & {name:string; detail:string};
+export type UsageData=Record<'today'|'week'|'period',UsageCount> & Record<'buckets'|'models'|'keys'|'nodes'|'accounts'|'pairs',Record<string,UsageEntry>>;
 interface Session {
-  gatewayManaged?: boolean;
+  totpEnabled?:boolean;
+  passkeyEnabled?: boolean;
   isAuthenticated: boolean;
   csrfToken: string;
 }
@@ -111,7 +120,8 @@ const base = '/api/v1';
 const nodePath = (id: string) => `/nodes/${encodeURIComponent(id)}`;
 let csrfToken = '';
 let sessionRequest = 0;
-let gatewayManaged = false;
+let passkeyEnabled = false;
+let totpEnabled = false;
 
 export const errorText = (error: unknown) =>
   error instanceof Error ? error.message : '操作失败，请重试。';
@@ -154,23 +164,63 @@ async function request<T>(path: string, method = 'GET', body?: unknown): Promise
   return result as T;
 }
 
-async function session(password?: string) {
+export function supportsPasskey() {
+  return window.isSecureContext && typeof PublicKeyCredential !== 'undefined' &&
+    typeof PublicKeyCredential.parseRequestOptionsFromJSON === 'function' &&
+    typeof PublicKeyCredential.parseCreationOptionsFromJSON === 'function' &&
+    typeof PublicKeyCredential.prototype.toJSON === 'function' && !!navigator.credentials;
+}
+
+async function promptPasskey(password?: string) {
+  if (!supportsPasskey()) throw Error('当前浏览器或访问地址不支持通行密钥。');
+  const setup = password !== undefined;
+  const path = setup ? '/settings/passkey' : '/session/passkey';
+  const {publicKey} = await request<{publicKey: PublicKeyCredentialCreationOptionsJSON | PublicKeyCredentialRequestOptionsJSON}>(
+    path, 'POST', setup ? {password} : {},
+  );
+  try {
+    const credential = setup
+      ? await navigator.credentials.create({publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(publicKey as PublicKeyCredentialCreationOptionsJSON)})
+      : await navigator.credentials.get({publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(publicKey)});
+    if (credential instanceof PublicKeyCredential) return credential.toJSON();
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'NotAllowedError')
+      throw Error('通行密钥验证已取消或超时，请重试。');
+  }
+  throw Error('无法使用通行密钥，请检查设备与访问域名。');
+}
+
+async function session(password?: string | null) {
   const revision = ++sessionRequest;
   const result =
-    password === undefined
+    password === null
+      ? await request<Session>('/session/passkey', 'PUT', {credential: await promptPasskey()})
+      : password === undefined
       ? await request<Session>('/session')
       : await request<Session>('/session', 'POST', {password});
   if (revision === sessionRequest) {
     csrfToken = result.csrfToken;
-    gatewayManaged = result.gatewayManaged === true;
+    passkeyEnabled = result.passkeyEnabled === true;
+    totpEnabled = result.totpEnabled === true;
   }
   return result.isAuthenticated;
 }
 
 export const center = {
-  gatewayManaged: () => gatewayManaged,
+  hasPasskey: () => passkeyEnabled && supportsPasskey(),
+  passkey: () => request<{enabled:boolean; available:boolean}>('/settings/passkey'),
+  enablePasskey: async (password:string) => request<void>('/settings/passkey','PUT',{credential:await promptPasskey(password)}),
+  disablePasskey: (password:string) => request<void>('/settings/passkey','DELETE',{password}),
+  hasTotp: () => totpEnabled,
+  totp: () => request<{enabled:boolean; demo?:boolean}>('/settings/totp'),
+  startTotp: (password:string) => request<{uri:string}>('/settings/totp','POST',{password}),
+  enableTotp: (code:string) => request<void>('/settings/totp','PUT',{code}),
+  disableTotp: (password:string) => request<void>('/settings/totp','DELETE',{password}),
+  capacity: () => request<{limit:number;action:'warn'|'block';counts:Record<string,number>;pending:Record<string,number>}>('/account-capacity'),
+  usage: (start:string,end:string) => request<UsageData>('/usage?'+new URLSearchParams({start,end})),
   session,
   logout: () => request<void>('/session', 'DELETE'),
+  checkNode: (id: string) => request<{node: MeshNode; latencyMs:number}>(nodePath(id) + '/check', 'POST'),
   nodes: () => request<MeshNode[]>('/nodes'),
   releases: () =>
     request<{
@@ -189,6 +239,7 @@ export const center = {
     }),
   sync: (preview = false) => request<{manifest: {version: string; centerVersion?: string; workerProtocol?: number; release?: string}}>('/releases/sync', 'POST', {preview}),
   activate: (version: string) => request('/releases/activate', 'POST', {version}),
+  enrollment: (id: string) => request<{enrollCommand: string} | undefined>(nodePath(id) + '/enrollment', 'POST', {}),
   reissue: (id: string) => request<MeshNode>(nodePath(id) + '/reissue', 'POST', {replaceWireGuard: true}),
   pair: (id: string) => request<MeshNode>(nodePath(id) + '/pair', 'POST', {}),
   upgrade: (id: string, password: string, force = false, version = '') => request<{skipped?: boolean; version: string}>(nodePath(id) + '/upgrade', 'POST', {password, force, version}),

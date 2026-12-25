@@ -7,12 +7,12 @@ export LC_ALL=C
 fail() { printf '%s\n' "mesh-worker: $*" >&2; exit 1; }
 usage() {
     printf '%s\n' \
-        'sh install.sh --base-url https://host/version --amd64-sha HEX --arm64-sha HEX --config-b64 BASE64 [--image REF] [--manifest-url URL] [--mode systemd|docker] [--upgrade] [--check]' \
+        'sh install.sh --base-url https://host/version --amd64-sha HEX --arm64-sha HEX [--armv7-sha HEX] --config-b64 BASE64 [--image REF] [--manifest-url URL] [--mode systemd|docker] [--upgrade] [--check]' \
         'sh install.sh --image docker.cnb.cool/org/repo/worker:v0.3.0@sha256:HEX --config-b64 BASE64 [--manifest-url URL] [--mode docker] [--upgrade]' \
-        'sh install.sh --archive FILE --amd64-sha HEX --arm64-sha HEX [--config-b64 BASE64] [--mode systemd|docker] [--check]'
+        'sh install.sh --archive FILE_OR_DIR --amd64-sha HEX --arm64-sha HEX [--armv7-sha HEX] [--config-b64 BASE64] [--mode systemd|docker] [--check]'
 }
 
-base_url= amd64_sha= arm64_sha= amd64_url= arm64_url= config_b64= archive=
+base_url= amd64_sha= arm64_sha= armv7_sha= amd64_url= arm64_url= armv7_url= config_b64= archive=
 remote_image= manifest_url= center_cert= center_url=
 check=0
 upgrade=0
@@ -35,8 +35,10 @@ while [ "$#" -gt 0 ]; do
         --base-url) base_url=${2%/} ;;
         --amd64-sha) amd64_sha=$2 ;;
         --arm64-sha) arm64_sha=$2 ;;
+        --armv7-sha) armv7_sha=$2 ;;
         --amd64-url) amd64_url=$2 ;;
         --arm64-url) arm64_url=$2 ;;
+        --armv7-url) armv7_url=$2 ;;
         --image) remote_image=$2 ;;
         --center-cert) center_cert=$2 ;;
         --center-url) center_url=$2 ;;
@@ -49,11 +51,28 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ "$(uname -s)" = Linux ] || fail 'only Linux is supported'
-case "$(uname -m)" in
-    x86_64|amd64) arch=amd64; expected=$amd64_sha; arch_url=$amd64_url ;;
-    aarch64|arm64) arch=arm64; expected=$arm64_sha; arch_url=$arm64_url ;;
-    *) fail 'unsupported architecture' ;;
+# Armbian can boot a 64-bit kernel with an armhf root filesystem.
+machine=$(uname -m)
+case "$machine" in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64|armv7l|armv7|armv8l|armhf)
+        abi=
+        if command -v dpkg >/dev/null; then
+            abi=$(dpkg --print-architecture) || fail '无法识别 ARM 用户空间架构，请检查 dpkg。'
+        fi
+        case "$abi" in
+            armel) fail '不支持 armel，请使用 ARMv7 armhf 或 ARM64 系统。' ;;
+            armhf) arch=armv7 ;;
+            *) case "$machine" in aarch64|arm64) arch=arm64 ;; *) arch=armv7 ;; esac ;;
+        esac ;;
+    *) fail "unsupported architecture: $machine (expected amd64, arm64 or armv7)" ;;
 esac
+case "$arch" in
+    amd64) platform=linux/amd64; expected=$amd64_sha; arch_url=$amd64_url ;;
+    arm64) platform=linux/arm64; expected=$arm64_sha; arch_url=$arm64_url ;;
+    armv7) platform=linux/arm/v7; expected=$armv7_sha; arch_url=$armv7_url ;;
+esac
+if [ -d "$archive" ]; then archive=${archive%/}/mesh-worker-linux-$arch.tar.gz; fi
 
 check_https_url() {
     case "$1" in
@@ -139,6 +158,9 @@ if [ "$check" = 0 ] && [ -z "$mode" ]; then
     fi
 fi
 mode=${mode:-systemd}
+# No installer step after the menu needs a terminal (including Docker CLI).
+exec </dev/null
+printf 'Worker: %s / %s\n' "$arch" "$mode" >&2
 
 use_remote_image=0
 if [ "$mode" = docker ] && [ -n "$remote_image" ] && [ -z "$archive" ]; then
@@ -161,7 +183,12 @@ if [ "$use_remote_image" = 0 ]; then
     fi
 fi
 
-stage=$(mktemp -d /tmp/mesh-worker.XXXXXXXX)
+# On small Armbian boards /tmp is often a RAM disk. Keep archives on disk.
+stage_root=/tmp
+if { [ -f /etc/armbian-release ] || [ -f /etc/armbian-image-release ]; } && [ -d /var/tmp ] && [ -w /var/tmp ]; then
+    stage_root=/var/tmp
+fi
+stage=$(mktemp -d "$stage_root/mesh-worker.XXXXXXXX")
 changed=0
 docker_changed=0
 created_config=0
@@ -343,8 +370,10 @@ prepare_docker() {
         [ -d "$state" ] && [ "$(stat -c %u:%g "$state")" = 10001:10001 ] || fail '节点目录不属于容器用户 10001:10001，已保留原目录。'
     fi
     image="$remote_image"
-    docker pull "$image" || fail '拉取镜像失败，原服务未动。'
-    sed -e "s|image: workbuddy-mesh-worker:local|image: $image|" \
+    echo "正在拉取 Worker 镜像（$arch）…" >&2
+    docker pull --platform "$platform" "$image" || fail '拉取镜像失败，原服务未动。'
+    sed -e "/^    image: workbuddy-mesh-worker:local$/i\\    platform: $platform" \
+        -e "s|image: workbuddy-mesh-worker:local|image: $image|" \
         -e "s|source: /etc/ssl/certs/ca-certificates.crt|source: $ca|" \
         "$stage/compose.worker.yml" > "$stage/next-compose.yml"
     docker compose --env-file "$stage/empty.env" --project-name mesh-worker -f "$stage/next-compose.yml" config --quiet
@@ -469,7 +498,9 @@ bn = d.get("binary") or {}
 emit("AMD64_URL", bn.get("amd64Url", ""))
 emit("AMD64_SHA", bn.get("amd64Sha256") or d.get("amd64", ""))
 emit("ARM64_URL", bn.get("arm64Url", ""))
+emit("ARMV7_URL", bn.get("armv7Url", ""))
 emit("ARM64_SHA", bn.get("arm64Sha256") or d.get("arm64", ""))
+emit("ARMV7_SHA", bn.get("armv7Sha256") or d.get("armv7", ""))
 PY
         elif command -v jq >/dev/null 2>&1; then
             jq -r '
@@ -480,7 +511,9 @@ PY
                 "AMD64_URL=" + ((.binary.amd64Url // "") | @sh),
                 "AMD64_SHA=" + ((.binary.amd64Sha256 // .amd64 // "") | @sh),
                 "ARM64_URL=" + ((.binary.arm64Url // "") | @sh),
-                "ARM64_SHA=" + ((.binary.arm64Sha256 // .arm64 // "") | @sh)
+                "ARMV7_URL=" + ((.binary.armv7Url // "") | @sh),
+                "ARM64_SHA=" + ((.binary.arm64Sha256 // .arm64 // "") | @sh),
+                "ARMV7_SHA=" + ((.binary.armv7Sha256 // .armv7 // "") | @sh)
             ' "$tmp/latest.json" > "$tmp/parsed.env"
         else
             fail 'python3 or jq is required to parse latest.json'
@@ -524,7 +557,9 @@ PY
         [ -n "${AMD64_URL:-}" ] && set -- "$@" --amd64-url "$AMD64_URL"
         [ -n "${AMD64_SHA:-}" ] && set -- "$@" --amd64-sha "$AMD64_SHA"
         [ -n "${ARM64_URL:-}" ] && set -- "$@" --arm64-url "$ARM64_URL"
+        [ -n "${ARMV7_URL:-}" ] && set -- "$@" --armv7-url "$ARMV7_URL"
         [ -n "${ARM64_SHA:-}" ] && set -- "$@" --arm64-sha "$ARM64_SHA"
+        [ -n "${ARMV7_SHA:-}" ] && set -- "$@" --armv7-sha "$ARMV7_SHA"
         sh "$@"
         ;;
     *)
@@ -538,6 +573,7 @@ EOF
 if [ "$use_remote_image" = 0 ]; then
     if [ -z "$archive" ]; then
         archive=$stage/package.tar.gz
+        echo "正在下载 $arch Worker 安装包…" >&2
         curl --fail --silent --show-error --proto '=https' --proto-redir '=https' --location \
             --max-redirs 3 --connect-timeout 15 --max-time 180 --output "$archive" \
             "$arch_url"
@@ -617,7 +653,7 @@ if [ "$use_remote_image" = 0 ]; then
 else
     if [ "$check" = 1 ]; then
         sh -n "$stage/worker-docker.sh" || fail 'invalid Docker helper'
-        printf 'Verified registry image reference %s (%s, docker)\n' "$remote_image" "$arch"
+        printf 'Verified registry image reference %s (%s, docker, %s)\n' "$remote_image" "$arch" "$platform"
         exit 0
     fi
 fi
@@ -628,9 +664,9 @@ if [ "$mode" = docker ]; then
     . "$stage/worker-docker.sh"
     prepare_docker
     if [ "$use_remote_image" = 1 ]; then
-        checked=$(docker run --rm --network=none -v "$config_source:/tmp/worker.json:ro" "$remote_image" --check-config --config /tmp/worker.json) || fail 'invalid worker configuration'
+        checked=$(docker run --rm --platform "$platform" --network=none -v "$config_source:/tmp/worker.json:ro" "$remote_image" --check-config --config /tmp/worker.json) || fail 'invalid worker configuration'
         case "$checked" in *' stateDir=/var/lib/mesh-worker') ;; *) fail 'installer requires stateDir=/var/lib/mesh-worker' ;; esac
-        version=$(docker run --rm --network=none "$remote_image" --version)
+        version=$(docker run --rm --platform "$platform" --network=none "$remote_image" --version)
         printf 'Verified mesh-worker %s (%s, docker-registry)\n' "$version" "$arch"
     fi
 else

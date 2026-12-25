@@ -71,7 +71,8 @@ prepare_docker() {
     case "$version" in *[!a-zA-Z0-9._+-]*|'') fail 'invalid image version' ;; esac
     tag=$(printf '%s' "$version" | tr '+' '-')
     image="workbuddy-mesh-worker:$tag-$(printf '%.16s' "${actual%% *}")"
-    sed -e "s|image: workbuddy-mesh-worker:local|image: $image|" \
+    sed -e "/^    image: workbuddy-mesh-worker:local$/i\\    platform: $platform" \
+        -e "s|image: workbuddy-mesh-worker:local|image: $image|" \
         -e "s|source: /etc/ssl/certs/ca-certificates.crt|source: $ca|" \
         "$stage/compose.worker.yml" > "$stage/next-compose.yml"
     docker compose --env-file "$stage/empty.env" --project-name mesh-worker -f "$stage/next-compose.yml" config --quiet
@@ -92,7 +93,7 @@ prepare_docker() {
         tar -xzOf "$archive" -- "$member" > "$ctx/$member"
     done < "$stage/members"
     chmod -R a+rX "$ctx"
-    docker build --pull=false --network=none --tag "$image" --file "$ctx/Dockerfile.worker" "$ctx" || fail '镜像构建失败，原服务未动。'
+    docker build --platform "$platform" --pull=false --network=none --tag "$image" --file "$ctx/Dockerfile.worker" "$ctx" || fail '镜像构建失败，原服务未动。'
 }
 
 start_docker() {

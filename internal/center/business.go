@@ -40,10 +40,13 @@ CREATE TRIGGER IF NOT EXISTS drain_node AFTER UPDATE OF enabled ON nodes WHEN ne
  UPDATE accounts SET present=0 WHERE node=new.id;
  UPDATE auth_tasks SET terminal='denied' WHERE node=new.id AND acquired='' AND terminal=''; END;
 CREATE TABLE IF NOT EXISTS request_policy(id INTEGER PRIMARY KEY CHECK(id=1),data TEXT NOT NULL);
-INSERT OR IGNORE INTO request_policy VALUES(1,'{"version":1,"mode":"passthrough","blockedModels":[]}');
+INSERT OR IGNORE INTO request_policy VALUES(1,'{"version":1,"mode":"passthrough","stripNames":true,"blockedModels":[]}');
 CREATE TABLE IF NOT EXISTS policy(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, strategy TEXT NOT NULL,
  sticky INTEGER NOT NULL, snapshot_ttl INTEGER NOT NULL, quota_ttl INTEGER NOT NULL);
-INSERT OR IGNORE INTO policy VALUES(1,1,'earliest_expiry',900,60,600);
+INSERT OR IGNORE INTO policy VALUES(1,1,'earliest_expiry',1800,60,600);
+CREATE TABLE IF NOT EXISTS policy_options(id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL, cleaned INTEGER DEFAULT 0);
+INSERT OR IGNORE INTO policy_options(id,data) VALUES(1,'{}');
+CREATE TABLE IF NOT EXISTS execution_prices(id TEXT PRIMARY KEY, hit REAL, miss REAL, output REAL);
 CREATE TABLE IF NOT EXISTS api_keys(id TEXT PRIMARY KEY, name TEXT NOT NULL, prefix TEXT NOT NULL,
  hash TEXT NOT NULL UNIQUE, models TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS executions(
@@ -52,6 +55,10 @@ CREATE TABLE IF NOT EXISTS executions(
  state TEXT NOT NULL, released INTEGER, settlement TEXT NOT NULL DEFAULT 'pending', receipt TEXT, conflict INTEGER NOT NULL DEFAULT 0,
  evidence TEXT UNIQUE, credits TEXT, supplemented INTEGER,
  sticky_hash TEXT NOT NULL, sticky_ttl INTEGER NOT NULL, input_tokens INTEGER, output_tokens INTEGER);
+CREATE TRIGGER IF NOT EXISTS drop_price AFTER DELETE ON executions BEGIN DELETE FROM execution_prices WHERE id=old.id; END;
+CREATE INDEX IF NOT EXISTS recent_model ON executions(account,model,created DESC);
+CREATE INDEX IF NOT EXISTS recent_use ON executions(account,created DESC);
+CREATE INDEX IF NOT EXISTS model_cost ON executions(account,model,created DESC) WHERE settlement='confirmed' AND conflict=0;
 CREATE INDEX IF NOT EXISTS pending_slots ON executions(node,account,deadline) WHERE released IS NULL;
 CREATE INDEX IF NOT EXISTS reconcile_open ON executions(created) WHERE receipt IS NULL AND conflict=0;
 CREATE TABLE IF NOT EXISTS archived_usage(bucket TEXT PRIMARY KEY, requests INTEGER NOT NULL, inputs INTEGER, outputs INTEGER);
@@ -135,6 +142,9 @@ func (s *server) manage(w http.ResponseWriter, r *http.Request, action, node str
 	return true
 }
 func (s *server) management(api *http.ServeMux) {
+	api.HandleFunc("GET /api/v1/usage", s.usage)
+	api.HandleFunc("GET /api/v1/account-capacity", s.accountCapacity)
+	api.HandleFunc("/api/v1/settings/totp", s.totpSettings)
 	api.HandleFunc("GET /api/v1/overview", s.overview)
 	api.HandleFunc("GET /api/v1/trend", s.trend)
 	api.HandleFunc("POST /api/v1/models/refresh", s.refreshModels)

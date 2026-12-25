@@ -4,7 +4,9 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -111,6 +113,19 @@ func (s *server) heartbeat(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(403)
 		return
 	}
+	if raw := r.Header.Get("X-Mesh-Machine"); raw != "" {
+		if m := readMachine(raw); m != nil {
+			// Store only known machine fields, never arbitrary header data.
+			clean, _ := json.Marshal(m)
+			raw = base64.RawURLEncoding.EncodeToString(clean)
+			// Bind even this optional report to the same identity if the node was replaced.
+			_, err = s.db.ExecContext(r.Context(), `INSERT INTO node_machine(node,info) SELECT id,? FROM nodes WHERE id=? AND pin=? ON CONFLICT(node) DO UPDATE SET info=excluded.info WHERE info!=excluded.info`, raw, h.ID, fingerprint(leaf.Raw))
+			if err != nil {
+				dbError(w, err)
+				return
+			}
+		}
+	}
 	w.WriteHeader(204)
 }
 func (s *server) internal() http.Handler {
@@ -134,6 +149,9 @@ func (s *server) internal() http.Handler {
 			if b.AMD64URL == "" && rel.baseURL != "" {
 				b.AMD64URL = rel.baseURL + "/mesh-worker-linux-amd64.tar.gz"
 				b.ARM64URL = rel.baseURL + "/mesh-worker-linux-arm64.tar.gz"
+				if b.ARMv7SHA256 != "" && b.ARMv7URL == "" {
+					b.ARMv7URL = rel.baseURL + "/mesh-worker-linux-armv7.tar.gz"
+				}
 			}
 			if strings.HasPrefix(b.AMD64URL, "https://cnb.cool/") && strings.HasSuffix(b.AMD64URL, "/mesh-worker-linux-amd64.tar.gz") {
 				m.ScriptURL = strings.TrimSuffix(b.AMD64URL, "/mesh-worker-linux-amd64.tar.gz") + "/install.sh"

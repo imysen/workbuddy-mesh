@@ -3,6 +3,7 @@ package center
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -155,6 +156,9 @@ func testHeartbeats(t *testing.T, s *server, pair tls.Certificate, b *browser, p
 			t.Fatal(err)
 		}
 		req.Header.Set("Content-Type", "application/json")
+		if len(protocols) > 0 {
+			req.Header.Set("X-Mesh-Machine", base64.RawURLEncoding.EncodeToString([]byte(`{"os":"Armbian","cpus":4,"memoryMiB":512,"mode":"binary"}`)))
+		}
 		for _, p := range protocols {
 			req.Header.Add("X-Mesh-Protocol", p)
 		}
@@ -181,18 +185,45 @@ func testHeartbeats(t *testing.T, s *server, pair tls.Certificate, b *browser, p
 		t.Fatalf("unexpected incompatible node: %+v %v", n, err)
 	}
 	beat("edge-1", 204)
+	now := time.Now()
+	sample := func(at time.Time) {
+		t.Helper()
+		if err := s.sampleNodes(t.Context(), at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sample(now.Add(-25 * time.Hour))
+	sample(now.Add(-2 * time.Hour))
+	sample(now.Add(-2 * time.Hour))
+	if _, err := s.db.Exec(`UPDATE nodes SET seen=?`, now.Unix()-100); err != nil {
+		t.Fatal(err)
+	}
+	sample(now)
+	beat("edge-1", 204)
 	var list []node
 	b.call("GET", "/nodes", "", 200, &list)
 	if len(list) != 1 || list[0].State != "online" || list[0].Uptime != 15 || list[0].Seen == nil {
 		t.Fatal("heartbeat not visible in admin")
 	}
+	if m := list[0].Machine; m == nil || m.OS != "Armbian" || m.MemoryMiB != 512 {
+		t.Fatal("machine report missing")
+	}
+	if sla := list[0].SLA; sla == nil || sla.Samples != 2 || sla.Online != 1 || sla.Hourly[0] != nil || sla.Hourly[23] == nil || *sla.Hourly[23] != 0 {
+		t.Fatalf("wrong coverage: %+v", sla)
+	}
 	b.call("PATCH", path, `{"isEnabled":false}`, 200, nil)
+	b.call("POST", path+"/check", `{}`, 409, nil)
+	sample(now.Add(time.Minute))
 	beat("edge-1", 204)
 	b.call("GET", "/nodes", "", 200, &list)
-	if list[0].State != "disabled" {
+	if list[0].State != "disabled" || list[0].SLA.Samples != 2 {
 		t.Fatal("heartbeat overwrote disabled state")
 	}
 	b.call("DELETE", path, "", 204, nil)
+	var count int
+	if err := s.db.QueryRow(`SELECT (SELECT count(*) FROM node_samples)+(SELECT count(*) FROM node_machine)`).Scan(&count); err != nil || count != 0 {
+		t.Fatal("deleted node metrics retained")
+	}
 	beat("edge-1", 403)
 	client.CloseIdleConnections()
 	beat("edge-1", 0)

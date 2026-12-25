@@ -2,14 +2,32 @@ import {Server, Users, Wallet, Boxes, RefreshCw} from 'lucide-react';
 import {StatCard, PageHeader} from '@/components/shared';
 import {useState} from 'react';
 import {center} from '@/api/center';
-import type {TrendPoint} from '@/api/contracts';
+import type {TrendPoint, CreditFlow} from '@/api/contracts';
+import {FlowChart} from './FlowChart';
 import {Notice, useResource} from '@/components/shared';
 import {accountState, healthClass} from '@/labels';
 import {amount, formatTime} from '@/utils';
 import './overview.css';
 
-function Chart({points}: {points: TrendPoint[]}) {
-  const [metric, choose] = useState<'balance' | 'cost'>('balance');
+type Metric = 'flow' | 'balance' | 'cost';
+function Chart({points, flow, metric, choose}: {
+  points: TrendPoint[]; flow?: CreditFlow; metric: Metric; choose: (metric: Metric) => void;
+}) {
+  return (
+    <div className="plot">
+      <div className="chips" role="group" aria-label="积分指标">
+        {(['flow', 'cost', 'balance'] as const).map(k => (
+          <button key={k} aria-pressed={metric === k} className={'chip xs ' + (metric === k ? 'on' : '')} onClick={() => choose(k)}>
+            {{flow: '积分收支', balance: '可调度余额', cost: '确认消耗'}[k]}
+          </button>
+        ))}
+      </div>
+      {metric === 'flow' ? <FlowChart flow={flow} /> : <HistoryChart key={metric} points={points} metric={metric} />}
+    </div>
+  );
+}
+
+function HistoryChart({points, metric}: {points: TrendPoint[]; metric: Exclude<Metric, 'flow'>}) {
   const [hover, focus] = useState<number>();
   const values = points.map((p) => p[metric]);
   const samples = values.filter(v => v != null).map(Number);
@@ -23,15 +41,8 @@ function Chart({points}: {points: TrendPoint[]}) {
   const index = hover ?? values.reduce<number>((last, v, i) => (v == null ? last : i), -1);
   const p = points[index];
   return (
-    <div className="plot">
+    <div>
       <div className="plot-info">
-        <div className="chips">
-          {(['balance', 'cost'] as const).map((k) => (
-            <button key={k} className={'chip xs ' + (metric === k ? 'on' : '')} onClick={() => choose(k)}>
-              {k === 'balance' ? '可调度余额' : '确认消耗'}
-            </button>
-          ))}
-        </div>
         <span aria-live="polite">
           {p
             ? `${formatTime(p.at)} 起 · ${p[metric] == null ? '无记录' : amount(p[metric]) + ' 积分'}${metric === 'balance' && p.unknown ? ' · 未计入 ' + p.unknown + ' 个账号' : ''}`
@@ -126,7 +137,9 @@ function Chart({points}: {points: TrendPoint[]}) {
     </div>
   );
 }
-function Details({range, set}: {range: string; set: (range: string) => void}) {
+function Details({range, set, metric, choose}: {
+  range: string; set: (range: string) => void; metric: Metric; choose: (metric: Metric) => void;
+}) {
   const t = useResource(() => center.trend(range));
   return (
     <div className="trend-grid">
@@ -135,13 +148,13 @@ function Details({range, set}: {range: string; set: (range: string) => void}) {
           <h3>积分走势</h3>
           <span className="grow" />
           {['24h', '7d'].map((k) => (
-            <button key={k} className={'xs ' + (range === k ? 'primary' : '')} onClick={() => set(k)}>
+            <button key={k} aria-pressed={range === k} className={'xs ' + (range === k ? 'primary' : '')} onClick={() => set(k)}>
               {k === '24h' ? '24 小时' : '7 天'}
             </button>
           ))}
         </header>
         <Notice {...t} loading={!t.data && t.loading} />
-        {t.data && (t.data.points.length ? <Chart points={t.data.points} /> : <div className="empty">暂无积分记录</div>)}
+        {t.data && (t.data.points.length ? <Chart points={t.data.points} flow={t.data.flow} metric={metric} choose={choose} /> : <div className="empty">暂无积分记录</div>)}
       </div>
       <div className="box limits">
         {t.data ? (<>
@@ -168,7 +181,8 @@ function Details({range, set}: {range: string; set: (range: string) => void}) {
   );
 }
 export default function Overview() {
-  const [range, set] = useState('24h');
+  const [range, set] = useState('7d');
+  const [metric, choose] = useState<Metric>('flow');
   const s = useResource(() => Promise.all([center.overview(), center.nodes(), center.accounts()]));
   if (!s.data) return <Notice {...s} />;
   const [o, nodes, accounts] = s.data;
@@ -186,7 +200,7 @@ export default function Overview() {
         <StatCard href="#usage" icon={Wallet} label="可调度积分" tone="warn" value={amount(o.knownCredits)} hint={`${o.unknownBalances} 个余额未知`} />
         <StatCard href="#models" icon={Boxes} label="可用模型" tone="accent" value={o.models.length} hint="国内版模型目录" />
       </div>
-      <Details key={range} range={range} set={set} />
+      <Details key={range} range={range} set={set} metric={metric} choose={choose} />
       <div className="issues">
         <div className="box">
           <header>

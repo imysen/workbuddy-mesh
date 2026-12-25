@@ -1,6 +1,6 @@
 # WorkBuddy Mesh 国内版
 
-> 中控 v1.1.1 / Worker v1.0.0：可选[局域网独立登录](deploy/README.md#局域网独立登录)，可与一门同时启用。支持通过 Compose 首次初始化管理员密码、接入一门及独立内网推理端口。中控与 Worker 独立发版，兼容性按最低 Worker 版本和协议判断。国内模型目录按需查询、DDNS 换址恢复、自动节点接入、激活版本、总览、日志和公共 CDN 见 [运维说明](docs/mesh-operations.md)。首次上线请使用 [CNB 发布指南](docs/cnb-release.md) 与可选的 [S3 模板](docs/cnb-secret.example.yml)。下文离线打包的四文件桶目录不适用于 CNB。
+> 中控 v1.2.0 / Worker v1.2.0：可选[局域网独立登录](deploy/README.md#局域网独立登录)，可与一门同时启用。支持通过 Compose 首次初始化管理员密码、接入一门及独立内网推理端口。中控与 Worker 独立发版，兼容性按最低 Worker 版本和协议判断。国内模型目录按需查询、DDNS 换址恢复、自动节点接入、激活版本、总览、日志和公共 CDN 见 [运维说明](docs/mesh-operations.md)。首次上线请使用 [CNB 发布指南](docs/cnb-release.md) 与可选的 [S3 模板](docs/cnb-secret.example.yml)。下文离线打包的四文件桶目录不适用于 CNB。
 
 
 NAS 上运行一个调度中心和独立构建的 React 管理站。边缘节点只运行 Worker。用同一条安装命令，选 `1` 安装二进制 + systemd，选 `2` 部署 Docker Compose 容器。两个发行包可以分别更新，不需要部署一门、WorkBuddy Manager 或旧面板。
@@ -59,7 +59,7 @@ python scripts/verify-release.py dist/v0.2.2
 | 产物（`dist/v0.2.2/`） | 去向 |
 |---|---|
 | `mesh-center-linux-amd64.tar.gz` 和 `CENTER.SHA256` | 交给 J4125；解压后用包内 Compose 离线构建并启动中控镜像。归档不是 `docker load` 镜像。 |
-| `bucket/` | 仅将其中四个文件上传到 HTTPS 存储桶的同一版本目录。包括安装脚本、amd64 和 arm64 节点归档、校验和。 |
+| `bucket/` | 仅将其中五个文件上传到 HTTPS 存储桶的同一版本目录。包括安装脚本、amd64、arm64 和 armv7 节点归档、校验和。 |
 | `release.json` | 可信本地清单，初次已包含在中控包中。只更新 Worker 时同步给 NAS。 |
 
 v0.2.2 在 Worker 发布包内加入 Docker 部署文件；两种模式共用同一个架构对应的程序和配对流程。Docker 模式要求节点已安装 Docker Engine 和 Compose v2，构建时无需拉取基础镜像。具体检查范围见[验收记录](TASK_PLAN.md)。真实 WorkBuddy 手机确认、真实模型和扣费需要在接入授权节点后核实。没有内置演示账号或生产凭据。

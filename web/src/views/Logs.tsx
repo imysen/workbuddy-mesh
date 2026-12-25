@@ -1,3 +1,4 @@
+import {Choice} from '@/components/Choice';
 import {useState} from 'react';
 import {center} from '@/api/center';
 import type {Execution, ExecutionFilter, Settlement} from '@/api/contracts';
@@ -11,6 +12,7 @@ const reasons: Record<string,[string,string]> = {
   credentialRevoked:['critical','凭据已撤销'], authorizationRequired:['waiting','鉴权 401 · 待核验'],
   sessionDead:['critical','会话异常 · 12153'], accountRestricted:['critical','账号受限'],
   gatewayAuth:['review','网关鉴权异常'], networkError:['review','网络异常'], upstreamError:['review','上游异常'],
+  firstFrameTimeout:['review','首帧等待超时'], incompleteResponse:['review','响应中断'],
   modelLimited:['waiting','模型限流'], upstreamQueued:['waiting','请求限流'], quotaExhausted:['neutral','积分耗尽'],
   staleOwner:['node','租约或归属已变化'], authorizationExpired:['critical','授权已过期'],
 };
@@ -80,10 +82,10 @@ export default function Logs() {
             value={q}
             onChange={(e) => type(e.target.value)}
           />
-          <select
+          <Choice
             aria-label="调用密钥"
             value={draft.keyId || ''}
-            onChange={(e) => change({...draft, keyId: e.target.value})}
+            onValueChange={selectedValue => change({...draft, keyId: selectedValue})}
           >
             <option value="">全部密钥</option>
             {keys.data?.map((k) => (
@@ -91,7 +93,7 @@ export default function Logs() {
                 {k.name} · {k.prefix}…
               </option>
             ))}
-          </select>
+          </Choice>
           {(['model', 'nodeId', 'accountRef'] as const).map((field, i) => (
             <input
               key={field}
@@ -226,7 +228,7 @@ function History({
                         </div>
                       </td>
                       <td data-l="模型">
-                        <code>{r.model}</code>
+                        <code>{r.model.replace(/^cn:/, '')}</code>
                       </td>
                       <td data-l="节点/账号">
                         <div>{r.nodeId}</div>
@@ -243,6 +245,7 @@ function History({
                       </td>
                       <td className="num r" data-l="积分">
                         {amount(settledCost(r))}
+                        {r.estimatedCny != null && <div className="sub">估算 ¥{r.estimatedCny.toFixed(6)}</div>}
                       </td>
                       <td data-l="结算">
                         <span className={settlementTagClass(r.settlement)}>
@@ -311,7 +314,7 @@ function Receipt({row: r, close, update}: {row: Execution; close: () => void; up
           ['执行 ID', r.executionId],
           ['调用密钥', r.keyName || '未知'],
           ['Key ID', r.keyId || '—'],
-          ['模型', r.model],
+          ['模型', r.model.replace(/^cn:/, '')],
           ['节点', r.nodeId],
           ['派单账号', r.accountRef],
           ['实际执行账号', receipt?.actualAccountRef ?? '未知'],
@@ -322,12 +325,14 @@ function Receipt({row: r, close, update}: {row: Execution; close: () => void; up
           ['执行阶段', receipt ? phases[receipt.phase] : '等待回执'],
           ['执行结果', resultOf(r)],
           ['错误代码', receipt?.errorCode || '—'],
+          ...(receipt?.retryAfterSeconds ? [['冷却至', timestamp(new Date(Date.parse(receipt.finishedAt) + receipt.retryAfterSeconds * 1000).toISOString())] as [string,string]] : []),
           [
             '输入 / 输出 Token',
             `${amount(receipt?.usage?.inputTokens)} / ${amount(receipt?.usage?.outputTokens)}`,
           ],
           ['结算状态', settlements[r.settlement]],
           ['消耗积分', amount(settledCost(r))],
+          ['参考价估算', r.estimatedCny == null ? '—' : `¥${r.estimatedCny.toFixed(8)}（${receipt?.usage?.cachedTokens == null ? '未上报缓存，按未命中估算' : `命中 ${receipt.usage.cachedTokens} Token`}）`],
           ['凭证编号', r.supplement?.evidenceRef ?? '—'],
           ['补录时间', r.supplementedAt ? timestamp(r.supplementedAt) : '—'],
         ]}

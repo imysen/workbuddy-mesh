@@ -70,6 +70,18 @@ func usageOf(op string, raw json.RawMessage) (*Usage, error) {
 	if src := fields[output]; src != nil && json.Unmarshal(src, &u.OutputTokens) != nil {
 		return nil, ErrInvalidResponse
 	}
+	var details struct {
+		Cached *int64 `json:"cached_tokens"`
+	}
+	if raw := fields[input+"_details"]; raw != nil {
+		_ = json.Unmarshal(raw, &details)
+	}
+	if details.Cached == nil {
+		_ = json.Unmarshal(fields["prompt_cache_hit_tokens"], &details.Cached)
+	}
+	if details.Cached != nil && *details.Cached >= 0 && (u.InputTokens == nil || *details.Cached <= *u.InputTokens) {
+		u.CachedTokens = details.Cached
+	}
 	if src := fields["credits"]; src != nil && json.Unmarshal(src, &u.Credits) != nil {
 		// A numeric JSON decimal must not go through float64 before billing.
 		value := string(src)
@@ -101,6 +113,12 @@ func mergeUsage(prev, next *Usage) *Usage {
 	}
 	if next.OutputTokens != nil {
 		result.OutputTokens = next.OutputTokens
+	}
+	if next.CachedTokens != nil {
+		result.CachedTokens = next.CachedTokens
+	}
+	if result.CachedTokens != nil && result.InputTokens != nil && *result.CachedTokens > *result.InputTokens {
+		result.CachedTokens = nil
 	}
 	if next.Credits != nil {
 		result.Credits = next.Credits

@@ -58,9 +58,13 @@ func (t *authorization) finish(status, code, ref string) {
 	t.Progress.VerificationURI = ""
 
 }
+
+// Only an abandoned task expires locally. The provider decides QR validity.
+const scanIdleTimeout = 10 * time.Minute
+
 func (e *engine) expireLocked(t *authorization) bool {
 	if t.Progress.Status == "pending" && !t.Progress.ExpiresAt.After(time.Now()) {
-		t.finish("expired", "authorizationExpired", "")
+		t.finish("failed", "scanInactive", "")
 		return true
 	}
 	return false
@@ -112,7 +116,7 @@ func (e *engine) authorize(w http.ResponseWriter, r *http.Request) {
 		bad(w, 503, "providerUnavailable")
 		return
 	}
-	progress := p.AuthorizationProgress{AuthorizationID: in.AuthorizationID, NodeID: in.NodeID, Status: "pending", ExpiresAt: time.Now().UTC().Add(10 * time.Minute)}
+	progress := p.AuthorizationProgress{AuthorizationID: in.AuthorizationID, NodeID: in.NodeID, Status: "pending", ExpiresAt: time.Now().UTC().Add(scanIdleTimeout)}
 	t := &authorization{Request: in, Progress: progress}
 	e.state.Tasks[in.AuthorizationID] = t
 	{
@@ -120,19 +124,15 @@ func (e *engine) authorize(w http.ResponseWriter, r *http.Request) {
 		e.mu.Unlock()
 		ctx, cancel := context.WithTimeout(r.Context(), 7*time.Second)
 		defer cancel()
-		uri, expires, opaque, f := e.adapter.Begin(ctx, in)
+		uri, opaque, f := e.adapter.Begin(ctx, in)
 		e.mu.Lock()
 		t.starting = false
 		if t.Progress.Status != "pending" { /* cancelled while waiting for upstream */
-		} else if f.code != "" || len(opaque) == 0 || !expires.After(time.Now()) || !e.activeLocked() || in.Epoch != e.state.Epoch {
+		} else if f.code != "" || len(opaque) == 0 || !e.activeLocked() || in.Epoch != e.state.Epoch {
 			t.finish("failed", "authorizationFailed", "")
 		} else {
 			t.Opaque = opaque
 			t.Progress.VerificationURI = uri
-
-			if expires.Before(progress.ExpiresAt) {
-				t.Progress.ExpiresAt = expires.UTC()
-			}
 			if t.Progress.Validate() != nil {
 				t.finish("failed", "invalidAuthorization", "")
 			}
@@ -162,6 +162,14 @@ func (e *engine) progress(w http.ResponseWriter, r *http.Request) {
 	}
 	if e.expireLocked(t) {
 		_ = e.saveLocked()
+	} else if t.Progress.Status == "pending" && time.Until(t.Progress.ExpiresAt) <= scanIdleTimeout-time.Minute {
+		// Only a progress request from Center renews the task. Batch vault writes.
+		t.Progress.ExpiresAt = time.Now().UTC().Add(scanIdleTimeout)
+		if e.saveLocked() != nil {
+			e.mu.Unlock()
+			bad(w, 503, "storage")
+			return
+		}
 	}
 	progress := t.Progress
 	e.mu.Unlock()

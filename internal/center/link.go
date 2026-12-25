@@ -188,6 +188,9 @@ func claim(tx *sql.Tx, in p.OwnershipRequest, now time.Time) (p.OwnershipRespons
 		return out, nil
 	}
 	if in.AccountRef == "" {
+		if err := checkAccountLimit(tx, in.NodeID, false, now); err != nil {
+			return out, err
+		}
 		out.AccountRef = "acct_" + token()[:16]
 	}
 	out.OwnerEpoch++
@@ -214,8 +217,15 @@ func (s *server) snapshot(w http.ResponseWriter, r *http.Request) {
 	if !readInternal(w, r, &in) {
 		return
 	}
+	var capLimit, emptySeconds int
 	sig := hashText(jsonText(in))
 	err := s.peerWrite(r, in.NodeID, true, func(tx *sql.Tx, _ bool) error {
+		pol, err := readPolicy(tx)
+		if err != nil {
+			return err
+		}
+		capLimit = pol.Advanced.Concurrency
+		emptySeconds = pol.Advanced.EmptySeconds
 		var seq, generated int64
 		var old string
 		if err := tx.QueryRow(`SELECT seq,digest,generated FROM runtime WHERE node=? AND epoch=?`, in.NodeID, in.Epoch).Scan(&seq, &old, &generated); err != nil {
@@ -233,11 +243,17 @@ func (s *server) snapshot(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, a := range in.Accounts {
 			// A snapshot may already be on the wire when an administrator disables the account.
-			var disabled bool
-			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM accounts WHERE ref=? AND node=? AND owner=? AND enabled=0)`, a.AccountRef, in.NodeID, a.OwnerEpoch).Scan(&disabled); err != nil {
+			var enabled bool
+			var previous string
+			var lastObserved int64
+			err := tx.QueryRow(`SELECT enabled,info,observed FROM accounts WHERE ref=? AND node=? AND owner=?`, a.AccountRef, in.NodeID, a.OwnerEpoch).Scan(&enabled, &previous, &lastObserved)
+			if errors.Is(err, sql.ErrNoRows) {
+				return conflict("快照中的账号不属于当前租约")
+			}
+			if err != nil {
 				return err
 			}
-			if disabled {
+			if !enabled {
 				continue
 			}
 			var observed int64
@@ -258,14 +274,21 @@ func (s *server) snapshot(w http.ResponseWriter, r *http.Request) {
 			if n, _ := res.RowsAffected(); n != 1 {
 				return conflict("快照中的账号不属于当前租约，或余额观测已过期")
 			}
+			if observed > lastObserved && lastObserved != 0 {
+				if err := recordCreditChange(tx, previous, a); err != nil {
+					return err
+				}
+			}
 		}
-		_, err := tx.Exec(`UPDATE runtime SET seq=?,digest=?,generated=?,state=?,models=?,capacity=?,in_flight=? WHERE node=?`, in.Sequence, sig, in.GeneratedAt.UnixMilli(), in.State, jsonText(in.Models), in.Capacity, in.InFlight, in.NodeID)
+		_, err = tx.Exec(`UPDATE runtime SET seq=?,digest=?,generated=?,state=?,models=?,capacity=?,in_flight=? WHERE node=?`, in.Sequence, sig, in.GeneratedAt.UnixMilli(), in.State, jsonText(in.Models), in.Capacity, in.InFlight, in.NodeID)
 		return err
 	})
 	if err != nil {
 		report(w, err)
 		return
 	}
+	w.Header().Set("X-Mesh-Empty-Seconds", jsonText(emptySeconds))
+	w.Header().Set("X-Mesh-Concurrency", jsonText(capLimit))
 	w.WriteHeader(204)
 }
 

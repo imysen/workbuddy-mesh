@@ -1,3 +1,4 @@
+import {Choice} from '@/components/Choice';
 import {useState} from 'react';
 import {center, type AssetSettings} from '@/api/center';
 import {Notice, pushToast, useAction} from '@/components/shared';
@@ -37,14 +38,14 @@ export function AssetPanel({config, refresh}: {config: AssetSettings; refresh: (
           <div className="grid2">
             <label className="fld">
               <span className="lb">一门入口加载方式</span>
-              <select aria-label="前端资源加载方式" value={value.mode} onChange={(e) => {
+              <Choice aria-label="前端资源加载方式" value={value.mode} onValueChange={selectedValue => {
                 a.clear();
-                setDraft({...value, mode: e.target.value as AssetSettings['mode']});
+                setDraft({...value, mode: selectedValue as AssetSettings['mode']});
               }}>
                 <option value="inherit">跟随编排（默认）</option>
                 <option value="local">仅本地</option>
                 <option value="custom">自定义 CDN</option>
-              </select>
+              </Choice>
               <span className="hint">内网直连始终使用本地资源，CDN 异常时可从内网改回。</span>
             </label>
             {value.mode === 'custom' && (
@@ -58,7 +59,7 @@ export function AssetPanel({config, refresh}: {config: AssetSettings; refresh: (
             )}
             {dirty && !stale && (
               <label className="fld">
-                <span className="lb">中控管理员密码</span>
+                <span className="lb">中控密码或动态码</span>
                 <input type="password" name="cdnPassword" autoComplete="current-password" required />
               </label>
             )}

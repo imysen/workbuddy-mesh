@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -186,19 +187,28 @@ func (e *engine) take(in p.ExecutionRequest, model string, v *p.ExecutionProgres
 	fail := func(code string, status int) (*localAccount, credential, failure) {
 		return nil, credential{}, failure{code, status, 0}
 	}
-	if !in.Deadline.After(now) || in.Deadline.After(now.Add(6*time.Minute)) {
+	limit := 1
+	timeout := 6 * time.Minute
+	if in.Options != nil {
+		limit = in.Options.Concurrency
+		if limit == 0 {
+			limit = nodeCapacity
+		}
+		timeout = max(timeout, time.Duration(in.Options.FirstSeconds+180)*time.Second)
+	}
+	if !in.Deadline.After(now) || in.Deadline.After(now.Add(timeout)) {
 		return fail("invalidDeadline", 504)
 	}
 	if !e.activeLocked() || in.Epoch != e.state.Epoch || a == nil || a.Ref != in.AccountRef || in.OwnerEpoch != a.Owner || !a.leased(now) {
 		return fail("staleOwner", 409)
 	}
-	if e.total >= nodeCapacity || a.inFlight > 0 || a.refreshing {
+	if e.total >= nodeCapacity || a.inFlight >= limit || a.refreshing {
 		return fail("capacity", 429)
 	}
-	if a.Limited[model].After(now) {
+	if a.Limited[model].After(now) || a.Limited["cn:"+model].After(now) {
 		return fail("modelLimited", 429)
 	}
-	if a.State != "ready" || e.adapter == nil || !slices.Contains(a.Models, model) || !usable(a, now) || a.Secret.ExpiresAt != nil && !a.Secret.ExpiresAt.After(now.Add(leaseMargin)) {
+	if a.State != "ready" || e.adapter == nil || (!slices.Contains(a.Models, model) && !slices.Contains(a.Models, "cn:"+model)) || !usable(a, now) || a.Secret.ExpiresAt != nil && !a.Secret.ExpiresAt.After(now.Add(leaseMargin)) {
 		return fail("accountUnavailable", 503)
 	}
 	next := *v
@@ -215,6 +225,17 @@ func (e *engine) execute(w http.ResponseWriter, r *http.Request) {
 	var in p.ExecutionRequest
 	if !readJSON(w, r, 6*p.MaxRequestBytes+16384, &in) {
 		return
+	}
+	if raw := r.Header.Get("X-Mesh-Options"); raw != "" {
+		var opts p.ExecutionOptions
+		if len(raw) > 4096 || p.Decode([]byte(raw), &opts) != nil || !opts.Valid() {
+			bad(w, 400, "invalidOptions")
+			return
+		}
+		in.Options = &opts
+		if ip := net.ParseIP(r.Header.Get("X-Mesh-Client-IP")); opts.ForwardIP && ip != nil {
+			in.ClientIP = ip.String()
+		}
 	}
 	if in.NodeID != e.svc.cfg.NodeID {
 		bad(w, 403, "wrongNode")
@@ -247,29 +268,21 @@ func (e *engine) execute(w http.ResponseWriter, r *http.Request) {
 	outcome := "unknown"
 	f = failure{"outcomeUnknown", 502, 0}
 	defer func() {
-		if ctx.Err() != nil && outcome != "succeeded" {
+		if ctx.Err() != nil && outcome != "succeeded" && (f.code == "outcomeUnknown" || f.code == "networkError" || f.code == "incompleteResponse") {
 			outcome = "unknown"
 			f = failure{"clientDisconnected", 502, 0}
 		}
-		rec := finalRecord(v, a.Ref, outcome, f.code, usage)
-		rec.RetryAfterSeconds = f.wait
+		if in.Options == nil && usage != nil {
+			usage.CachedTokens = nil
+		}
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		a.inFlight--
 		e.total--
-		if f.code == "modelLimited" {
-			if a.Limited == nil {
-				a.Limited = map[string]time.Time{}
-			}
-			a.Limited[meta.Model] = time.Now().Add(time.Duration(f.wait) * time.Second)
-			_ = e.saveLocked()
-		} else if outcome == "succeeded" {
-			a.NeedsBalance = true
-			_ = e.saveLocked()
-		} else if f.code != "" && f.code != "clientDisconnected" {
-			a.fail(f)
-			_ = e.saveLocked()
-		}
+		a.finishChat(meta.Model, outcome, &f, in.Options, time.Now())
+		_ = e.saveLocked()
+		rec := finalRecord(v, a.Ref, outcome, f.code, usage)
+		rec.RetryAfterSeconds = f.wait
 		if err := e.persist(rec); err != nil {
 			e.broken = true
 		}
@@ -280,9 +293,12 @@ func (e *engine) execute(w http.ResponseWriter, r *http.Request) {
 		if result.code != "" {
 			f = result
 		}
-		if f.code != "networkError" && f.code != "incompleteResponse" && f.code != "upstreamError" {
+		if f.code != "networkError" && f.code != "incompleteResponse" && f.code != "upstreamError" && f.code != "firstFrameTimeout" {
 			outcome = "failed"
 		}
+		e.mu.Lock()
+		a.previewWait(meta.Model, &f, in.Options, time.Now())
+		e.mu.Unlock()
 		reject(w, f, v.Phase)
 		return
 	}

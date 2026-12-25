@@ -40,8 +40,8 @@ CNB 在一个公开代码仓内保留源码、Release、版本清单和 Docker �
 
 | 位置 | 产物 |
 |---|---|
-| `docker.cnb.cool/<组织>/workbuddy-mesh/` | center（linux/amd64）和 worker（linux/amd64、linux/arm64），清单保存镜像摘要。 |
-| CNB 公开 Release | `install.sh`、`mesh-worker-linux-amd64.tar.gz`、`mesh-worker-linux-arm64.tar.gz`、`SHA256SUMS`、`latest.json` 和兼容旧格式的 `release.json`。 |
+| `docker.cnb.cool/<组织>/workbuddy-mesh/` | center（linux/amd64）和 worker（linux/amd64、linux/arm64、linux/arm/v7），清单保存镜像摘要。 |
+| CNB 公开 Release | `install.sh`、`mesh-worker-linux-amd64.tar.gz`、`mesh-worker-linux-arm64.tar.gz`、`mesh-worker-linux-armv7.tar.gz`、`SHA256SUMS`、`latest.json` 和兼容旧格式的 `release.json`。 |
 | 公开源码仓 main | `latest.json`（中控的版本源）和 `install.sh`。 |
 | 存储桶（可选） | 又拍云使用 `mesh/install/<SHA-256>/install.sh`，保留旧脚本供历史清单使用；S3 仍用 `mesh/install.sh` 不缓存；`PUBLISH_WEB_ASSETS=1` 时另有 `mesh/web/assets/` 下的哈希资源，缓存一年 immutable。另有维护索引，不含发布清单、二进制、镜像、HTML、固定图标、API、密钥或含私钥的一次性入网脚本。 |
 
@@ -67,7 +67,7 @@ CNB 在一个公开代码仓内保留源码、Release、版本清单和 Docker �
 1. 完成公开仓 main 首次推送。检查 Go vet/test、流水线自测、pnpm 冻结安装、前端测试和构建。普通提交不发布。
 2. 推荐在最新 main 提交上手动触发 `web_trigger`，默认自动选版本。也可以推送组合标签，例如 `c0.3.0-rc.4-w0.3.0-rc.4`。两种方式均要求最新 main；不再使用单一 `v*` 标签。RC 会更新清单，不会自动激活到 NAS。
 3. 先发布镜像和附件、上传可选桶文件，再匿名下载比对，最后提交 `latest.json` 和 `install.sh` 到 main。失败时旧清单不前移，已上传部分可能保留，排障后使用新版本。发布成功后本地下一次推送前先同步远端 main。
-4. 在 NAS 拉取带摘要的中控镜像，检查 `latest.json` 与两个架构的下载、镜像匿名拉取和 CDN 跨域加载，再同步并激活，优先在一台测试节点验证安装和升级。
+4. 在 NAS 拉取带摘要的中控镜像，检查 `latest.json` 与三个架构的下载、镜像匿名拉取和 CDN 跨域加载，再同步并激活，优先在一台测试节点验证安装和升级。
 
 平台参考：[密钥文件引用](https://docs.cnb.cool/zh/build/file-reference.md)、[构建变量](https://docs.cnb.cool/zh/build/build-in-env.md)、[制品权限](https://docs.cnb.cool/zh/artifact/intro.md)、[Release API](https://api.cnb.cool/swagger.json)。
 

@@ -1,287 +1,368 @@
-import {Activity, ArrowDown, ArrowUp, Coins} from 'lucide-react';
-import {StatCard} from '@/components/shared';
-import {useState} from 'react';
-import {center} from '@/api/center';
-import type {Execution} from '@/api/contracts';
-import {Notice, useResource} from '@/components/shared';
-import {amount} from '@/utils';
+import {useEffect, useState} from 'react';
+import {
+  Activity,
+  CalendarDays,
+  Coins,
+  Cpu,
+  KeyRound,
+  RefreshCw,
+  Server,
+  TrendingUp,
+  UserRound,
+  type LucideIcon,
+} from 'lucide-react';
+import {center, type UsageCount, type UsageData, type UsageEntry} from '@/api/center';
+import {Choice} from '@/components/Choice';
+import {Notice, PageHeader, StatCard, useResource} from '@/components/shared';
+import './usage.css';
 
-interface DayBucket {
-  day: string;
-  requests: number;
-  failed: number;
-}
+const day = 86400000;
+const date = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+const fmt = (v: number) => v.toLocaleString('zh-CN', {maximumFractionDigits: 4});
+const tokens = (row: UsageCount) => row.input + row.output;
+const money = (row: UsageCount) => (row.priced ? '¥' + fmt(row.cost) : '—');
+const short = (n: number) =>
+  n >= 1000000
+    ? fmt(Math.round(n / 100000) / 10) + 'M'
+    : n >= 1000
+      ? fmt(Math.round(n / 100) / 10) + 'k'
+      : fmt(n);
+const ranges = [
+  ['1', '今日'],
+  ['yesterday', '昨日'],
+  ['7', '近 7 天'],
+  ['14', '近 14 天'],
+  ['30', '近 30 天'],
+  ['90', '近 90 天'],
+  ['custom', '自定义'],
+] as const;
 
-function UsageBarChart({rows, clipped, loading}: {rows: Execution[]; clipped: boolean; loading: boolean}) {
-  const start = new Date();
-  start.setHours(0, 0, 0, 0);
-  start.setDate(start.getDate() - 13);
-
-  const daily = new Map<string, DayBucket>();
-  for (let i = 0; i < 14; i++) {
-    const d = new Date(start.getTime() + i * 86400000);
-    const key = d.toLocaleDateString('zh-CN', {month: '2-digit', day: '2-digit'});
-    daily.set(key, {day: key, requests: 0, failed: 0});
-  }
-
-  for (const row of rows) {
-    const d = new Date(row.createdAt);
-    if (d < start) continue;
-    const key = d.toLocaleDateString('zh-CN', {month: '2-digit', day: '2-digit'});
-    const entry = daily.get(key);
-    if (!entry) continue;
-    entry.requests++;
-    if (row.receipt?.outcome === 'rejected' || row.receipt?.outcome === 'failed') {
-      entry.failed++;
-    }
-  }
-
-  const series = Array.from(daily.values());
-  const total = series.reduce((sum, item) => sum + item.requests, 0);
-  const maxVal = Math.max(1, ...series.map((item) => item.requests));
-  const avgVal = total / series.length;
-
-  const W = 1000;
-  const H = 200;
-  const padL = 42;
-  const padR = 16;
-  const padT = 18;
-  const padB = 28;
-  const plotW = W - padL - padR;
-  const plotH = H - padT - padB;
-  const step = plotW / series.length;
-  const barW = Math.max(12, Math.min(36, step * 0.56));
-  const yOf = (v: number) => padT + plotH - (v / maxVal) * plotH;
-
+export default function Stats() {
+  const [range, setRange] = useState('1');
+  const [today, setToday] = useState(() => date(Date.now() + 8 * 3600000));
+  useEffect(() => {
+    const sync = () => setToday(date(Date.now() + 8 * 3600000));
+    const timer = window.setInterval(sync, 30000);
+    document.addEventListener('visibilitychange', sync);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', sync);
+    };
+  }, []);
+  const prior = (n: number) => date(Date.parse(today) - n * day);
+  const [from, startAt] = useState(prior(6));
+  const [to, endAt] = useState(today);
+  const start = range === 'custom' ? from : prior(range === 'yesterday' ? 1 : Number(range) - 1);
+  const end = range === 'custom' ? to : range === 'yesterday' ? prior(1) : today;
+  const valid = start && end && end >= start && end <= today && start >= prior(89);
+  const [revision, reload] = useState(0);
   return (
-    <div className="uschart">
-      <div className="uschart-hd">
-        <span className="lb">近 14 天调用趋势</span>
-        <span className="note">{clipped ? '仅统计最近 200 条记录' : `共 ${total} 次请求`}</span>
-        <span className="grow" />
-        <span className="legend">
-          <i className="sw sw-p" />
-          成功/进行中
-          <i className="sw sw-e" />
-          失败
-          <i className="sw sw-t" />
-          日均
-        </span>
-      </div>
-      <div className="uschart-body">
-        {total === 0 ? (
-          <div className="us-empty">{loading ? '加载中…' : '近 14 天暂无调用记录'}</div>
-        ) : (
-          <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label="近 14 天调用趋势柱状图">
-            {[0, 0.5, 1].map((ratio) => {
-              const y = padT + plotH * (1 - ratio);
-              const val = Math.round(maxVal * ratio);
-              return (
-                <g key={ratio}>
-                  <line x1={padL} y1={y} x2={W - padR} y2={y} className={ratio === 0 ? 'ax' : 'gl'} />
-                  <text x={padL - 6} y={y + 3} textAnchor="end" className="tk">
-                    {val}
-                  </text>
-                </g>
-              );
-            })}
-            <line x1={padL} y1={yOf(avgVal)} x2={W - padR} y2={yOf(avgVal)} className="avg" />
-            {series.map((item, idx) => {
-              const cx = padL + idx * step + step / 2;
-              const x = cx - barW / 2;
-              const okCount = Math.max(0, item.requests - item.failed);
-              const totalH = (item.requests / maxVal) * plotH;
-              const failH = (item.failed / maxVal) * plotH;
-              const okH = Math.max(0, totalH - failH);
-              const yTop = padT + plotH - totalH;
-              return (
-                <g key={item.day}>
-                  {okCount > 0 && (
-                    <rect
-                      x={x}
-                      y={yTop + failH}
-                      width={barW}
-                      height={okH}
-                      rx={2}
-                      fill="var(--accent)"
-                    >
-                      <title>{`${item.day}：总请求 ${item.requests}，失败 ${item.failed}`}</title>
-                    </rect>
-                  )}
-                  {item.failed > 0 && (
-                    <rect
-                      x={x}
-                      y={yTop}
-                      width={barW}
-                      height={failH}
-                      rx={2}
-                      fill="var(--bad)"
-                    >
-                      <title>{`${item.day}：总请求 ${item.requests}，失败 ${item.failed}`}</title>
-                    </rect>
-                  )}
-                  {item.requests === maxVal && (
-                    <text x={cx} y={Math.max(11, yTop - 4)} textAnchor="middle" className="tk-peak">
-                      {item.requests}
-                    </text>
-                  )}
-                  <text x={cx} y={H - 8} textAnchor="middle" className="tk">
-                    {item.day}
-                  </text>
-                </g>
-              );
-            })}
-          </svg>
+    <div className="usage-page">
+      <PageHeader id="usage">
+        <Choice className="xs" value={range} onValueChange={setRange} aria-label="统计时段">
+          {ranges.map(([id, name]) => (
+            <option key={id} value={id}>
+              {name}
+            </option>
+          ))}
+        </Choice>
+        {range === 'custom' && (
+          <>
+            <input
+              type="date"
+              aria-label="开始日期"
+              value={from}
+              min={prior(89)}
+              max={today}
+              onChange={(e) => startAt(e.target.value)}
+            />
+            <input
+              type="date"
+              aria-label="结束日期"
+              value={to}
+              min={from}
+              max={today}
+              onChange={(e) => endAt(e.target.value)}
+            />
+          </>
         )}
-      </div>
+        <button onClick={() => reload((v) => v + 1)}>
+          <RefreshCw size={14} />
+          刷新
+        </button>
+      </PageHeader>
+      {valid ? (
+        <Report key={`${start}/${end}/${revision}`} start={start} end={end} today={today} />
+      ) : (
+        <p role="alert">请选择最近 90 天内的有效起止日期。</p>
+      )}
     </div>
   );
 }
-
-export default function Stats() {
-  const s = useResource(center.overview);
-  const usage = useResource(() => center.executions({limit: 200}));
-  const [dim, setDim] = useState<'model' | 'node'>('model');
-
-  const m = s.data;
-  const records = usage.data?.items ?? [];
-  const start = new Date();
-  start.setHours(0, 0, 0, 0);
-  start.setDate(start.getDate() - 13);
-  const clipped =
-    !!usage.data?.nextCursor && Date.parse(records.at(-1)?.createdAt ?? '') >= +start;
-
-  const agg = new Map<
-    string,
-    {name: string; requests: number; failed: number; input: number; output: number}
-  >();
-  for (const r of records) {
-    const key = dim === 'model' ? r.model : r.nodeId;
-    const item = agg.get(key) ?? {name: key, requests: 0, failed: 0, input: 0, output: 0};
-    item.requests++;
-    if (r.receipt?.outcome === 'failed' || r.receipt?.outcome === 'rejected') item.failed++;
-    item.input += r.receipt?.usage?.inputTokens ?? 0;
-    item.output += r.receipt?.usage?.outputTokens ?? 0;
-    agg.set(key, item);
-  }
-  const ranked = Array.from(agg.values()).sort((a, b) => b.requests - a.requests);
-
+function Report({start, end, today}: {start: string; end: string; today: string}) {
+  const source = useResource(() => center.usage(start, end));
+  const data = source.data;
+  if (!data) return <Notice {...source} />;
+  const {today: d, week: w, period: p} = data;
+  const top = Object.values(data.models).sort((a, b) => b.requests - a.requests)[0];
   return (
-    <div>
-      <Notice {...s} loading={s.loading && !m} />
-
-      <div className="box">
-        <header>
-          <h3>用量总览</h3>
-          <span className="grow" />
-          <span className="note">每 30 秒自动刷新</span>
-          <button
-            type="button"
-            className="xs"
-            onClick={() => {
-              void s.refresh();
-              void usage.refresh();
-            }}
-          >
-            刷新
-          </button>
-        </header>
-
-        {m && (
-          <div className="stats s4">
-            <StatCard icon={Activity} label="累计请求" tone="accent" value={amount(m.requestCount)} hint="总派单次数" />
-            <StatCard icon={ArrowDown} label="输入 Token" value={amount(m.inputTokens)} hint="累计 Prompt" />
-            <StatCard icon={ArrowUp} label="输出 Token" tone="good" value={amount(m.outputTokens)} hint="累计 Completion" />
-            <StatCard href="#logs?settlement=pending" icon={Coins} label="已确认消耗" tone="warn" value={amount(m.confirmedCredits)} hint={`积分 · ${m.pendingCount} 笔待核对`} />
-          </div>
-        )}
-
-        <div className="pad">
-          <Notice error={usage.error} refresh={usage.refresh} />
-          <UsageBarChart rows={records} clipped={clipped} loading={usage.loading} />
-        </div>
+    <>
+      <Notice error={source.error} refresh={source.refresh} />
+      <div className="stats s4">
+        <StatCard
+          icon={Activity}
+          label="今日请求"
+          value={fmt(d.requests)}
+          hint={`${fmt(tokens(d))} Token · ${d.failed} 失败`}
+        />
+        <StatCard
+          icon={TrendingUp}
+          label="本周请求"
+          value={fmt(w.requests)}
+          hint={`${fmt(tokens(w))} Token`}
+        />
+        <StatCard
+          icon={Coins}
+          label="今日消耗"
+          value={fmt(d.credits)}
+          hint={`本周 ${fmt(w.credits)} 积分 · 仅已确认`}
+        />
+        <StatCard
+          icon={KeyRound}
+          label="时段活跃密钥"
+          value={Object.keys(data.keys).length}
+          hint={top ? `常用 ${top.name}` : '暂无调用'}
+        />
       </div>
-
-      <div className="box">
-        <header>
-          <h3>用量明细</h3>
-          <span className="vtabs">
-            <button
-              type="button"
-              className={dim === 'model' ? 'on' : undefined}
-              onClick={() => setDim('model')}
-            >
-              按模型
-            </button>
-            <button
-              type="button"
-              className={dim === 'node' ? 'on' : undefined}
-              onClick={() => setDim('node')}
-            >
-              按节点
-            </button>
-          </span>
-          <span className="grow" />
-          <span className="note">基于最近 {records.length} 条记录</span>
-        </header>
-
-        {ranked.length ? (
-          <div className="tbl-wrap">
-            <table className="acc zebra">
+      <section>
+        <h3>
+          <Coins />
+          费用估算 <a href="#config?tab=models">查看计费价目 ↗</a>
+        </h3>
+        <div className="usage-cost">
+          {(
+            [
+              ['今日', d],
+              ['本周', w],
+              ['所选时段', p],
+            ] as const
+          ).map(([name, row]) => (
+            <div key={name}>
+              <small>{name}</small>
+              <strong>{money(row)}</strong>
+              <small>{row.requests - row.priced} 笔未计价</small>
+            </div>
+          ))}
+        </div>
+        <p>
+          按请求发生时的模型价目估算，非实际账单。所选时段 {fmt(p.requests)} 次请求，{p.pending}{' '}
+          笔积分待核对，{p.missing} 笔 Token 不完整。
+        </p>
+      </section>
+      <Trend data={data} start={start} end={end} today={today} />
+      <div className="usage-pair">
+        <Breakdown title="按模型" icon={Cpu} rows={data.models} />
+        <Breakdown title="按密钥" icon={KeyRound} rows={data.keys} />
+      </div>
+      <Breakdown title="按节点" icon={Server} rows={data.nodes} />
+      <Breakdown title="账号 × 模型" icon={UserRound} rows={data.pairs} column="模型" />
+      <Breakdown title="按账号每日汇总" icon={CalendarDays} rows={data.accounts} column="日期" />
+    </>
+  );
+}
+function Trend({data, start, end, today}: {data: UsageData; start: string; end: string; today: string}) {
+  const [hover, select] = useState<number>();
+  const hourly = start === end;
+  const count = hourly ? 24 : 1 + (Date.parse(end) - Date.parse(start)) / day;
+  const labels = Array.from({length: count}, (_, i) =>
+    hourly ? `${String(i).padStart(2, '0')}:00` : date(Date.parse(start) + i * day),
+  );
+  const series = labels.map((label) => data.buckets[label]);
+  const values = series.map((v) => (v ? tokens(v) : 0));
+  const top = Math.max(2, Math.ceil(Math.max(...values) / 2) * 2);
+  const maxCount = Math.max(1, ...series.map((v) => Math.max(v?.successful ?? 0, v?.failed ?? 0)));
+  const maxCredits = Math.max(1, ...series.map((v) => v?.credits ?? 0));
+  const step = 960 / count,
+    x = (i: number) => (i + 0.5) * step,
+    y = (v: number, max: number) => 180 - (v / max) * 172;
+  const path = (vs: number[], max: number) =>
+    vs.map((v, i) => `${i ? 'L' : 'M'}${x(i)} ${y(v, max)}`).join(' ');
+  const endIdx = end === today && hourly ? new Date(Date.now() + 8 * 3600000).getUTCHours() : count - 1;
+  const idx = hover ?? series.reduce((last, row, i) => (row ? i : last), 0);
+  const point = series[idx];
+  const text = `${labels[idx]} · 输入 ${fmt(point?.input ?? 0)} / 输出 ${fmt(point?.output ?? 0)} · 成功 ${point?.successful ?? 0} · 失败 ${point?.failed ?? 0} · ${fmt(point?.credits ?? 0)} 积分`;
+  return (
+    <section>
+      <h3>
+        <TrendingUp />
+        Token 趋势{' '}
+        <small>
+          {hourly ? start : `${start} 至 ${end}`} · 北京时间按{hourly ? '小时' : '日'}汇总
+        </small>
+      </h3>
+      {data.period.requests ? (
+        <>
+          <div className="usage-key">
+            <span>Token</span>
+            <span>成功</span>
+            <span>失败</span>
+            <span>确认消耗</span>
+          </div>
+          <div className="usage-plot">
+            <div>
+              {[top, top / 2, 0].map((v) => (
+                <small key={v}>{short(v)}</small>
+              ))}
+            </div>
+            <div className="usage-svg">
+              <svg
+                viewBox="0 0 960 184"
+                preserveAspectRatio="none"
+                role="img"
+                aria-label="Token、成功、失败与积分趋势"
+              >
+                {[8, 94, 180].map((v) => (
+                  <path key={v} d={`M0 ${v}H960`} stroke="var(--line)" strokeDasharray="3 3" />
+                ))}
+                {count <= 24 ? (
+                  values.map((v, i) => (
+                    <rect
+                      key={i}
+                      x={x(i) - Math.min(24, step * 0.36)}
+                      y={y(v, top)}
+                      width={Math.min(48, step * 0.72)}
+                      height={180 - y(v, top)}
+                      fill={hourly && today === start && i === endIdx ? 'var(--ok)' : 'var(--accent)'}
+                      opacity={i === hover ? 1 : 0.78}
+                      rx="4"
+                    />
+                  ))
+                ) : (
+                  <path
+                    d={`${path(values, top)} L${x(count - 1)} 180 L${x(0)} 180Z`}
+                    stroke="var(--accent)"
+                    fill="var(--accent-soft)"
+                  />
+                )}
+                {(['successful', 'failed', 'credits'] as const).map((k, j) => (
+                  <path
+                    key={k}
+                    d={path(
+                      series.slice(0, endIdx + 1).map((v) => v?.[k] ?? 0),
+                      j === 2 ? maxCredits : maxCount,
+                    )}
+                    fill="none"
+                    stroke={['var(--ok)', 'var(--bad)', 'var(--warn)'][j]}
+                    strokeWidth="1.7"
+                    vectorEffect="non-scaling-stroke"
+                    strokeDasharray={j === 2 ? '5 3' : undefined}
+                  />
+                ))}
+                {hover != null && <path d={`M${x(idx)} 0V180`} stroke="var(--ink-3)" strokeDasharray="3 3" />}
+              </svg>
+              <input
+                type="range"
+                min={0}
+                max={count - 1}
+                aria-label="查看时段用量"
+                aria-valuetext={text}
+                value={idx}
+                onChange={(e) => select(Number(e.target.value))}
+                onPointerMove={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect();
+                  select(
+                    Math.max(0, Math.min(count - 1, Math.floor(((e.clientX - r.left) / r.width) * count))),
+                  );
+                }}
+              />
+              <div>
+                {Array.from({length: Math.min(count, 5)}, (_, i) => {
+                  const v = labels[Math.round((i * (count - 1)) / Math.min(4, count - 1))]!;
+                  return <small key={i}>{hourly ? v : v.slice(5)}</small>;
+                })}
+              </div>
+            </div>
+          </div>
+          <p>{text}</p>
+        </>
+      ) : (
+        <div className="usage-empty">所选时段暂无请求</div>
+      )}
+    </section>
+  );
+}
+function Breakdown({
+  title,
+  icon: Icon,
+  rows,
+  column,
+}: {
+  title: string;
+  icon: LucideIcon;
+  rows: Record<string, UsageEntry>;
+  column?: string;
+}) {
+  const [size, show] = useState(10);
+  const entries = Object.entries(rows).sort(
+    ([, a], [, b]) => (column === '日期' ? b.detail.localeCompare(a.detail) : 0) || b.requests - a.requests,
+  );
+  const max = entries.reduce((m, [, r]) => Math.max(m, r.requests), 1);
+  return (
+    <section>
+      <h3>
+        <Icon />
+        {title}
+        <small>{entries.length} 项</small>
+      </h3>
+      {entries.length ? (
+        <>
+          <div className="usage-scroll">
+            <table>
               <thead>
                 <tr>
-                  <th>{dim === 'model' ? '模型' : '节点'}</th>
-                  <th className="r">请求数</th>
-                  <th className="r">失败数</th>
-                  <th className="r">输入 Token</th>
-                  <th className="r">输出 Token</th>
-                  <th>占比</th>
+                  <th>{column ? '账号' : '名称'}</th>
+                  {column && <th>{column}</th>}
+                  <th>请求</th>
+                  <th>Token</th>
+                  <th>费用</th>
+                  <th>积分</th>
                 </tr>
               </thead>
               <tbody>
-                {ranked.map((item) => {
-                  const pct = records.length ? Math.round((item.requests / records.length) * 100) : 0;
-                  return (
-                    <tr key={item.name}>
-                      <td className="wide">
-                        <code>{item.name}</code>
-                      </td>
-                      <td className="num r" data-l="请求">
-                        {item.requests}
-                      </td>
-                      <td
-                        className="num r"
-                        data-l="失败"
-                        style={{color: item.failed ? 'var(--bad)' : undefined}}
-                      >
-                        {item.failed}
-                      </td>
-                      <td className="num r" data-l="输入">
-                        {amount(item.input)}
-                      </td>
-                      <td className="num r" data-l="输出">
-                        {amount(item.output)}
-                      </td>
-                      <td data-l="占比">
-                        <div className="num" style={{fontSize: 11.5}}>
-                          {pct}%
-                        </div>
-                        <div className="us-mix">
-                          <i style={{width: `${pct}%`}} />
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
+                {entries.slice(0, size).map(([id, r], i) => (
+                  <tr key={id}>
+                    <td title={r.name}>
+                      <span>{r.name}</span>
+                      <i
+                        style={{
+                          width: `${(100 * r.requests) / max}%`,
+                          background: ['var(--accent)', 'var(--ok)', 'var(--warn)', '#a78bfa', '#ec4899'][
+                            i % 5
+                          ],
+                        }}
+                      />
+                    </td>
+                    {column && <td>{r.detail}</td>}
+                    <td title={`成功 ${r.successful}，失败 ${r.failed}`}>{fmt(r.requests)}</td>
+                    <td title={`输入 ${r.input}，输出 ${r.output}`}>
+                      {r.missing === r.requests ? '—' : short(tokens(r))}
+                    </td>
+                    <td>{money(r)}</td>
+                    <td>{r.pending === r.requests ? '—' : fmt(r.credits)}</td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>
-        ) : (
-          <div className="empty">
-            <div className="big">{usage.loading ? '加载中…' : '暂无调用数据'}</div>
-          </div>
-        )}
-      </div>
-    </div>
+          {size < entries.length && (
+            <button className="xs ghost" onClick={() => show(size + 20)}>
+              显示更多
+            </button>
+          )}
+        </>
+      ) : (
+        <div className="usage-empty">暂无数据</div>
+      )}
+    </section>
   );
 }

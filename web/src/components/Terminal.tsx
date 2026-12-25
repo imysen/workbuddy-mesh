@@ -154,7 +154,7 @@ export default function Shell({node, close}: {node: MeshNode; close: () => void}
       {status === 'idle' ? (
         <form method="post" onSubmit={connect} style={{display: 'flex', flexDirection: 'column', gap: 12}}>
           <label className="fld" style={{marginBottom: 0}}>
-            <span className="lb">中控管理员密码</span>
+            <span className="lb">中控密码或动态码</span>
             <input
               name="password"
               required

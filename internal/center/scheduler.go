@@ -41,6 +41,10 @@ type accountView struct {
 	models                   []string
 	balance, expiring        big.Rat
 	busy, nodeBusy, capacity int
+	belowFloor, explore      bool
+	lastModel                int64
+	idleBonus                big.Rat
+	unitCost                 *big.Rat
 }
 
 func (a *accountView) quota(now time.Time, pol policy) string {
@@ -122,6 +126,17 @@ func (s *server) inventory(db queryer, pol policy, now time.Time, nodeFilter str
 		if err = json.Unmarshal([]byte(models), &advertised); err != nil {
 			return nil, err
 		}
+		advertised = rawIDs(advertised)
+		a.Account.Models = rawIDs(a.Account.Models)
+		// Preserve the later cooldown if an older Worker reported both spellings.
+		for id, until := range a.Account.Limited {
+			if raw, ok := strings.CutPrefix(id, "cn:"); ok {
+				if until.After(a.Account.Limited[raw]) {
+					a.Account.Limited[raw] = until
+				}
+				delete(a.Account.Limited, id)
+			}
+		}
 		for _, m := range a.Account.Models {
 			if slices.Contains(advertised, m) && !a.Account.Limited[m].After(now) {
 				a.models = append(a.models, m)
@@ -129,6 +144,9 @@ func (s *server) inventory(db queryer, pol policy, now time.Time, nodeFilter str
 		}
 		a.GeneratedAt = utc(generated)
 		a.busy = max(a.busy, a.Account.InFlight)
+		if pol.Advanced != nil && pol.Advanced.Concurrency > 0 {
+			a.Account.Capacity = min(a.Account.Capacity, pol.Advanced.Concurrency)
+		}
 		a.nodeBusy = max(a.nodeBusy, reported)
 		quota := a.quota(now, pol)
 		switch {
@@ -165,7 +183,68 @@ func (s *server) inventory(db queryer, pol policy, now time.Time, nodeFilter str
 	}
 	return out, rows.Err()
 }
+
+// Rank only eligible candidates. Exploration uses a real request when the last
+// measured rate is stale. It never probes the provider or retries a request.
+func rankCandidates(db queryer, list []accountView, model string, o *options, now time.Time) error {
+	floor := big.NewRat(int64(o.Floor), 1)
+	var lowest, highest *big.Rat
+	for i := range list {
+		a := &list[i]
+		if a.Availability != "ready" || !slices.Contains(a.models, model) {
+			continue
+		}
+		a.belowFloor = a.balance.Cmp(floor) < 0
+		if o.ExpiryHours == 0 || a.NextExpiry != nil && a.NextExpiry.After(now.Add(time.Duration(o.ExpiryHours)*time.Hour)) {
+			a.NextExpiry = nil
+		}
+		if o.Idle == 0 && o.Explore == 0 {
+			continue
+		}
+		var last, lastModel int64
+		var credits *string
+		var tokens *int64
+		err := db.QueryRow(`SELECT coalesce((SELECT max(created) FROM executions WHERE account=?),0),
+ coalesce((SELECT created FROM executions WHERE account=? AND model=? ORDER BY created DESC LIMIT 1),0), recent.credits,recent.tokens
+ FROM (SELECT 1) LEFT JOIN (SELECT credits,input_tokens+output_tokens tokens FROM executions WHERE account=? AND model=? AND settlement='confirmed' AND conflict=0 AND state='finished' AND json_extract(receipt,'$.outcome')='succeeded' AND credits IS NOT NULL AND input_tokens+output_tokens>0 ORDER BY created DESC LIMIT 1) recent ON 1`, a.Account.AccountRef, a.Account.AccountRef, model, a.Account.AccountRef, model).Scan(&last, &lastModel, &credits, &tokens)
+		if err != nil {
+			return err
+		}
+		a.idleBonus.SetFloat64(min(o.IdleCap, max(0, now.Sub(utc(last)).Hours()*o.Idle)))
+		if o.Explore > 0 && credits != nil && tokens != nil && *tokens > 0 {
+			if cost, ok := new(big.Rat).SetString(*credits); ok {
+				a.unitCost = cost.Quo(cost, big.NewRat(*tokens, 1))
+				a.lastModel = lastModel
+				if lowest == nil || a.unitCost.Cmp(lowest) < 0 {
+					lowest = a.unitCost
+				}
+				if highest == nil || a.unitCost.Cmp(highest) > 0 {
+					highest = a.unitCost
+				}
+			}
+		}
+	}
+	if lowest != nil && lowest.Cmp(highest) < 0 {
+		var recent int64
+		for i := range list {
+			a := &list[i]
+			if a.unitCost != nil && a.unitCost.Cmp(lowest) == 0 {
+				recent = max(recent, a.lastModel)
+			}
+		}
+		if now.Sub(utc(recent)) >= time.Duration(o.Explore)*time.Second {
+			for i := range list {
+				a := &list[i]
+				a.explore = a.unitCost != nil && a.unitCost.Cmp(lowest) == 0
+			}
+		}
+	}
+	return nil
+}
 func better(a, b *accountView, strategy string) bool {
+	if a.belowFloor != b.belowFloor {
+		return !a.belowFloor
+	}
 	if strategy == "least_busy" {
 		if a.busy != b.busy {
 			return a.busy < b.busy
@@ -183,11 +262,14 @@ func better(a, b *accountView, strategy string) bool {
 	if a.NextExpiry != nil && !a.NextExpiry.Equal(*b.NextExpiry) {
 		return a.NextExpiry.Before(*b.NextExpiry)
 	}
+	if a.explore != b.explore {
+		return a.explore
+	}
+	left, right := &a.balance, &b.balance
 	if a.NextExpiry != nil {
-		if cmp := a.expiring.Cmp(&b.expiring); cmp != 0 {
-			return cmp > 0
-		}
-	} else if cmp := a.balance.Cmp(&b.balance); cmp != 0 {
+		left, right = &a.expiring, &b.expiring
+	}
+	if cmp := new(big.Rat).Add(left, &a.idleBonus).Cmp(new(big.Rat).Add(right, &b.idleBonus)); cmp != 0 {
 		return cmp > 0
 	}
 	if a.busy != b.busy {
@@ -196,7 +278,7 @@ func better(a, b *accountView, strategy string) bool {
 	return a.Account.AccountRef < b.Account.AccountRef
 }
 func choose(rows []accountView, model, sticky, strategy string) (*accountView, bool) {
-	var best *accountView
+	var best, softSticky *accountView
 	busy := false
 	for i := range rows {
 		a := &rows[i]
@@ -208,11 +290,17 @@ func choose(rows []accountView, model, sticky, strategy string) (*accountView, b
 			continue
 		}
 		if a.Account.AccountRef == sticky {
-			return a, busy
+			if !a.belowFloor {
+				return a, busy
+			}
+			softSticky = a
 		}
 		if best == nil || better(a, best, strategy) {
 			best = a
 		}
+	}
+	if best != nil && best.belowFloor && softSticky != nil {
+		return softSticky, busy
 	}
 	return best, busy
 }

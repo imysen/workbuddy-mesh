@@ -63,6 +63,12 @@ func (s *server) callMethod(ctx context.Context, n node, method, path string, bo
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if in, ok := body.(p.ExecutionRequest); ok && path == "executions" && in.Options != nil {
+		req.Header.Set("X-Mesh-Options", jsonText(in.Options))
+		if in.ClientIP != "" {
+			req.Header.Set("X-Mesh-Client-IP", in.ClientIP)
+		}
+	}
 	return client.Do(req)
 }
 func (s *server) startAuth(w http.ResponseWriter, r *http.Request) {
@@ -86,6 +92,11 @@ func (s *server) startAuth(w http.ResponseWriter, r *http.Request) {
 		if err := tx.QueryRow(`SELECT r.epoch FROM runtime r JOIN nodes n ON n.id=r.node WHERE r.node=? AND n.pin=? AND n.enabled=1`, n.ID, n.Pin).Scan(&req.Epoch); err != nil {
 			return conflict("节点尚未建立授权会话，请核查或升级 Worker")
 		}
+		if body.Ref == "" {
+			if err := checkAccountLimit(tx, n.ID, true, time.Now()); err != nil {
+				return err
+			}
+		}
 		if body.Ref != "" {
 			if err := tx.QueryRow(`SELECT owner FROM accounts WHERE node=? AND ref=? AND enabled=1 AND blocked!='restricted'`, n.ID, body.Ref).Scan(&req.OwnerEpoch); err != nil {
 				return conflict("账号不属于该节点或已受限")
@@ -107,10 +118,11 @@ func (s *server) readAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if terminal != "" || expires <= time.Now().UnixMilli() {
-		if terminal == "" {
-			terminal = "expired"
-		}
 		v := p.AuthorizationProgress{AuthorizationID: task, NodeID: id, Status: terminal, ExpiresAt: utc(expires)}
+		if terminal == "" {
+			v.Status = "failed"
+			v.ErrorCode = "scanInactive"
+		}
 		if terminal == "authorized" {
 			v.AccountRef = acquired
 		}
@@ -129,6 +141,15 @@ func (s *server) readAuth(w http.ResponseWriter, r *http.Request) {
 	s.authResult(w, r, n, task, "authorizations/"+task, nil, 200)
 }
 func (s *server) authResult(w http.ResponseWriter, r *http.Request, n node, task, path string, body any, status int) {
+	// A failed initial QR response cannot be used by the client. Release its reservation.
+	delivered := false
+	if body != nil {
+		defer func() {
+			if !delivered {
+				_, _ = s.db.Exec(`UPDATE auth_tasks SET terminal='denied' WHERE id=? AND terminal='' AND acquired=''`, task)
+			}
+		}()
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 16*time.Second)
 	defer cancel()
 	resp, err := s.call(ctx, n, path, body)
@@ -159,7 +180,10 @@ func (s *server) authResult(w http.ResponseWriter, r *http.Request, n node, task
 	if out.Status != "pending" {
 		terminal = out.Status
 	}
-	res, err := s.db.ExecContext(r.Context(), `UPDATE auth_tasks SET terminal=?,expires=min(expires,?) WHERE id=? AND admin_hash=? AND (terminal='' OR terminal=?) AND (?!='authorized' OR acquired=?)`, terminal, out.ExpiresAt.UnixMilli(), task, hashText(current(r).id), terminal, terminal, out.AccountRef)
+	// Renew a live reservation on progress, never past the admin session or after cancellation.
+	now := time.Now()
+	until := min(out.ExpiresAt.UnixMilli(), now.Add(10*time.Minute).UnixMilli(), current(r).expires.UnixMilli())
+	res, err := s.db.ExecContext(r.Context(), `UPDATE auth_tasks SET terminal=?,expires=? WHERE id=? AND admin_hash=? AND expires>? AND (terminal='' OR terminal=?) AND (?!='authorized' OR acquired=?)`, terminal, until, task, hashText(current(r).id), now.UnixMilli(), terminal, terminal, out.AccountRef)
 	if err != nil {
 		report(w, err)
 		return
@@ -169,6 +193,7 @@ func (s *server) authResult(w http.ResponseWriter, r *http.Request, n node, task
 		return
 	}
 	respond(w, status, out)
+	delivered = true
 }
 
 // Commit the cancellation before contacting the worker. A lost DELETE on the

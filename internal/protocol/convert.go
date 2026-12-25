@@ -100,6 +100,7 @@ type chatChoice struct {
 	Message *chatDelta `json:"message,omitempty"`
 }
 type gathered struct {
+	fallback          bool
 	id, model, finish string
 	created           int64
 	text, reasoning   strings.Builder
@@ -182,6 +183,13 @@ func (g *gathered) absorb(frame []byte) ([]chatChoice, error) {
 	}
 	return body.Choices, nil
 }
+func (g *gathered) useFallback() bool {
+	if !g.fallback || g.finish != "stop" || len(g.calls) > 0 || g.text.Len() != 0 || g.reasoning.Len() == 0 {
+		return false
+	}
+	g.text.WriteString(g.reasoning.String())
+	return true
+}
 func (g *gathered) result(op string, u *Usage) fields {
 	result := fields{"id": g.id, "model": g.model}
 	if op == ChatCompletions {
@@ -215,9 +223,15 @@ func (g *gathered) result(op string, u *Usage) fields {
 	if u != nil {
 		usage := fields{}
 		if op == ChatCompletions {
+			if u.CachedTokens != nil {
+				usage["prompt_tokens_details"] = fields{"cached_tokens": *u.CachedTokens}
+			}
 			usage["prompt_tokens"] = u.InputTokens
 			usage["completion_tokens"] = u.OutputTokens
 		} else {
+			if u.CachedTokens != nil {
+				usage["input_tokens_details"] = fields{"cached_tokens": *u.CachedTokens}
+			}
 			usage["input_tokens"] = u.InputTokens
 			usage["output_tokens"] = u.OutputTokens
 		}
@@ -307,6 +321,10 @@ func (g *gathered) stream(ctx context.Context, in io.Reader, out io.Writer) erro
 	if g.finish != "stop" && g.finish != "tool_calls" {
 		return ErrIncomplete
 	}
+	if g.useFallback() {
+		begin()
+		e.emit("response.output_text.delta", fields{"item_id": msgID, "output_index": 0, "content_index": 0, "delta": g.text.String()})
+	}
 	response := g.result(Responses, u)
 	for index, item := range response["output"].([]fields) {
 		if item["type"] == "message" {
@@ -352,7 +370,7 @@ func (g *gathered) chatStream(ctx context.Context, in io.Reader, out io.Writer) 
 		}
 		for _, d := range ds {
 			var finish any
-			if d.Finish != "" {
+			if d.Finish != "" && !g.fallback {
 				finish = d.Finish
 			}
 			if err := emit([]fields{{"index": d.Index, "delta": d.Delta, "finish_reason": finish}}, nil); err != nil {
@@ -366,6 +384,15 @@ func (g *gathered) chatStream(ctx context.Context, in io.Reader, out io.Writer) 
 	}
 	if err = g.complete(); err != nil {
 		return err
+	}
+	if g.fallback {
+		delta := chatDelta{}
+		if g.useFallback() {
+			delta.Content = g.text.String()
+		}
+		if err = emit([]fields{{"index": 0, "delta": delta, "finish_reason": g.finish}}, nil); err != nil {
+			return err
+		}
 	}
 	if usage != nil {
 		if err = emit([]fields{}, g.result(ChatCompletions, usage)["usage"]); err != nil {
@@ -385,7 +412,7 @@ func ConvertChat(ctx context.Context, res *http.Response, in ExecutionRequest) (
 	if typ != "text/event-stream" {
 		return nil, ErrInvalidResponse
 	}
-	g := gathered{id: "resp_" + in.ExecutionID, model: meta.Model, created: time.Now().Unix()}
+	g := gathered{fallback: in.Options != nil && in.Options.Fallback, id: "resp_" + in.ExecutionID, model: meta.Model, created: time.Now().Unix()}
 	reply := &http.Response{StatusCode: 200, Header: make(http.Header), ContentLength: -1}
 	if meta.Stream {
 		rd, wr := io.Pipe()
@@ -413,6 +440,7 @@ func ConvertChat(ctx context.Context, res *http.Response, in ExecutionRequest) (
 	if in.Operation == ChatCompletions {
 		g.id = "chatcmpl_" + in.ExecutionID
 	}
+	g.useFallback()
 	b, err := json.Marshal(g.result(in.Operation, u))
 	if err != nil {
 		return nil, err

@@ -74,7 +74,7 @@ func (a *localAccount) failAt(f failure, scope string) {
 		a.RetryAt = time.Now().Add(15 * time.Minute)
 	case "sessionDead":
 		a.State = "session_dead"
-	case "networkError":
+	case "networkError", "firstFrameTimeout":
 		a.State = "network_error"
 		a.RetryAt = time.Now().Add(30 * time.Second)
 	case "accountRestricted":

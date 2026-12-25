@@ -95,6 +95,9 @@ paths:
   /internal/v1/executions:
     post:
       operationId: executeRequest
+      parameters:
+        - {in: header, name: X-Mesh-Options, description: mTLS 中控随单传递的并发、冷却与出站执行参数 JSON，不含映射或价目，旧中控省略, schema: {type: string, maxLength: 4096}}
+        - {in: header, name: X-Mesh-Client-IP, description: 仅在开启透传时使用的直连地址, schema: {type: string}}
       x-status: implemented
       summary: 严格使用中控指定的一个账号执行一次请求
       description: |
@@ -340,7 +343,7 @@ components:
       properties:
         nodeId: {$ref: '#/components/schemas/NodeId'}
         version: {type: string, pattern: '^[A-Za-z0-9_.+-]{1,64}$', description: Worker 版本}
-        arch: {type: string, pattern: '^[A-Za-z0-9_.+-]{1,64}$', description: 运行时 GOARCH}
+        arch: {type: string, pattern: '^[A-Za-z0-9_.+-]{1,64}$', description: Worker 架构（amd64、arm64、armv7 等）}
         uptimeSeconds: {type: integer, format: int64, minimum: 0, description: 当前进程运行秒数}
     NodeId:
       type: string
@@ -488,6 +491,7 @@ components:
       description: 数据未知保留 null，不能用 0 代替。积分按上游实际用量记录，不使用余额差额代替。
       required: [inputTokens, outputTokens, credits]
       properties:
+        cachedTokens: {type: integer, minimum: 0, description: 命中缓存的输入 Token，不得超过已知输入总量}
         inputTokens:
           type: [integer, 'null']
           minimum: 0
@@ -551,6 +555,7 @@ components:
         expiresAt:
           type: string
           format: date-time
+          description: 扫码任务的空闲回收时间，查询时可延后。二维码是否过期以 status 为准。
         verificationUri:
           type: string
           format: uri

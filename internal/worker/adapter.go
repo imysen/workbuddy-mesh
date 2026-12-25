@@ -13,7 +13,7 @@ import (
 // 未请求完成的 Poll 不应轮换令牌。Refresh 由 Worker 在有效租约内串行调用。
 // Execute 返回已转换为客户端协议的 JSON/SSE Response；调用方关闭 body，非 200 不直接向客户端透传。
 type officialAdapter interface {
-	Begin(context.Context, protocol.AuthorizationRequest) (uri string, expires time.Time, opaque []byte, err failure)
+	Begin(context.Context, protocol.AuthorizationRequest) (uri string, opaque []byte, err failure)
 	Poll(context.Context, []byte) (*credential, failure)
 	Models(context.Context, credential) (protocol.CatalogResult, failure)
 	Quota(context.Context, credential) ([]protocol.Package, *time.Time, failure)

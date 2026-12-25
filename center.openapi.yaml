@@ -7,7 +7,7 @@ info:
     管理 Web 经 HTTPS 同源访问 /api/v1；响应禁止缓存（Cache-Control: no-store）。
     管理写操作必须同时提交与中控配置完全匹配的 Origin 和会话绑定的 X-CSRF-Token；读请求若有 Origin 也必须匹配。
     匿名会话有效期 10 分钟；登录后轮换 Cookie 和 CSRF 值，管理员会话有效期 8 小时。本机 HTTP 调试改用 meshLocalAdmin Cookie。
-    带请求体的管理接口只接受 application/json，限制 16 KiB，拒绝未知字段或额外 JSON 值。
+    带请求体的管理接口只接受 application/json，默认限制 16 KiB（通行密钥验证响应放宽至 64 KiB），拒绝未知字段或额外 JSON 值。
     /internal/v1 仅监听 WireGuard 私网，双向 TLS 区分每个 Worker。管理员 Cookie、节点证书和推理密钥不能互换。
     管理与上报接口禁止提交上游凭据、原始账号标识及推理正文；跨节点使用中控分配的不透明账号引用。
     时间为 RFC 3339；积分使用非负十进制字符串，null 表示未知。客户端推理入口见 inference.openapi.yaml。
@@ -58,7 +58,141 @@ paths:
       parameters:
         - {in: query, name: range, schema: {type: string, enum: [24h, 7d]}}
       responses:
-        '200': {description: 'points 为时间桶 at、balance、unknown、cost；limits 为冷却期内的 model、nodeId、accountRef、until。'}
+        '200': {description: 'points 为时间桶 at、balance、unknown、cost；flow.points 按小时或北京时间近七个自然日返回 at、income（同账号相邻完整余额的正差）、expense（已确认无冲突消耗）、net（收入减支出），flow.total 为期间汇总。无可比观测时 income 和 net 为 null；limits 为冷却期内的 model、nodeId、accountRef、until。'}
+  /api/v1/session/passkey:
+    parameters: [{$ref: '#/components/parameters/Origin'}]
+    post:
+      operationId: startPasskeyLogin
+      security: [{sessionCookie: [], csrf: []}]
+      summary: 为匿名会话生成一次性登录挑战（2 分钟有效）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, maxProperties: 0}
+      responses:
+        '200': {description: WebAuthn 请求选项，含 publicKey}
+        '409': {description: 已登录或该入口没有可用通行密钥}
+    put:
+      operationId: finishPasskeyLogin
+      security: [{sessionCookie: [], csrf: []}]
+      requestBody: {$ref: '#/components/requestBodies/PasskeyProof'}
+      responses:
+        '200': {$ref: '#/components/responses/Session'}
+        '403': {description: 验证未通过}
+        '409': {description: 挑战无效或已使用}
+  /api/v1/settings/passkey:
+    get:
+      operationId: getPasskey
+      responses:
+        '200':
+          description: 绑定状态与当前来源的可用性
+          content:
+            application/json:
+              schema: {type: object, required: [enabled, available], properties: {enabled: {type: boolean}, available: {type: boolean}}}
+    post:
+      operationId: startPasskeyRegistration
+      security: [{adminSession: [], csrf: []}]
+      requestBody: {$ref: '#/components/requestBodies/AdminPassword'}
+      responses:
+        '200': {description: 原密码确认后返回 WebAuthn 注册选项，含 publicKey}
+        '409': {description: 已有绑定或当前来源不支持}
+    put:
+      operationId: finishPasskeyRegistration
+      security: [{adminSession: [], csrf: []}]
+      requestBody: {$ref: '#/components/requestBodies/PasskeyProof'}
+      responses:
+        '204': {description: 已绑定并撤销其他已登录会话}
+        '403': {description: 验证未通过}
+        '409': {description: 挑战无效或已使用}
+    delete:
+      operationId: disablePasskey
+      security: [{adminSession: [], csrf: []}]
+      requestBody: {$ref: '#/components/requestBodies/AdminPassword'}
+      responses:
+        '204': {description: 原密码确认后解除绑定并撤销其他已登录会话}
+  /api/v1/settings/totp:
+    get:
+      operationId: getAuthenticator
+      responses:
+        '200':
+          description: 是否已绑定验证器
+          content:
+            application/json:
+              schema: {type: object, required: [enabled], properties: {enabled: {type: boolean}}}
+    post:
+      operationId: startAuthenticator
+      security: [{adminSession: [], csrf: []}]
+      summary: 仅用原密码发起绑定，二维码仅在当前会话内有效 5 分钟
+      requestBody: {$ref: '#/components/requestBodies/AdminPassword'}
+      responses:
+        '200':
+          description: 保密的 otpauth 地址，仅供当前页面生成二维码
+          content:
+            application/json:
+              schema: {type: object, required: [uri], properties: {uri: {type: string, format: uri}}}
+        '409': {description: 已绑定}
+    put:
+      operationId: enableAuthenticator
+      security: [{adminSession: [], csrf: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [code], properties: {code: {type: string, pattern: '^[0-9]{6}$'}}}
+      responses:
+        '204': {description: 已启用，已撤销其他会话}
+        '400': {description: 动态码无效}
+        '409': {description: 绑定过期、状态冲突或连续错误 5 次}
+    delete:
+      operationId: disableAuthenticator
+      security: [{adminSession: [], csrf: []}]
+      summary: 仅用原密码解除绑定
+      requestBody: {$ref: '#/components/requestBodies/AdminPassword'}
+      responses:
+        '204': {description: 已解除，已撤销其他会话}
+  /api/v1/account-capacity:
+    get:
+      operationId: getAccountCapacity
+      responses:
+        '200':
+          description: 每台设备的账号上限、策略、已有账号数与待扫码的新账号数，按节点 ID 索引
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [limit, action, counts, pending]
+                properties:
+                  limit: {type: integer, minimum: 0, maximum: 1000}
+                  action: {enum: [warn, block]}
+                  counts: {type: object, additionalProperties: {type: integer, minimum: 0}}
+                  pending: {type: object, additionalProperties: {type: integer, minimum: 0}}
+  /api/v1/usage:
+    get:
+      operationId: getUsageReport
+      summary: 北京时间，默认今天；自选日期须同时指定起止日，范围限最近 90 天，含首尾两天
+      parameters:
+        - {name: start, in: query, schema: {type: string, format: date}}
+        - {name: end, in: query, schema: {type: string, format: date}}
+      responses:
+        '200':
+          description: 今日、本周、自选时段汇总以及各维度明细；单日按小时，跨日按天
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [today, week, period, buckets, models, keys, nodes, accounts, pairs]
+                properties:
+                  today: {$ref: '#/components/schemas/UsageCount'}
+                  week: {$ref: '#/components/schemas/UsageCount'}
+                  period: {$ref: '#/components/schemas/UsageCount'}
+                  buckets: {$ref: '#/components/schemas/UsageRows'}
+                  models: {$ref: '#/components/schemas/UsageRows'}
+                  keys: {$ref: '#/components/schemas/UsageRows'}
+                  nodes: {$ref: '#/components/schemas/UsageRows'}
+                  accounts: {$ref: '#/components/schemas/UsageRows'}
+                  pairs: {$ref: '#/components/schemas/UsageRows'}
+        '400': {description: 日期范围无效}
   /api/v1/models/catalog:
     get:
       operationId: readDomesticCatalog
@@ -210,6 +344,27 @@ paths:
       responses:
         '204': {description: 已解除信任和归属，保留账单}
         '409': {description: 状态变化或尚有租约、执行或升级任务}
+  /api/v1/nodes/{nodeId}/enrollment:
+    parameters: [{$ref: '#/components/parameters/NodeId'}, {$ref: '#/components/parameters/Origin'}]
+    post:
+      operationId: readPendingEnrollment
+      summary: 取回待接入受管节点的原始安装命令，不轮换 WireGuard 密钥
+      security: [{adminSession: [], csrf: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false}
+      responses:
+        '200':
+          description: 含原 wg0 私钥，禁止缓存或记录，绑定或删除节点后清除
+          content:
+            application/json:
+              schema: {type: object, required: [enrollCommand], properties: {enrollCommand: {type: string}}}
+        '204': {description: 旧版节点未保存原命令}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {description: 节点不可读取或原命令无法解密}
   /api/v1/nodes/{nodeId}/reissue:
     parameters: [{$ref: '#/components/parameters/NodeId'}, {$ref: '#/components/parameters/Origin'}]
     post:
@@ -220,14 +375,36 @@ paths:
         required: true
         content:
           application/json:
-            schema: {type: object, required: [password], properties: {password: {type: string, writeOnly: true}}}
+            schema: {type: object, required: [replaceWireGuard], additionalProperties: false, properties: {replaceWireGuard: {const: true}}}
       responses:
         '200':
-          description: 轮换待接入节点的 WireGuard 密钥并返回一次性安装命令
+          description: 轮换待接入节点的 WireGuard 密钥并保存和返回新安装命令
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Node'}
         '409': {description: 节点不满足补发条件或 helper 操作失败}
+  /api/v1/nodes/{nodeId}/check:
+    parameters: [{$ref: '#/components/parameters/NodeId'}, {$ref: '#/components/parameters/Origin'}]
+    post:
+      operationId: checkNode
+      summary: 检测已绑定 Worker 的连通性并对比中控已激活的推荐版本
+      description: 使用登记的地址和证书调用健康接口。不会写入心跳、延长租约、拉取发布清单或触发升级。
+      x-status: implemented
+      security: [{adminSession: [], csrf: []}]
+      responses:
+        '200':
+          description: 本次探测的版本、架构、运行时长及含 TLS 握手的耗时。调度资格仍以心跳为准。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [node, latencyMs]
+                properties:
+                  node: {$ref: '#/components/schemas/Node'}
+                  latencyMs: {type: integer, minimum: 0}
+        '404': {description: 节点不存在}
+        '409': {description: 未启用、未绑定、地址不允许或探测期间登记已改变}
+        '502': {description: Worker 无法连接或健康响应无效}
   /api/v1/nodes/{nodeId}/pair:
     parameters: [{$ref: '#/components/parameters/NodeId'}, {$ref: '#/components/parameters/Origin'}]
     post:
@@ -238,10 +415,10 @@ paths:
         required: true
         content:
           application/json:
-            schema: {type: object, required: [password], properties: {password: {type: string, writeOnly: true}}}
+            schema: {type: object, additionalProperties: false}
       responses:
-        '200': {description: 首次固定 SSH 和 Worker 证书指纹}
-        '409': {description: 非自动节点、已固定指纹或连接失败}
+        '200': {description: 通过已验证的 SSH 读取并固定 Worker 证书指纹。受管节点首次还会固定 SSH 主机指纹。}
+        '409': {description: 未配置可信 SSH、已固定指纹或连接失败}
   /api/v1/nodes/{nodeId}/confirm:
     parameters: [{$ref: '#/components/parameters/NodeId'}, {$ref: '#/components/parameters/Origin'}]
     post:
@@ -403,7 +580,7 @@ paths:
         '409': {$ref: '#/components/responses/Error'}
   /api/v1/authorizations/{authorizationId}:
     get:
-      summary: 轮询当前管理员发起的授权，过期后作废
+      summary: 轮询当前管理员发起的授权，依据返回状态判断二维码过期；停止查询后回收任务
       operationId: readAuthorizationForAdmin
       x-status: implemented
       parameters:
@@ -642,6 +819,12 @@ paths:
       operationId: publishHeartbeat
       x-status: implemented
       security: [{workerIdentity: []}]
+      parameters:
+        - in: header
+          name: X-Mesh-Machine
+          required: false
+          description: 可选的 NodeMachine JSON，使用无填充 Base64URL 编码。缺失或无效时忽略，不影响心跳。
+          schema: {type: string, maxLength: 1024}
       description: |
         Worker 启动后立即上报，正常间隔 15 秒，失败时退避至最多 60 秒。中控按接收时间记录最近心跳。
         握手时核验节点登记，写入时再核对证书指纹、节点 ID 和登记地址。停用后仍记录心跳，状态保持 disabled。
@@ -799,7 +982,11 @@ paths:
           application/json:
             schema: {$ref: '#/components/schemas/Snapshot'}
       responses:
-        '204': {description: 快照已持久化或同内容重传}
+        '204':
+          description: 快照已持久化或同内容重传
+          headers:
+            X-Mesh-Concurrency: {schema: {type: integer, minimum: 0, maximum: 32}}
+            X-Mesh-Empty-Seconds: {schema: {type: integer, minimum: 0, maximum: 604800}}
         '403': {$ref: '#/components/responses/Error'}
         '409': {$ref: '#/components/responses/Error'}
         '422': {$ref: '#/components/responses/Error'}
@@ -853,6 +1040,11 @@ components:
     NodeId: {in: path, name: nodeId, required: true, schema: {$ref: '#/components/schemas/NodeId'}}
     AccountRef: {in: path, name: accountRef, required: true, schema: {$ref: '#/components/schemas/Id'}}
   requestBodies:
+    PasskeyProof:
+      required: true
+      content:
+        application/json:
+          schema: {type: object, required: [credential], properties: {credential: {type: object, description: PublicKeyCredential.toJSON() 返回值}}}
     AdminPassword:
       required: true
       content:
@@ -887,6 +1079,8 @@ components:
             required: [isAuthenticated, csrfToken]
             properties:
               isAuthenticated: {type: boolean}
+              passkeyEnabled: {type: boolean, default: false, description: 当前入口已绑定通行密钥}
+              totpEnabled: {type: boolean, default: false, description: GET 会话时告知是否可使用验证器登录}
               csrfToken: {type: string, minLength: 1}
     Policy:
       description: 中控策略及当前版本
@@ -951,7 +1145,7 @@ components:
       format: password
       writeOnly: true
       minLength: 1
-      description: 中控管理员口令，最多 72 字节。不是目标节点的 SSH 密码。
+      description: 中控管理员口令（最多 72 字节）或已绑定验证器的新 6 位动态码。绑定与解除验证器或通行密钥只接受原口令。
     NodeId:
       $ref: './worker.openapi.yaml#/components/schemas/NodeId'
     Id: {type: string, pattern: '^[a-zA-Z0-9_-]{1,128}$'}
@@ -972,6 +1166,29 @@ components:
       type: string
       pattern: '^(SHA256:[A-Za-z0-9+/]{43})?$'
       description: SSH 主机公钥 SHA-256 指纹，使用无填充的标准 Base64。仅禁用时允许空串。
+    NodeMachine:
+      type: object
+      required: [os, cpus, mode]
+      properties:
+        os: {type: string, minLength: 1, maxLength: 128}
+        kernel: {type: string, maxLength: 128}
+        cpus: {type: integer, minimum: 1, maximum: 65536}
+        memoryMiB: {type: integer, minimum: 0, description: Worker 可见的内存总量}
+        mode: {type: string, enum: [binary, docker]}
+    NodeSLA:
+      type: object
+      required: [start, samples, online, hourly]
+      description: 最近 24 小时的节点在线率。只计入实际采样的分钟，无样本时省略整个对象。
+      properties:
+        start: {type: string, format: date-time, description: 第一个时间段起点}
+        samples: {type: integer, minimum: 1, maximum: 1440}
+        online: {type: integer, minimum: 0, maximum: 1440}
+        hourly:
+          type: array
+          minItems: 24
+          maxItems: 24
+          items: {type: [number, 'null'], minimum: 0, maximum: 100}
+          description: 从旧到新，每 60 分钟一组，百分数，null 表示无样本。
     Node:
       type: object
       additionalProperties: false
@@ -1000,6 +1217,8 @@ components:
         targetRelease: {type: string}
         versionIssue: {type: string, enum: [version_low, protocol_incompatible, version_invalid]}
         updateState: {type: string, enum: [current, available, ahead, incompatible, unknown]}
+        machine: {$ref: '#/components/schemas/NodeMachine'}
+        sla: {$ref: '#/components/schemas/NodeSLA'}
         arch: {type: string, description: 首次心跳前为空串}
         lastSeenAt: {type: [string, 'null'], format: date-time, description: 中控最近一次接收心跳的 UTC 时间，尚未收到时为 null}
         uptimeSeconds: {type: integer, format: int64, minimum: 0, description: 最近上报的进程运行秒数，未上报时为 0}
@@ -1074,7 +1293,7 @@ components:
         inFlight: {$ref: '#/components/schemas/Count'}
         reviewAt: {type: string, format: date-time, description: 单次复核的最早时间}
         modelLimits: {type: object, additionalProperties: {type: string, format: date-time}}
-        credentialExpiresAt: {type: string, format: date-time, description: 仅用于模型查询排序的访问凭证到期时间，不含令牌}
+        credentialExpiresAt: {type: string, format: date-time, description: 用于模型查询排序及健康快照的访问凭证到期时间，不代表刷新凭证到期，不含令牌}
         quotaObservedAt: {type: [string, 'null'], format: date-time, description: 最近一次真实额度观测时间；心跳及读取缓存不改变它}
         packages: {$ref: '#/components/schemas/Packages'}
       allOf:
@@ -1092,6 +1311,77 @@ components:
           packageRef: {$ref: '#/components/schemas/Id'}
           remainingCredits: {$ref: '#/components/schemas/Credits'}
           expiresAt: {type: [string, 'null'], format: date-time}
+    ModelRate:
+      type: object
+      additionalProperties: false
+      required: [hit, miss, output]
+      properties:
+        hit: {type: number, minimum: 0, maximum: 1000000}
+        miss: {type: number, minimum: 0, maximum: 1000000}
+        output: {type: number, minimum: 0, maximum: 1000000}
+    ModelPrice:
+      type: object
+      additionalProperties: false
+      required: [peak, offPeak]
+      properties:
+        peak: {$ref: '#/components/schemas/ModelRate'}
+        offPeak: {$ref: '#/components/schemas/ModelRate'}
+    UsageCount:
+      type: object
+      required: [requests, successful, failed, input, output, missing, credits, pending, cost, priced]
+      properties:
+        requests: {type: integer}
+        successful: {type: integer}
+        failed: {type: integer}
+        input: {type: integer}
+        output: {type: integer}
+        missing: {type: integer}
+        credits: {type: number}
+        pending: {type: integer}
+        cost: {type: number}
+        priced: {type: integer}
+    UsageRows:
+      type: object
+      additionalProperties:
+        allOf:
+          - {$ref: '#/components/schemas/UsageCount'}
+          - type: object
+            properties:
+              name: {type: string}
+              detail: {type: string}
+    AdvancedPolicy:
+      type: object
+      description: 旧控制台省略整个 advanced 时保留原设置。退避和熔断上限不得低于各自基准。
+      additionalProperties: false
+      required: [concurrency, softSeconds, backoffSeconds, emptySeconds, failures, breakSeconds, breakMaxSeconds, firstSeconds, cleanupSeconds, creditFloor, idleWeight, idleMax, expiryHours, exploreSeconds, bodyMiB, gzip, http2, forwardIp, reasoningFallback, userAgent, clientName, clientVersion, cliVersion, aliases, prices]
+      properties:
+        accountLimit: {type: integer, minimum: 0, maximum: 1000, default: 5, description: 每台设备最大账号数，0 不限制}
+        limitAction: {type: string, enum: [warn, block], default: warn}
+        concurrency: {type: integer, minimum: 0, maximum: 32}
+        softSeconds: {type: integer, minimum: 1, maximum: 604800}
+        backoffSeconds: {type: integer, minimum: 1, maximum: 604800}
+        emptySeconds: {type: integer, minimum: 0, maximum: 604800}
+        failures: {type: integer, minimum: 1, maximum: 100}
+        breakSeconds: {type: integer, minimum: 1, maximum: 604800}
+        breakMaxSeconds: {type: integer, minimum: 1, maximum: 604800}
+        firstSeconds: {type: integer, minimum: 30, maximum: 600}
+        cleanupSeconds: {type: integer, minimum: 60, maximum: 86400}
+        creditFloor: {type: integer, minimum: 0, maximum: 1000000}
+        idleWeight: {type: number, minimum: 0, maximum: 10}
+        idleMax: {type: number, minimum: 0, maximum: 100}
+        expiryHours: {type: integer, minimum: 0, maximum: 8760}
+        exploreSeconds: {type: integer, minimum: 0, maximum: 604800}
+        bodyMiB: {type: integer, minimum: 1, maximum: 4}
+        gzip: {type: boolean}
+        http2: {type: boolean}
+        forwardIp: {type: boolean}
+        reasoningFallback: {type: boolean}
+        userAgent: {type: string, maxLength: 128, pattern: '^[ -~]*$'}
+        clientName: {type: string, maxLength: 128, pattern: '^[ -~]*$'}
+        clientVersion: {type: string, maxLength: 128, pattern: '^[ -~]*$'}
+        cliVersion: {type: string, maxLength: 128, pattern: '^[ -~]*$'}
+        aliases: {type: object, maxProperties: 256, additionalProperties: {type: string}}
+        prices: {type: object, maxProperties: 256, additionalProperties: {$ref: '#/components/schemas/ModelPrice'}}
     Policy:
       type: object
       additionalProperties: false
@@ -1099,6 +1389,7 @@ components:
       properties:
         version: {$ref: '#/components/schemas/Positive'}
         strategy: {type: string, enum: [earliest_expiry, least_busy], description: 仅在已授权且可用的资源中选择；同到期时间优先临期余额较多者}
+        advanced: {$ref: '#/components/schemas/AdvancedPolicy'}
         stickySeconds: {$ref: '#/components/schemas/Count'}
         snapshotTtlSeconds: {$ref: '#/components/schemas/Positive', description: 节点快照的最大年龄}
         quotaTtlSeconds: {$ref: '#/components/schemas/Positive', description: 每个账号自 quotaObservedAt 起的余额有效期}
@@ -1137,6 +1428,7 @@ components:
         deadline: {$ref: '#/components/schemas/Time'}
         state: {type: string, enum: [reserved, dispatched, running, finished, unknown]}
         slotReleasedAt: {type: [string, 'null'], format: date-time, description: 名额只能释放一次，和费用确认分开处理}
+        estimatedCny: {type: number, minimum: 0, description: 按派单时价目估算的人民币金额，独立于实际积分}
         conflict: {type: boolean, description: 回执冲突时阻止计费补录}
         supplement: {$ref: '#/components/schemas/SettlementEvidence'}
         supplementedAt: {$ref: '#/components/schemas/Time'}

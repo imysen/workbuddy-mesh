@@ -20,11 +20,17 @@ import (
 )
 
 type session struct {
-	lan     bool
-	Auth    bool   `json:"isAuthenticated"`
-	CSRF    string `json:"csrfToken"`
-	id      string
-	expires time.Time
+	passkey       *passkeyChallenge
+	Passkey       bool `json:"passkeyEnabled,omitempty"`
+	setupSecret   string
+	setupFailures int
+	setupExpiry   time.Time
+	TOTP          bool `json:"totpEnabled,omitempty"`
+	lan           bool
+	Auth          bool   `json:"isAuthenticated"`
+	CSRF          string `json:"csrfToken"`
+	id            string
+	expires       time.Time
 }
 type ticket struct {
 	sid, node string
@@ -180,14 +186,29 @@ func (s *server) verify(w http.ResponseWriter, password, action, id string, ss s
 		dbError(w, err)
 		return false
 	}
-	if len(password) > 72 || bcrypt.CompareHashAndPassword(hash, []byte(password)) != nil {
+	useCode := len(password) == 6 && action != "totp.setup" && action != "totp.disable" && action != "passkey.setup" && action != "passkey.disable"
+	valid := false
+	if useCode {
+		valid, err = s.consumeCode(password, now)
+		if err != nil {
+			dbError(w, err)
+			return false
+		}
+	} else {
+		valid = len(password) <= 72 && bcrypt.CompareHashAndPassword(hash, []byte(password)) == nil
+	}
+	if !valid {
 		s.failures = append(s.failures, now)
 		s.audit(action, id, "failure")
 		code := 401
 		if ss.Auth {
 			code = 403
 		}
-		fail(w, code, "invalid_password", "管理员密码不正确")
+		if useCode {
+			fail(w, code, "invalid_totp", "动态码无效或已使用，请等待下一组动态码")
+		} else {
+			fail(w, code, "invalid_password", "管理员密码不正确")
+		}
 		return false
 	}
 	return true
@@ -195,6 +216,10 @@ func (s *server) verify(w http.ResponseWriter, password, action, id string, ss s
 func (s *server) account(w http.ResponseWriter, r *http.Request, ss session) {
 	switch r.Method {
 	case http.MethodGet:
+		if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM admin_totp), EXISTS(SELECT 1 FROM admin_passkey WHERE origin=?)`, s.consoleOrigin(ss.lan)).Scan(&ss.TOTP, &ss.Passkey); err != nil {
+			dbError(w, err)
+			return
+		}
 		respond(w, 200, ss)
 	case http.MethodPost:
 		var req struct {
@@ -254,12 +279,21 @@ func (s *server) guard(next http.Handler, lan bool) http.HandlerFunc {
 			ok = true
 		}
 		s.mu.Unlock()
-		if !ok || (!ss.Auth && !(isSession && (r.Method == "GET" || r.Method == "POST"))) {
+		passkeyLogin := r.URL.Path == "/api/v1/session/passkey" && (r.Method == "POST" || r.Method == "PUT")
+		if !ok || (!ss.Auth && !passkeyLogin && !(isSession && (r.Method == "GET" || r.Method == "POST"))) {
 			expired(w)
 			return
 		}
 		if write && r.Header.Get("X-CSRF-Token") != ss.CSRF {
 			fail(w, 403, "csrf", "会话校验失败，请刷新页面")
+			return
+		}
+		if passkeyLogin {
+			if ss.Auth {
+				report(w, conflict("当前会话已登录"))
+				return
+			}
+			s.passkey(w, r, ss, false)
 			return
 		}
 		if isSession {

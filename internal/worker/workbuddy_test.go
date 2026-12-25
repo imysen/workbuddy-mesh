@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -100,5 +101,37 @@ func TestCatalogSeparatedFromBilling(t *testing.T) {
 	x.deny = true
 	if _, f = e.queryModels(t.Context(), req); f.code != "accountRestricted" || a.State != "restricted" {
 		t.Fatal("account restriction hidden by partial success")
+	}
+}
+
+func TestScanExpiryAndAbandonment(t *testing.T) {
+	e, _, _ := workerFixture(t)
+	task := &authorization{Request: p.AuthorizationRequest{Epoch: 1}, Opaque: []byte("local"), Progress: p.AuthorizationProgress{Status: "pending", ExpiresAt: time.Now().Add(time.Second * 30), VerificationURI: "https://www.workbuddy.cn/login?state=local"}}
+	e.state.Tasks["scan"] = task
+	r := httptest.NewRequest("GET", "/internal/v1/authorizations/scan", nil)
+	r.SetPathValue("id", "scan")
+	e.progress(httptest.NewRecorder(), r)
+	if time.Until(task.Progress.ExpiresAt) < 9*time.Minute {
+		t.Fatal("active scan was not renewed")
+	}
+	e.adapter = workBuddy{&http.Client{Transport: wbReply{410, 1}}}
+	e.poll(t.Context(), "scan")
+	if task.Progress.Status != "expired" || task.Progress.VerificationURI != "" || len(task.Opaque) > 0 {
+		t.Fatal("upstream expiry must clear QR before local deadline")
+	}
+	task.Progress.Status = "pending"
+	task.Progress.ExpiresAt = time.Now().Add(-time.Second)
+	e.progress(httptest.NewRecorder(), r)
+	if task.Progress.Status != "failed" || task.Progress.ErrorCode != "scanInactive" {
+		t.Fatal("abandoned task revived or misreported as upstream expiry")
+	}
+	for code, want := range map[int]string{11212: "licenseExpired", 11216: "trialExpired"} {
+		w := workBuddy{&http.Client{Transport: wbReply{200, code}}}
+		if _, f := w.Poll(t.Context(), []byte("local")); f.code != want {
+			t.Errorf("%d: got %s", code, f.code)
+		}
+	}
+	if !scanExpired("二维码已失效") || !scanExpired("state expired") || scanExpired("Token expired") {
+		t.Fatal("wrong QR expiry classification")
 	}
 }

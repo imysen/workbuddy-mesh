@@ -1,172 +1,410 @@
-import {useState} from 'react';
+import {Choice} from '@/components/Choice';
+import {useEffect, useState} from 'react';
+import {RefreshCw} from 'lucide-react';
 import {RequestPanel} from './RequestPanel';
 import {AssetPanel} from './AssetPanel';
+import {Group} from './SettingsGroup';
+import {Mapping} from './Mapping';
 import {ApiError, center} from '@/api/center';
-import type {Policy as Settings} from '@/api/contracts';
+import type {Advanced, Policy as Settings} from '@/api/contracts';
 import {Notice, pushToast, useAction, useResource} from '@/components/shared';
+import './policy.css';
 
-const fields = [
-  ['stickySeconds', '会话保持时间', '同一密钥、模型和 X-Session-ID 优先复用原账号，设为 0 关闭。', 0, 86400],
-  ['snapshotTtlSeconds', '节点快照有效期', '未收到新快照超过此时长时暂停调度。', 15, 3600],
-  ['quotaTtlSeconds', '积分有效期', '从实际查询余额算起，不随节点心跳延长。', 15, 86400],
-] as const;
-
+import {Security} from './Security';
+const tabs = ['上游配置', '模型映射', '前端资源', '系统更新', '登录安全'];
+type Key = keyof Omit<Advanced, 'prices' | 'aliases'> | keyof Omit<Settings, 'advanced' | 'version'>;
+type Field = [Key, string, string, number?, number?, number?];
+const sections: [string, string, Field[]][] = [
+  ['设备账号上限', '按归属节点计数，包含停用和失效账号。重新授权原账号不占用新名额。', [
+    ['accountLimit','每台设备最大账号数','0 表示不限制。调整上限不会移除已有账号。',0,1000],
+    ['limitAction','超限处理','阻止新增时，等待扫码的任务也会预留名额。'],
+  ]],
+  [
+    '限流与冷却',
+    '上游指定的等待时间更长时，以它为准。',
+    [
+      ['softSeconds', '软限流冷却', '首次限流后的等待时间。模型限流仅影响相应模型。', 1, 604800],
+      ['backoffSeconds', '退避上限', '连续限流时，冷却时间逐次翻倍。', 1, 604800],
+      ['emptySeconds', '积分耗尽冷却', '留空等到次日北京时间 04:00，或指定时长。', 1, 604800],
+    ],
+  ],
+  [
+    '功能开关',
+    '仅对新的推理请求生效。节点执行参数需更新 Worker 后生效。',
+    [
+      [
+        'reasoningFallback',
+        '思考内容兜底为正文',
+        '正常结束且无正文、无工具调用时，使用已返回的推理内容。支持双栏显示的客户端可能显示两遍。',
+      ],
+    ],
+  ],
+  [
+    '会话粘性',
+    '同一密钥、模型与 X-Session-ID 优先复用原账号。',
+    [
+      ['stickySeconds', '会话保持时间', '单位为秒，设为 0 关闭。', 0, 86400],
+      ['cleanupSeconds', '过期记录清理周期', '仅影响清理频率，过期的会话立即失效。', 60, 86400],
+    ],
+  ],
+  [
+    '并发与熔断',
+    '节点容量和账号健康状态始终优先。',
+    [
+      [
+        'concurrency',
+        '单账号最大并发',
+        '0 不另设上限。每个节点合计最多 8 个请求，旧版节点仍为单账号 1 个。',
+        0,
+        32,
+      ],
+      ['creditFloor', '保底积分', '优先选余额达标的账号，全部低于保底时仍可用。', 0, 1000000],
+      ['failures', '连续失败熔断阈值', '仅统计网络、上游故障和响应中断。授权异常单独处理。', 1, 100],
+      ['breakSeconds', '熔断基础冷却', '达到阈值后暂停该账号，成功调用后重置。', 1, 604800],
+      ['breakMaxSeconds', '熔断冷却上限', '反复熔断时指数退避的上限。', 1, 604800],
+      ['idleWeight', '闲置调度 / 小时', '每闲置一小时增加的排序权重，不改变真实积分。', 0, 10, 0.1],
+      ['idleMax', '闲置调度上限', '限制闲置调度增加的总权重。', 0, 100, 0.5],
+      ['expiryHours', '临期积分窗口', '单位为小时。优先使用窗口内到期的积分，0 关闭。', 0, 8760],
+      [
+        'exploreSeconds',
+        '成本档位探索周期',
+        '按同模型已确认的积分与 Token 估算成本，用正常请求复核低成本候选。0 关闭。',
+        0,
+        604800,
+      ],
+    ],
+  ],
+  [
+    '请求上限',
+    '保护节点内存和请求等待时间。',
+    [
+      ['bodyMiB', '请求体上限（MiB）', '包含中控追加的提示词。当前协议最多 4 MiB。', 1, 4],
+      [
+        'firstSeconds',
+        '首帧等待超时（秒）',
+        '从 Worker 发起请求到上游返回首个数据事件，30 秒至 10 分钟。',
+        30,
+        600,
+      ],
+    ],
+  ],
+  [
+    '出站客户端',
+    '仅作用于节点发往国内版上游的推理请求。请勿填写密钥。',
+    [
+      ['userAgent', 'User-Agent', '留空使用 Mesh 默认标识。'],
+      ['clientName', '客户端名称', '用于产品和 IDE 名称。'],
+      ['clientVersion', '客户端版本', '用于 IDE 版本。'],
+      ['cliVersion', 'CLI 版本', '用于 CLI 版本标识。'],
+      ['forwardIp', '透传客户端 IP', '仅发送直连中控的地址，忽略外部转发头。'],
+      ['gzip', 'gzip 请求压缩', '仅压缩超过 64 KiB 的请求正文。'],
+      ['http2', 'HTTP/2', '与上游协商 HTTP/2，不支持时使用 HTTP/1.1。'],
+    ],
+  ],
+  [
+    '调度策略与有效期',
+    '中控负责选号，Worker 执行指定账号。',
+    [
+      ['strategy', '账号选择顺序', '只在健康、已授权的候选中选择。'],
+      ['snapshotTtlSeconds', '节点快照有效期', '快照过期后暂停调度。', 15, 3600],
+      ['quotaTtlSeconds', '积分有效期', '从实际查询余额算起，不随节点心跳延长。', 15, 86400],
+    ],
+  ],
+];
+function duration(n: number) {
+  return n && n % 3600 === 0 ? `${n / 3600}h` : n && n % 60 === 0 ? `${n / 60}m` : `${n}s`;
+}
+function isDuration(k: Key) {
+  return k.endsWith('Seconds') && k !== 'stickySeconds' && k !== 'firstSeconds';
+}
+function display(k: Key, v: number | string | boolean) {
+  if (k === 'emptySeconds' && v === 0) return '';
+  return isDuration(k) ? duration(Number(v)) : String(v);
+}
+function value(k: Key, text: string) {
+  if (k === 'emptySeconds' && !text) return 0;
+  const match = text.trim().match(/^(\d+)([hms]?)$/i);
+  if (!match) return NaN;
+  return Number(match[1]) * (match[2]?.toLowerCase() === 'h' ? 3600 : match[2]?.toLowerCase() === 'm' ? 60 : 1);
+}
+function Fields({
+  title,
+  note,
+  fields,
+  settings,
+  locked,
+  commit,
+  generation,
+}: {
+  title: string;
+  note: string;
+  fields: Field[];
+  generation: number;
+  settings: Settings;
+  locked: boolean;
+  commit: (s: Settings, done: () => void) => void;
+}) {
+  const [changes, set] = useState<Partial<Record<Key, string>>>({});
+  useEffect(() => set({}), [generation]);
+  const [last, remember] = useState(1800);
+  const base = {...settings, ...settings.advanced};
+  const edits = fields.filter(([k]) => changes[k] != null && changes[k] !== display(k, base[k]!));
+  const clear = () => set({});
+  const update = (k: Key, v: string) => set((prev) => ({...prev, [k]: v}));
+  function save() {
+    const next = {...settings, advanced: settings.advanced && {...settings.advanced}};
+    for (const [k, name, , min, max] of edits) {
+      const text = changes[k]!;
+      const v =
+        typeof base[k] === 'boolean'
+          ? text === 'true'
+          : typeof base[k] === 'number'
+            ? isDuration(k)
+              ? value(k, text)
+              : Number(text)
+            : text;
+      if (
+        typeof v === 'number' &&
+        !(k === 'emptySeconds' && !text) &&
+        (!text || !Number.isFinite(v) || v < min! || v > max!)
+      ) {
+        pushToast(`${name}：请输入 ${min}–${max}${isDuration(k) ? ' 秒，可用 s、m、h' : ''}`, 'err');
+        return;
+      }
+      Object.assign(k in settings ? next : next.advanced!, {[k]: v});
+    }
+    commit(next, clear);
+  }
+  const sticky = Number(changes.stickySeconds ?? settings.stickySeconds);
+  return (
+    <Group
+      title={title}
+      note={note}
+      dirty={!!edits.length}
+      disabled={locked}
+      onSave={save}
+      onReset={clear}
+      label={title === '会话粘性' ? '保存策略' : undefined}
+    >
+      {title === '会话粘性' && (
+        <label className="cfg-row switch">
+          <span>会话粘性路由</span>
+          <input
+            type="checkbox"
+            checked={sticky > 0}
+            onChange={(e) => {
+              if (sticky > 0) remember(sticky);
+              update('stickySeconds', String(e.target.checked ? last : 0));
+            }}
+          />
+        </label>
+      )}
+      {fields.map(([k, name, hint, min, max, step]) => {
+        const v = base[k];
+        if (v == null) return null;
+        const text = changes[k] ?? display(k, v);
+        return (
+          <label className={`cfg-row ${typeof v === 'boolean' ? 'switch' : ''}`} key={k}>
+            <span>
+              {name}
+              <small>{hint}</small>
+            </span>
+            {k === 'limitAction' ? (
+              <Choice aria-label={name} value={text} disabled={locked} onValueChange={v=>update(k,v)}>
+                <option value="warn">仅警告，允许继续</option><option value="block">阻止新增</option>
+              </Choice>
+            ) : k === 'strategy' ? (
+              <Choice aria-label={name} value={text} disabled={locked} onValueChange={(v) => update(k, v)}>
+                <option value="earliest_expiry">临期优先</option>
+                <option value="least_busy">低负载优先</option>
+              </Choice>
+            ) : typeof v === 'boolean' ? (
+              <input
+                type="checkbox"
+                aria-label={name}
+                checked={text === 'true'}
+                onChange={(e) => update(k, String(e.target.checked))}
+              />
+            ) : typeof v === 'number' && !isDuration(k) ? (
+              <input
+                type="number"
+                required
+                aria-label={name}
+                value={text}
+                min={min}
+                max={max}
+                step={step ?? 1}
+                onChange={(e) => update(k, e.target.value)}
+              />
+            ) : (
+              <input
+                aria-label={name}
+                type="text"
+                className={isDuration(k) ? 'duration' : ''}
+                maxLength={128}
+                placeholder={k === 'emptySeconds' ? '次日 04:00' : isDuration(k) ? '如 30m' : '选填'}
+                value={text}
+                onChange={(e) => update(k, e.target.value)}
+              />
+            )}
+          </label>
+        );
+      })}
+    </Group>
+  );
+}
+function Catalog() {
+  const [group, set] = useState(() => {
+    try {
+      return localStorage.getItem('mesh.groupExpiry') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [info, show] = useState('每次最多查询一个健康账号，结果取决于该账号的授权。');
+  const a = useAction();
+  return (
+    <section className="cfg-group">
+      <div className="cfg-row">
+        <span>
+          模型列表<small>{info}</small>
+        </span>
+        <button
+          disabled={a.busy}
+          onClick={() =>
+            a.run(async () => {
+              const result = await center.refreshModels();
+              show(
+                (result.source === 'demo'
+                  ? '本地演示'
+                  : result.stopped
+                    ? '上游限制，已停止查询'
+                    : result.cached
+                      ? '已复用最近目录'
+                      : result.source === 'upstream'
+                        ? '拉取成功'
+                        : '未更新，沿用已有目录') + ` · ${result.models.length} 个模型`,
+              );
+              window.dispatchEvent(new Event('mesh:updated'));
+            })
+          }
+        >
+          <RefreshCw size={14} />
+          {a.busy ? '拉取中…' : '重新拉取'}
+        </button>
+      </div>
+      <Notice error={a.error} />
+      <label className="cfg-row switch">
+        <span>
+          积分到期按日分组<small>账号详情按北京时间汇总，同日批次可展开。仅保存在当前浏览器。</small>
+        </span>
+        <input
+          type="checkbox"
+          checked={group}
+          onChange={(e) => {
+            try {
+              localStorage.setItem('mesh.groupExpiry', e.target.checked ? '1' : '0');
+              set(e.target.checked);
+            } catch {
+              pushToast('浏览器未允许保存偏好', 'err');
+            }
+          }}
+        />
+      </label>
+    </section>
+  );
+}
 function useReleases() {
   return useResource(center.releases);
 }
-
 export default function Policy() {
   const releases = useReleases();
-  const [current, save] = useState<Settings>();
-  const [draft, set] = useState<Settings>();
-  const [lastSticky, rememberSticky] = useState(900);
+  const [tab, select] = useState(location.hash.split('?')[1]==='tab=models'?1:0);
+  const [current, set] = useState<Settings>();
   const [conflict, block] = useState(false);
-  const [saved, mark] = useState(false);
+  const [generation, reload] = useState(0);
   const a = useAction();
-
   const load = useResource(async () => {
-    const data = await center.policy();
-    save(data);
-    set(data);
+    const s = await center.policy();
+    set(s);
+    if (conflict) reload((n) => n + 1);
     block(false);
-    mark(false);
     a.clear();
-    return data;
+    return s;
   }, 0);
-
-  const dirty =
-    !!draft &&
-    !!current &&
-    (draft.strategy !== current.strategy || fields.some(([key]) => current[key] !== draft[key]));
-
+  const locked = load.loading || conflict || a.busy;
+  function commit(next: Settings, done: (s: Settings) => void) {
+    void a.run(async () => {
+      try {
+        const saved = await center.updatePolicy(next);
+        set(saved);
+        done(saved);
+        pushToast('配置已保存', 'ok');
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 409) block(true);
+        else {
+          pushToast(e instanceof Error ? e.message : '保存失败', 'err');
+          throw e;
+        }
+      }
+    });
+  }
   return (
-    <div>
-      <Notice {...load} loading={load.loading && !draft} />
-
-      {draft && current && (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (!dirty || conflict || load.loading) return;
-            void a.run(async () => {
-              try {
-                const updated = await center.updatePolicy(draft);
-                save(updated);
-                set(updated);
-                mark(true);
-                pushToast('调度策略已保存', 'ok');
-              } catch (err) {
-                if (err instanceof ApiError && err.status === 409) block(true);
-                else throw err;
-              }
-            });
-          }}
-        >
-          <div className="box">
-            <header>
-              <h3>
-                调度策略与有效期
-                <span className="hint">由中控唯一选号，Worker 严格执行指派账号</span>
-              </h3>
-              <span className="grow" />
-              <span className="note">版本 {current.version}</span>
-            </header>
-
-            <div className="pad">
-              <fieldset disabled={a.busy || load.loading} style={{border: 'none'}}>
-                <div className="grid2">
-                  <label className="fld">
-                    <span className="lb">账号选择顺序</span>
-                    <select
-                      aria-label="调度顺序"
-                      value={draft.strategy}
-                      onChange={(e) => set({...draft, strategy: e.target.value as Settings['strategy']})}
-                    >
-                      <option value="earliest_expiry">临期优先（默认）</option>
-                      <option value="least_busy">空闲优先</option>
-                    </select>
-                    <span className="hint">
-                      {draft.strategy === 'earliest_expiry'
-                        ? '优先使用较早到期的积分批次，同一到期时间优先临期余额较多的账号。'
-                        : '优先选择当前在途负载较低的可用账号。'}
-                    </span>
-                  </label>
-
-                  {fields.map(([key, title, hint, min, max]) => (
-                    <label className="fld" key={key}>
-                      <span className="lb">{title}（秒）</span>
-                      <input
-                        type="number"
-                        required
-                        min={min}
-                        max={max}
-                        aria-label={title}
-                        value={Number.isNaN(draft[key]) ? '' : draft[key]}
-                        onChange={(e) => set({...draft, [key]: e.target.valueAsNumber})}
-                      />
-                      <span className="hint">
-                        {hint}范围 {min}–{max} 秒。
-                      </span>
-                    </label>
-                  ))}
-                </div>
-                <label className="switch">
-                  <span className="lb">会话粘性路由</span>
-                  <input type="checkbox" checked={draft.stickySeconds > 0} onChange={(e) => {
-                    if (draft.stickySeconds > 0) rememberSticky(draft.stickySeconds);
-                    set({...draft, stickySeconds: e.target.checked ? lastSticky : 0});
-                  }} />
-                </label>
-              </fieldset>
-
-              {conflict ? (
-                <div role="alert" className="state err" style={{marginTop: 14}}>
-                  <span style={{flex: 1}}>策略已被其他会话修改，请核对后再提交。</span>
-                  <button
-                    type="button"
-                    className="xs"
-                    disabled={load.loading}
-                    onClick={() => load.refresh()}
-                  >
-                    读取最新策略
-                  </button>
-                </div>
-              ) : (
-                <Notice error={a.error} />
-              )}
-            </div>
-
-            <div className="savebar">
-              {saved && !dirty && (
-                <span role="status" className="ok-note">
-                  策略已保存
-                </span>
-              )}
-              <span className="grow" />
-              <button
-                type="button"
-                disabled={!dirty || conflict || a.busy || load.loading}
-                onClick={() => {
-                  a.clear();
-                  set(current);
-                }}
-              >
-                恢复原值
-              </button>
-              <button
-                type="submit"
-                className="primary"
-                disabled={!dirty || conflict || a.busy || load.loading}
-              >
-                保存策略
-              </button>
-            </div>
-          </div>
-        </form>
+    <div className="settings-page">
+      <div className="cfg-nav">
+        {tabs.map((t, i) => (
+          <button key={t} aria-pressed={tab === i} onClick={() => select(i)}>
+            {t}
+          </button>
+        ))}
+        <small>版本 {current?.version}</small>
+      </div>
+      <Notice {...load} loading={load.loading && !current} />
+      <Notice error={a.error} />
+      {conflict && (
+        <div role="alert" className="state err cfg-conflict">
+          策略已被其他会话修改，重新读取会丢弃本地策略草稿。
+          <button
+            onClick={async () => {
+              await load.refresh();
+            }}
+            disabled={load.loading}
+          >
+            读取最新策略
+          </button>
+        </div>
       )}
-      <RequestPanel />
-      {releases.data?.assets && <AssetPanel config={releases.data.assets} refresh={releases.refresh} />}
-      <Releases s={releases} />
+      <div hidden={tab !== 0} className="cfg-stack">
+        <Catalog />
+        <RequestPanel />
+        {current &&
+          sections
+            .filter(([, , fields]) =>
+              fields.some(([key]) => key in current || (current.advanced && key in current.advanced)),
+            )
+            .map(([title, note, fields]) => (
+              <Fields
+                key={title}
+                title={title}
+                note={note}
+                fields={fields}
+                settings={current}
+                locked={locked}
+                commit={commit}
+                generation={generation}
+              />
+            ))}
+      </div>
+      <div hidden={tab !== 1}>
+        {current?.advanced && <Mapping key={generation} settings={current} locked={locked} commit={commit} />}
+      </div>
+      <div hidden={tab !== 2}>
+        {releases.data?.assets && <AssetPanel config={releases.data.assets} refresh={releases.refresh} />}
+      </div>
+      {tab===4 && <Security/>}
+      <div hidden={tab !== 3}>
+        <Releases s={releases} />
+      </div>
     </div>
   );
 }
@@ -179,9 +417,16 @@ function Releases({s}: {s: ReturnType<typeof useReleases>}) {
       <header>
         <h3>版本管理 · 当前中控 {s.data?.centerVersion}</h3>
         <span className="grow" />
-        <button disabled={a.busy || !s.data?.settings.manifestUrl} onClick={() => a.run(async () => {
-          setPreview((await center.sync(true)).manifest);
-        })}>检查更新</button>
+        <button
+          disabled={a.busy || !s.data?.settings.manifestUrl}
+          onClick={() =>
+            a.run(async () => {
+              setPreview((await center.sync(true)).manifest);
+            })
+          }
+        >
+          检查更新
+        </button>
         <button
           disabled={a.busy || !s.data?.settings.manifestUrl}
           onClick={() =>
@@ -197,13 +442,25 @@ function Releases({s}: {s: ReturnType<typeof useReleases>}) {
       </header>
       <Notice error={a.error || s.error} />
       <div className="fbar">{s.data?.settings.manifestUrl || '请配置中控发布仓 MESH_RELEASE_REPO'}</div>
-      <p className="hint">推荐 Worker {s.data?.activeRelease?.version || '未激活'} · 最低支持 {s.data?.minimumWorkerVersion || '—'} · 通信协议 {s.data?.supportedProtocols?.join('、') || '—'}</p>
-      {preview && <div className="fbar">最新发布：中控 {preview.centerVersion || preview.version} · Worker {preview.version} · 协议 {preview.workerProtocol ?? 1}</div>}
+      <p className="hint">
+        推荐 Worker {s.data?.activeRelease?.version || '未激活'} · 最低支持{' '}
+        {s.data?.minimumWorkerVersion || '—'} · 通信协议 {s.data?.supportedProtocols?.join('、') || '—'}
+      </p>
+      {preview && (
+        <div className="fbar">
+          最新发布：中控 {preview.centerVersion || preview.version} · Worker {preview.version} · 协议{' '}
+          {preview.workerProtocol ?? 1}
+        </div>
+      )}
       <p className="hint">切换组合仅设置推荐 Worker，不会自动更新中控或重启节点。</p>
       {s.data?.releases.map((r) => (
         <div className="fbar" key={r.version}>
-          <strong title={r.version}>中控 {r.centerVersion} · Worker {r.workerVersion}</strong>
-          <span className="hint">协议 {r.workerProtocol} {r.publishedAt && new Date(r.publishedAt).toLocaleString()}</span>
+          <strong title={r.version}>
+            中控 {r.centerVersion} · Worker {r.workerVersion}
+          </strong>
+          <span className="hint">
+            协议 {r.workerProtocol} {r.publishedAt && new Date(r.publishedAt).toLocaleString()}
+          </span>
           {!r.compatible && <span className="tag warn">与当前中控不兼容</span>}
           {r.active ? (
             <span className="tag ok">当前激活</span>

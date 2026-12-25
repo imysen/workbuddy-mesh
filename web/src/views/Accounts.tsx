@@ -1,12 +1,15 @@
+import {Choice} from '@/components/Choice';
 import {Users, CircleCheck, TriangleAlert, CirclePause, Clock, Wallet, Server, RefreshCw, Plus} from 'lucide-react';
 import {StatCard, PageHeader} from '@/components/shared';
 import {useEffect, useState} from 'react';
 import {center} from '@/api/center';
-import type {AccountRow} from '@/api/contracts';
+import type {AccountRow,CreditPackage} from '@/api/contracts';
 import {amount, hashParam, timestamp} from '@/utils';
 import {accountState, healthClass, healthTone, healthAdvice} from '@/labels';
 import {AddAccountDialog} from '@/components/AddAccountDialog';
 import {Fields, Notice, pushToast, Sheet, useAction, useResource} from '@/components/shared';
+
+import './snapshot.css';
 
 const groups = ['全部', '可用', '需处理', '等待中', '已停用'] as const;
 
@@ -24,6 +27,32 @@ const units = (v: string) => {
   const [whole, part = ''] = v.split('.');
   return BigInt(whole + part.padEnd(18, '0'));
 };
+
+function packageDays(items: CreditPackage[]) {
+  const days = new Map<string, CreditPackage[]>();
+  for (const item of items) {
+    const day = item.expiresAt ? new Date(Date.parse(item.expiresAt)+28800000).toISOString().slice(0,10) : '到期未知';
+    if (!days.has(day)) days.set(day, []);
+    days.get(day)!.push(item);
+  }
+  return [...days].sort(([a],[b]) => a.localeCompare(b));
+}
+function PackageList({items}: {items:CreditPackage[]}) {
+  let group = false;
+  try { group = localStorage.getItem('mesh.groupExpiry') === '1'; } catch { /* storage disabled */ }
+  const detail = (p:CreditPackage) => <div className="pkg-item" key={p.packageRef}>
+    <div><div>{p.packageRef}</div><div className="sub">到期：{timestamp(p.expiresAt)}</div></div>
+    <b>{amount(p.remainingCredits)} 积分</b>
+  </div>;
+  if (!group) return items.map(detail);
+  return packageDays(items).map(([day, entries]) => {
+    const total=entries.reduce((sum,p)=>sum+units(p.remainingCredits??'0'),0n).toString().padStart(19,'0');
+    const exact=total.slice(0,-18)+'.'+total.slice(-18);
+    return <details key={day}><summary className="pkg-item" style={{cursor:'pointer'}}>
+      <span>{day} · {entries.length} 批</span><b>{entries.some(p=>p.remainingCredits==null)?'合计未知':`${amount(exact)} 积分`}</b>
+    </summary>{entries.map(detail)}</details>;
+  });
+}
 
 function compare(a: AccountRow, b: AccountRow, order: string, asc: boolean) {
   if (order === 'default') return 0;
@@ -57,6 +86,51 @@ export function expiryInfo(date: string | null) {
     dotColor: !date ? 'var(--ink-3)' : days > 7 ? 'var(--ok)' : days > 1 ? 'var(--warn)' : 'var(--bad)',
     width: Math.min(100, (days * 100) / 60) + '%',
   };
+}
+
+function HealthSnapshot({rows, show}: {rows: AccountRow[]; show: (a: AccountRow) => void}) {
+  const [expanded, expand] = useState(false);
+  const counts = new Map<AccountRow['availability'], number>();
+  for (const a of rows) counts.set(a.availability, (counts.get(a.availability) ?? 0) + 1);
+  return (
+    <section className="box snapshot" aria-label="账号健康快照">
+      <header>
+        <h3>账号健康快照</h3>
+        <div className="snapshot-counts">
+          {[...counts].map(([state, n]) => <span className={'health ' + healthTone(state)} key={state}>{accountState[state]} {n}</span>)}
+        </div>
+        <span className="grow" />
+        {rows.length > 9 && <button className="xs" aria-expanded={expanded} onClick={() => expand(!expanded)}>
+          {expanded ? '收起' : `查看全部 ${rows.length} 个`}
+        </button>}
+      </header>
+      {!rows.length ? <div className="empty">暂无符合条件的账号快照</div> : (
+        <div className="snapshot-grid">
+          {(expanded ? rows : rows.slice(0, 9)).map(a => {
+            const expiry = a.account.credentialExpiresAt;
+            const info = expiryInfo(expiry ?? null);
+            const credit = a.availableCredits;
+            const tone = credit == null ? 'var(--ink-3)' : Number(credit) <= 0 ? 'var(--bad)' : Number(credit) < 200 ? 'var(--warn)' : 'var(--ink)';
+            return (
+              <button key={a.account.accountRef} className="snapshot-card" onClick={() => show(a)}>
+                <span className="snapshot-line">
+                  <strong title={a.label || a.account.accountRef}>{a.label || a.account.accountRef}</strong>
+                  <span className={'health ' + healthTone(a.availability)}>{accountState[a.availability]}</span>
+                </span>
+                <span className="bar" aria-hidden="true">
+                  <i className={info.cls} style={{width: `${Math.min(100, info.days / 30 * 100)}%`}} />
+                </span>
+                <span className="snapshot-line">
+                  <span style={{color: info.dotColor}} title={`访问凭证到期：${timestamp(expiry)}（进度条以 30 天为满格）`}>{expiry ? `凭证${info.days ? '剩余 ' : ''}${info.text}` : '凭证到期未知'}</span>
+                  <span style={{color: tone}}>{credit == null ? '积分未知' : `${amount(credit)} 积分`}</span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
 }
 
 export default function Accounts() {
@@ -179,6 +253,8 @@ export default function Accounts() {
             <StatCard href="#nodes" icon={Server} label="在线节点" tone="accent" value={`${onlineNodes} / ${nodes.length}`} />
           </div>
 
+          <HealthSnapshot rows={rows} show={a => edit(a, 'details')} />
+
           {/* 积分到期提醒 */}
           <div className={expFolded ? 'box collapsed' : 'box'}>
             <header>
@@ -234,11 +310,11 @@ export default function Accounts() {
               <h3>账号池</h3>
               <span className="grow" />
               <span className="note">共 {rows.length} 条</span>
-              <select
+              <Choice
                 className="xs"
                 aria-label="按归属节点筛选"
                 value={node}
-                onChange={(e) => setNode(e.target.value)}
+                onValueChange={selectedValue => setNode(selectedValue)}
               >
                 <option value="">全部节点</option>
                 {nodes.map((n) => (
@@ -246,7 +322,7 @@ export default function Accounts() {
                     {n.name}
                   </option>
                 ))}
-              </select>
+              </Choice>
             </header>
 
             <div className="health-key" aria-label="状态颜色说明">
@@ -281,11 +357,11 @@ export default function Accounts() {
                 ))}
               </span>
               <span className="grow" />
-              <select
+              <Choice
                 aria-label="账号排序"
                 value={order}
-                onChange={(e) => {
-                  const v = e.target.value;
+                onValueChange={selectedValue => {
+                  const v = selectedValue;
                   sort(v);
                   ascending(v !== 'credits');
                 }}
@@ -293,23 +369,23 @@ export default function Accounts() {
                 <option value="default">默认顺序</option>
                 <option value="credits">按积分余额</option>
                 <option value="expiry">按积分到期</option>
-              </select>
+              </Choice>
               {order !== 'default' && (
                 <button type="button" className="xs" onClick={() => ascending(!asc)}>
                   {asc ? '升序' : '降序'}
                 </button>
               )}
-              <select
+              <Choice
                 aria-label="每页条数"
                 value={String(size)}
-                onChange={(e) => resize(Number(e.target.value))}
+                onValueChange={selectedValue => resize(Number(selectedValue))}
               >
                 {[10, 20, 50, 100].map((n) => (
                   <option key={n} value={String(n)}>
                     {n} 条
                   </option>
                 ))}
-              </select>
+              </Choice>
             </div>
 
             {batch.length ? (
@@ -567,7 +643,7 @@ function Details({a, node, close, refresh}: Selection & {node: string}) {
           });
         }}>
           <p>将清除该账号在节点上的凭据并解除绑定，保留历史账单。节点未确认时只能重试移除。</p>
-          <label className="fld">中控密码<input name="password" type="password" required autoComplete="current-password" /></label>
+          <label className="fld">中控密码或动态码<input name="password" type="password" required autoComplete="current-password" /></label>
           <div className="acts"><button type="button" disabled={action.busy} onClick={() => setRemoving(false)}>取消</button><button className="danger" disabled={action.busy}>确认移除账号</button></div>
         </form>)}
 
@@ -585,15 +661,7 @@ function Details({a, node, close, refresh}: Selection & {node: string}) {
           </div>
         ) : (
           <div className="pkg-list">
-            {packages.data?.map((p) => (
-              <div className="pkg-item" key={p.packageRef}>
-                <div>
-                  <div>{p.packageRef}</div>
-                  <div className="sub">到期：{timestamp(p.expiresAt)}</div>
-                </div>
-                <b>{amount(p.remainingCredits)} 积分</b>
-              </div>
-            ))}
+            {packages.data && <PackageList items={packages.data}/>}
           </div>
         )}
       </div>

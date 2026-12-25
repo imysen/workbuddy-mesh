@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import {afterEach, beforeEach, describe, it, expect, vi} from 'vitest';
 import {act, render, fireEvent, screen, cleanup, within} from '@testing-library/react';
+import {Login} from './views/Login';
+import {Security} from './views/Security';
 import {CopyText} from './components/shared';
 import {AddAccountDialog} from './components/AddAccountDialog';
 import Accounts from './views/Accounts';
@@ -29,6 +31,8 @@ function task(id: string, seconds = 60): Authorization {
   };
 }
 beforeEach(() => {
+  HTMLElement.prototype.scrollIntoView = vi.fn();
+  HTMLElement.prototype.hasPointerCapture = () => false;
   vi.stubGlobal(
     'ResizeObserver',
     class {
@@ -44,6 +48,8 @@ beforeEach(() => {
     addEventListener() {},
     removeEventListener() {},
   }));
+  vi.spyOn(center, 'capacity').mockResolvedValue({counts:{'node-1':2},limit:5,pending:{},action:'warn'});
+  vi.spyOn(center, 'accounts').mockResolvedValue([]);
   vi.spyOn(center, 'cancelAuthorization').mockResolvedValue(undefined);
   vi.spyOn(QRCode, 'toDataURL').mockResolvedValue(qr as never);
 });
@@ -60,10 +66,29 @@ const click = async (name: string) =>
   act(async () => {
     fireEvent.click(button(name));
   });
+async function choose(trigger: HTMLElement, name:RegExp) {
+  fireEvent.keyDown(trigger, {key:'ArrowDown'});
+  const option = await screen.findByRole('option', {name});
+  fireEvent.keyDown(option, {key:'Enter'});
+}
 const advance = async (ms: number) =>
   act(async () => {
     await vi.advanceTimersByTimeAsync(ms);
   });
+it('名额包含待扫码任务，阻止新增但允许重新授权，警告模式不拦截', async () => {
+  const full = {counts: {'node-1': 4}, limit: 5, pending: {'node-1': 1}};
+  vi.mocked(center.capacity).mockResolvedValue({...full, action: 'block'});
+  const ui = render(<AddAccountDialog close={() => {}} nodes={[node]} />);
+  await screen.findByText(/1 个待扫码，已达到设备账号上限/);
+  expect(button('获取登录二维码').hasAttribute('disabled')).toBe(true);
+  ui.rerender(<AddAccountDialog close={() => {}} nodes={[node]} accountRef="existing" />);
+  expect(button('获取登录二维码').hasAttribute('disabled')).toBe(false);
+  ui.rerender(<AddAccountDialog close={() => {}} nodes={[node]} />);
+  vi.mocked(center.capacity).mockResolvedValue({...full, action: 'warn'});
+  await click('刷新名额');
+  expect(screen.getByText(/当前仅警告/)).toBeTruthy();
+  expect(button('获取登录二维码').hasAttribute('disabled')).toBe(false);
+});
 describe('国内扫码授权', () => {
   beforeEach(() =>
     vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date']}),
@@ -83,8 +108,10 @@ describe('国内扫码授权', () => {
     await begin();
     expect(document.querySelector('input')).toBeNull();
     expect(screen.getByRole('img').getAttribute('src')).toBe(qr);
-    expect(document.body.innerHTML).not.toContain('state=one');
+    expect(screen.getByRole('link',{name:'打开原始登录链接'}).getAttribute('href')).toBe('https://www.workbuddy.cn/login?state=one');
+    expect(screen.getByText('已配置 2 / 5 个')).toBeTruthy();
     await advance(10000);
+    expect(document.body.innerHTML).not.toContain('state=one');
     expect(poll).toHaveBeenCalledTimes(1);
     expect(update).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole('img')).toBeNull();
@@ -101,27 +128,32 @@ describe('国内扫码授权', () => {
     expect(center.cancelAuthorization).toHaveBeenCalledWith('bad');
     expect(QRCode.toDataURL).not.toHaveBeenCalled();
   });
-  it('刷新后忽略迟到回复，过期后撤销新任务', async () => {
+  it('刷新后忽略旧回复，超过本地时间仍等待，收到上游过期后停止查询', async () => {
     vi.spyOn(center, 'authorize')
       .mockResolvedValueOnce(task('old'))
       .mockImplementationOnce(async () => task('new', 2));
     let resolve!: (a: Authorization) => void;
-    vi.spyOn(center, 'progress').mockImplementation(
-      () =>
-        new Promise((r) => {
-          resolve = r;
-        }),
-    );
+    const poll = vi.spyOn(center, 'progress')
+      .mockImplementationOnce(() => new Promise(r => { resolve = r; }))
+      .mockResolvedValueOnce(task('new', -60))
+      .mockResolvedValueOnce({...task('new'), status:'expired', errorCode:'authorizationExpired'});
     await begin();
     await advance(3500);
     await click('刷新二维码');
     expect(center.cancelAuthorization).toHaveBeenCalledWith('old');
     await act(async () => resolve({...task('old'), status: 'authorized', accountRef: 'old'}));
     expect(screen.queryByText('授权完成')).toBeNull();
-    await advance(2200);
+    await advance(3600);
+    expect(screen.getByText('等待扫码')).toBeTruthy();
+    expect(screen.getByRole('img')).toBeTruthy();
+    await advance(10000);
+    expect(poll).toHaveBeenCalledTimes(3);
     expect(screen.getByText('二维码已过期')).toBeTruthy();
     expect(screen.queryByRole('img')).toBeNull();
-    expect(center.cancelAuthorization).toHaveBeenCalledWith('new');
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByText(/authorizationExpired/)).toBeNull();
+    expect(center.cancelAuthorization).not.toHaveBeenCalledWith('new');
+    expect(button('刷新二维码').hasAttribute('disabled')).toBe(false);
   });
   it('关闭时尚未返回的任务到达后也会撤销', async () => {
     let resolve!: (a: Authorization) => void;
@@ -144,7 +176,7 @@ it('切换提示词模式、黑名单和隐私配置，保存时提交同一份�
   render(<RequestPanel />);
   const mode = await screen.findByLabelText('系统提示词模式');
   expect(screen.queryByLabelText('中控系统提示词')).toBeNull();
-  fireEvent.change(mode, {target: {value: 'append'}});
+  await choose(mode, /^追加/);
   expect(button('保存请求配置').hasAttribute('disabled')).toBe(true);
   fireEvent.change(screen.getByLabelText('中控系统提示词'), {target: {value: '请用中文'}});
   fireEvent.change(screen.getByLabelText('历史裁剪轮数'), {target: {value: '3'}});
@@ -162,19 +194,19 @@ it('前端资源配置变更保留草稿并阻止覆盖新版本', async () => {
   const save = vi.spyOn(center, 'saveAssets').mockResolvedValue({...next, version: 2});
   const panel = render(<AssetPanel config={config} refresh={refresh} />);
   const mode = screen.getByLabelText('前端资源加载方式');
-  fireEvent.change(mode, {target: {value: 'custom'}});
+  await choose(mode, /^自定义 CDN/);
   fireEvent.change(screen.getByLabelText('CDN 加速基址'), {target: {value: 'https://static.example/web'}});
   panel.rerender(<AssetPanel config={next} refresh={refresh} />);
   expect(screen.getByDisplayValue('https://static.example/web')).toBeTruthy();
   expect(button('保存前端配置').hasAttribute('disabled')).toBe(true);
   await click('读取最新配置');
   expect(screen.queryByLabelText('CDN 加速基址')).toBeNull();
-  fireEvent.change(mode, {target: {value: 'inherit'}});
-  fireEvent.change(screen.getByLabelText('中控管理员密码'), {target: {value: 'test-only'}});
+  await choose(mode, /^跟随编排/);
+  fireEvent.change(screen.getByLabelText('中控密码或动态码'), {target: {value: 'test-only'}});
   await click('保存前端配置');
   expect(save).toHaveBeenCalledWith({...next, mode: 'inherit'}, 'test-only');
   expect(refresh).toHaveBeenCalledOnce();
-  expect(screen.queryByLabelText('中控管理员密码')).toBeNull();
+  expect(screen.queryByLabelText('中控密码或动态码')).toBeNull();
 });
 it('并发更新不覆盖本地草稿，明确点击后读取新版本', async () => {
   vi.spyOn(center, 'requestPolicy').mockResolvedValue(defaultRules);
@@ -200,6 +232,28 @@ it('并发更新不覆盖本地草稿，明确点击后读取新版本', async (
   await click('读取最新策略');
   expect(screen.getByText('版本 2')).toBeTruthy();
   expect(field.value).toBe('100');
+});
+it('分区保存不会提交其他组草稿，切换标签和撤销只影响当前组', async()=>{
+  vi.spyOn(center,'requestPolicy').mockResolvedValue(defaultRules);
+  vi.spyOn(center,'releases').mockResolvedValue({centerVersion:'dev',autoEnroll:false,settings:{manifestUrl:''},releases:[]});
+  vi.spyOn(center,'overview').mockResolvedValue({models:['m']} as Overview);
+  const initial:Policy={version:4,strategy:'earliest_expiry',stickySeconds:1800,snapshotTtlSeconds:60,quotaTtlSeconds:600,
+    advanced:{aliases:{},prices:{},concurrency:3,softSeconds:600,backoffSeconds:7200,emptySeconds:0,creditFloor:0} as Policy['advanced']};
+  vi.spyOn(center,'policy').mockResolvedValue(initial);
+  const put=vi.spyOn(center,'updatePolicy').mockImplementation(async s=>({...s,version:s.version+1}));
+  render(<PolicyPage/>);
+  const soft=await screen.findByLabelText('软限流冷却') as HTMLInputElement;
+  fireEvent.change(soft,{target:{value:'12m'}});
+  fireEvent.change(screen.getByLabelText('单账号最大并发'),{target:{value:'2'}});
+  await click('保存并发与熔断');
+  expect(put).toHaveBeenCalledWith({...initial,advanced:{...initial.advanced,concurrency:2}});
+  await click('模型映射');await click('添加映射');
+  fireEvent.change(screen.getByLabelText('别名 1'),{target:{value:'*'}});
+  fireEvent.change(screen.getByLabelText('目标模型 1'),{target:{value:'m'}});
+  await click('保存模型别名');await click('上游配置');
+  expect(soft.value).toBe('12m');await click('保存限流与冷却');
+  expect(put).toHaveBeenLastCalledWith({...initial,version:6,advanced:{...initial.advanced,concurrency:2,aliases:{'*':'m'},softSeconds:720}});
+  fireEvent.change(soft,{target:{value:'19m'}});await click('撤销限流与冷却');expect(soft.value).toBe('12m');
 });
 it('回执冲突或结果未知不允许补录费用', () => {
   const row = {settlement: 'pending', receipt: {outcome: 'succeeded'}, conflict: true} as Execution;
@@ -279,7 +333,7 @@ it('授权、节点与积分异常分色，待核验展示复核时间', async (
     nodeId:node.nodeId,label:'',isEnabled:true,availability,availableCredits:null,
   }) as AccountRow));
   render(<Accounts />);
-  await screen.findByText('凭据已撤销');
+  await within(await screen.findByRole('table')).findByText('凭据已撤销');
   for (const [, text, tone] of cases) {
     const badge = within(screen.getByRole('table')).getByText(text);
     expect(badge.classList.contains(tone)).toBe(true);
@@ -295,12 +349,13 @@ it('回滚中控后，兼容的高版本节点保持在线，回退须明确确�
   vi.spyOn(center,'nodes').mockResolvedValue([newer]);
   const upgrade = vi.spyOn(center,'upgrade').mockResolvedValue({version:'v1.0.0'});
   render(<Nodes />);
-  expect(await screen.findByText('高于推荐版 · 兼容')).toBeTruthy();
+  await screen.findByRole('button',{name:'管理 测试节点'});
+  expect(screen.queryByText('检测更新')).toBeNull();
   await click('管理 测试节点');
   expect(button('安装推荐版本').hasAttribute('disabled')).toBe(true);
   fireEvent.click(screen.getByLabelText('确认回退至推荐版'));
   expect(button('安装推荐版本').hasAttribute('disabled')).toBe(false);
-  fireEvent.change(screen.getByPlaceholderText('中控密码'),{target:{value:'example'}});
+  fireEvent.change(screen.getByPlaceholderText('中控密码或动态码'),{target:{value:'example'}});
   await click('安装推荐版本');
   expect(upgrade).toHaveBeenCalledWith('node-1','example',true,'c1.0.1-w1.0.0');
 });
@@ -324,7 +379,7 @@ WGCONF
   fireEvent.change(screen.getByPlaceholderText('例如：北京节点'),{target:{value:'demo'}});
   await click('生成安装命令');
   expect(create).toHaveBeenCalledWith(expect.objectContaining({auto:true,wireGuardIp:''}));
-  expect(screen.getByRole('dialog').querySelector('details')?.open).toBe(false);
+  expect(screen.getByRole('dialog').querySelector('pre.command-preview')).toBeTruthy();
   await click('一键复制安装命令');
   expect(writeText).toHaveBeenCalledWith(command);
   expect(screen.getByRole('dialog').querySelector('pre')?.textContent).toBe(command);
@@ -335,12 +390,18 @@ it('重新登录后可通过旧隧道绑定，无需密码、指纹或重发命�
   const pending = {...node, managed: true, isEnabled: true, state: 'pending' as const,
     ssh: {user: '', port: 22, hostKeySha256: '', enabled: false, keyAvailable: false}};
   vi.spyOn(center, 'nodes').mockResolvedValue([pending]);
+  const restore = vi.spyOn(center, 'enrollment').mockResolvedValue({enrollCommand:'original-command'});
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', {...navigator, clipboard:{writeText}});
   const pair = vi.spyOn(center, 'pair').mockRejectedValueOnce(new Error('隧道暂不可用')).mockResolvedValue(node);
   const issue = vi.spyOn(center, 'reissue');
   render(<Nodes />);
   await screen.findByText('安装');
   await click('安装');
   expect(screen.getByRole('dialog').querySelector('input[type=password]')).toBeNull();
+  expect(restore).toHaveBeenCalledWith(node.nodeId);
+  await click('一键复制安装命令');
+  expect(writeText).toHaveBeenCalledWith('original-command');
   await click('验证宿主机并绑定');
   expect(screen.getByText('隧道暂不可用')).toBeTruthy();
   await click('验证宿主机并绑定');
@@ -351,6 +412,7 @@ it('重新登录后可通过旧隧道绑定，无需密码、指纹或重发命�
 it('旧待接入节点只在明确要求时补发，不误给 Worker 单独安装命令', async () => {
   const pending = {...node,managed:true,state:'pending' as const,ssh:{user:'',port:22,hostKeySha256:'',enabled:false,keyAvailable:false}};
   vi.spyOn(center,'nodes').mockResolvedValue([pending]);
+  vi.spyOn(center,'enrollment').mockResolvedValue(undefined);
   const issue = vi.spyOn(center,'reissue').mockResolvedValue({...pending,enrollCommand:'new-command'});
   const install = vi.spyOn(center,'install');
   render(<Nodes />);
@@ -358,7 +420,8 @@ it('旧待接入节点只在明确要求时补发，不误给 Worker 单独安�
   await click('安装');
   expect(issue).not.toHaveBeenCalled();
   expect(install).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByText(/还没安装/));
+  expect(screen.getByText(/未留存安装命令/)).toBeTruthy();
+  fireEvent.click(screen.getByText('重新生成 wg0 配置'));
   expect(screen.getByRole('dialog').querySelector('input[type=password]')).toBeNull();
   await click('作废旧配置并生成安装命令');
   expect(issue).not.toHaveBeenCalled();
@@ -440,5 +503,66 @@ describe('全站复制', () => {
     fireEvent.click(button('复制'));
     await screen.findByRole('button', {name:'已复制'});
     expect(screen.queryByRole('textbox')).toBeNull();
+  });
+});
+
+it('已安装节点隐藏安装和更新，异常时可手动重试', async () => {
+  const installed = {...node,version:'v1.0.0',targetVersion:'v1.0.0',updateState:'current' as const,
+    ssh:{user:'root',port:22,hostKeySha256:'',enabled:false,keyAvailable:false}};
+  vi.spyOn(center,'nodes').mockResolvedValue([installed]);
+  const check=vi.spyOn(center,'checkNode').mockRejectedValueOnce(new Error('连接失败')).mockResolvedValue({node:installed,latencyMs:16});
+  const upgrade=vi.spyOn(center,'upgrade');
+  const install=vi.spyOn(center,'install');
+  render(<Nodes/>);
+  await screen.findByText('在线',{selector:'span.tag'});
+  expect(screen.queryByText('检测更新')).toBeNull();
+  expect(screen.queryByText('安装')).toBeNull();
+  vi.mocked(center.nodes).mockResolvedValue([{...installed,state:'offline'}]);
+  await click('刷新');
+  await screen.findByText('未重试');
+  await click('手动重试');
+  await click('手动重试');
+  expect(screen.getByText('16 ms')).toBeTruthy();
+  expect(check).toHaveBeenCalledTimes(2);
+  expect(upgrade).not.toHaveBeenCalled();
+  expect(install).not.toHaveBeenCalled();
+});
+
+
+describe('控制台登录方式', () => {
+  const props = {offline:'', retry:vi.fn(), login:vi.fn().mockResolvedValue(undefined)};
+  it('会话加载后默认动态码，切换到密码时不沿用动态码输入', async () => {
+    const totp = vi.spyOn(center, 'hasTotp').mockReturnValue(false);
+    const view = render(<Login {...props} loading />);
+    expect(screen.queryByLabelText('管理员密码')).toBeNull();
+    totp.mockReturnValue(true);
+    view.rerender(<Login {...props} loading={false} />);
+    const input = screen.getByLabelText('验证器动态码');
+    expect(input.getAttribute('autocomplete')).toBe('one-time-code');
+    fireEvent.change(input, {target:{value:'000001'}});
+    fireEvent.click(screen.getByRole('button',{name:'管理员密码'}));
+    expect((screen.getByLabelText('管理员密码') as HTMLInputElement).value).toBe('');
+  });
+  it('同时可用优先通行密钥，取消后可切换且清除旧提示', async () => {
+    vi.spyOn(center, 'hasTotp').mockReturnValue(true);
+    vi.spyOn(center, 'hasPasskey').mockReturnValue(true);
+    const login = vi.fn().mockRejectedValue(new Error('已取消'));
+    render(<Login {...props} login={login} loading={false} />);
+    fireEvent.click(screen.getByRole('button',{name:'使用通行密钥登录'}));
+    expect((await screen.findByRole('alert')).textContent).toContain('已取消');
+    expect(login).toHaveBeenCalledWith(null);
+    fireEvent.click(screen.getByRole('button',{name:'动态码'}));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByLabelText('验证器动态码')).toBeTruthy();
+  });
+  it('无其他方式时仅展示密码，设置页不再显示登录来源', async () => {
+    const view=render(<Login {...props} loading={false} />);
+    expect(screen.getByLabelText('管理员密码')).toBeTruthy();
+    expect(screen.queryByRole('group',{name:'登录方式'})).toBeNull();
+    vi.spyOn(center,'totp').mockResolvedValue({enabled:true});
+    vi.spyOn(center,'passkey').mockResolvedValue({enabled:true,available:false});
+    view.rerender(<Security />);
+    expect(await screen.findByText('解除通行密钥')).toBeTruthy();
+    expect(screen.queryByText(/登录来源|一门/)).toBeNull();
   });
 });
