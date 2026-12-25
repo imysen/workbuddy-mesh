@@ -85,7 +85,7 @@ prepare_docker() {
     tar -tzf "$archive" > "$stage/members"
     while IFS= read -r member; do
         case "$member" in
-            LICENSE-Go|LICENSE-workbuddy2api-panel|THIRD_PARTY_NOTICES.md|licenses/go/*) ;;
+            LICENSE-Mesh|LICENSE-Go|LICENSE-workbuddy2api-panel|THIRD_PARTY_NOTICES.md|licenses/go/*) ;;
             *) continue ;;
         esac
         case "$member" in *..*|*[!a-zA-Z0-9_./@+-]*) fail 'invalid license path' ;; esac

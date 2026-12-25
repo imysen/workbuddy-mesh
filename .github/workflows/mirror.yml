@@ -1,0 +1,28 @@
+name: Sync from CNB
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  push:
+    branches: [main]
+permissions:
+  contents: write
+concurrency:
+  group: mirror-cnb-main
+  cancel-in-progress: false
+jobs:
+  sync:
+    if: github.repository == 'imysen/workbuddy-mesh' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/github-mirror.py
+          sparse-checkout-cone-mode: false
+      - name: Mirror source and stable tags, publish download links only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: python3 -I -B scripts/github-mirror.py

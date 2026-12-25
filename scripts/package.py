@@ -40,6 +40,7 @@ def license_files(directory, key, fallback=None):
 def notices(role, arch):
     env = linux_env(arch)
     goroot = subprocess.check_output([GO, 'env', 'GOROOT'], cwd=ROOT, text=True, env=env).strip()
+    yield ('LICENSE-Mesh', (ROOT / 'LICENSE').read_bytes(), 0o644)
     yield ('LICENSE-Go', (Path(goroot) / 'LICENSE').read_bytes(), 0o644)
     yield ('LICENSE-workbuddy2api-panel', (ROOT / 'third_party/workbuddy2api-panel/LICENSE').read_bytes(), 0o644)
     yield ('THIRD_PARTY_NOTICES.md', (ROOT / 'THIRD_PARTY_NOTICES.md').read_bytes(), 0o644)

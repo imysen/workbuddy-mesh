@@ -17,7 +17,7 @@ COMMON = (
     '.gitignore', 'go.mod', 'go.sum', 'cmd/{role}/*.go', 'internal/{role}/*.go',
     'internal/identity/*.go', 'internal/protocol/*.go', 'testdata/contracts/receipt.json',
     'center.openapi.yaml', 'worker.openapi.yaml', 'inference.openapi.yaml',
-    'docs/operations.md', 'THIRD_PARTY_NOTICES.md', 'UPSTREAMS.md',
+    'docs/operations.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'UPSTREAMS.md',
     'third_party/workbuddy2api-panel/LICENSE', 'scripts/package.py',
     'scripts/verify-release.py', 'scripts/smoke-linux.py',
 )
@@ -25,7 +25,7 @@ CENTER = (
     'internal/center/bootstrap.sh', 'internal/center/ddns.sh', 'deploy/mesh-wg-helper.*', 'deploy/compose.center.wg.yml', 'deploy/compose.center.cnb.yml', 'scripts/publish-assets.py', 'scripts/test-wg-helper.py', 'docs/mesh-operations.md', 'internal/terminal/*.go', 'deploy/Dockerfile.center', 'deploy/center.dockerignore',
     'deploy/compose.center.yml', 'scripts/dev.ps1', 'scripts/mesh-integration.py',
     'web/.gitignore', 'web/package.json', 'web/pnpm-lock.yaml', 'web/index.html',
-    'web/tsconfig.json', 'web/vite.config.ts', 'web/public/assets/favicon-32x32.png',
+    'web/tsconfig.json', 'web/vite.config.ts', 'web/public/assets/favicon-32x32.png', 'web/public/assets/licenses/*.txt', 'web/src/styles/fonts/*.woff2',
     'web/src/**/*.ts', 'web/src/**/*.tsx', 'web/src/**/*.css',
 )
 WORKER = (

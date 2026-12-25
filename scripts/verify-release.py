@@ -52,7 +52,7 @@ def verify_workers(bucket, manifest):
         expected[name]=manifest[arch]
         require(sha(bucket/name)==manifest[arch], 'bad ' + name)
         bundle=files(bucket/name)
-        fixed={'mesh-worker','mesh-worker.service','LICENSE-Go','LICENSE-workbuddy2api-panel','THIRD_PARTY_NOTICES.md'}
+        fixed={'mesh-worker','mesh-worker.service','LICENSE-Mesh','LICENSE-Go','LICENSE-workbuddy2api-panel','THIRD_PARTY_NOTICES.md'}
         if b'worker-docker.sh' in script.read_bytes():
             fixed.update({'Dockerfile.worker','worker.dockerignore','compose.worker.yml','worker-docker.sh'})
             require(all(bundle.get(n, b'').strip() and b'\r' not in bundle[n] for n in fixed if n.endswith(('.worker','.dockerignore','.sh','.yml'))), 'missing or invalid Docker assets')
@@ -94,7 +94,7 @@ def main():
         tree=files(archive)
         require(json.loads(tree['center/release.json'])==manifest, 'bad embedded manifest')
         elf(tree['center/mesh-center'],'amd64')
-        require({'center/Dockerfile','center/.dockerignore','center/compose.center.yml','center/web/index.html','center/empty/.keep','center/LICENSE-Go','center/LICENSE-workbuddy2api-panel'} <= tree.keys(), 'incomplete Docker context')
+        require({'center/Dockerfile','center/.dockerignore','center/compose.center.yml','center/web/index.html','center/empty/.keep','center/LICENSE-Mesh','center/LICENSE-Go','center/LICENSE-workbuddy2api-panel'} <= tree.keys(), 'incomplete Docker context')
         require(any(k.startswith('center/licenses/web/') for k in tree), 'missing web licenses')
         require(all((root/k).read_bytes()==v for k,v in tree.items()), 'context differs from release')
         print('PASS: NAS release, manifest, static site, Docker context and licenses',flush=True)

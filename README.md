@@ -1,17 +1,25 @@
 # WorkBuddy Mesh 国内版
 
-> 中控 v1.2.1 / Worker v1.2.0：可选[局域网独立登录](deploy/README.md#局域网独立登录)，可与一门同时启用。支持通过 Compose 首次初始化管理员密码、接入一门及独立内网推理端口。中控与 Worker 独立发版，兼容性按最低 Worker 版本和协议判断。国内模型目录按需查询、DDNS 换址恢复、自动节点接入、检查更新、总览、日志和公共 CDN 见 [运维说明](docs/mesh-operations.md)。首次上线请使用 [CNB 发布指南](docs/cnb-release.md) 与可选的 [S3 模板](docs/cnb-secret.example.yml)。下文离线打包的四文件桶目录不适用于 CNB。
+将国内版 WorkBuddy 的账号授权、请求调度和用量统计放在同一个自托管控制台中。中控运行在 NAS 或 Linux 服务器上，Worker 在各自节点上维护授权并处理请求。只需部署这两个组件。
 
+[部署指南](deploy/README.md) · [CNB 下载与版本清单](https://cnb.cool/imysen/workbuddy-mesh/-/releases) · [运维说明](docs/mesh-operations.md) · [接口兼容性](docs/compatibility.md) · [反馈问题](https://github.com/imysen/workbuddy-mesh/issues) · [MIT 许可证](LICENSE)
 
-NAS 上运行一个调度中心和独立构建的 React 管理站。边缘节点只运行 Worker。用同一条安装命令，选 `1` 安装二进制 + systemd，选 `2` 部署 Docker Compose 容器。两个发行包可以分别更新，不需要部署一门、WorkBuddy Manager 或旧面板。
+![本地演示环境中的节点与账号健康、可调度积分和模型限流](docs/overview.jpg)
 
-[部署与升级](deploy/README.md) · [日常操作与恢复](docs/operations.md) · [接口与兼容范围](docs/compatibility.md) · [验收记录](TASK_PLAN.md) · [上游跟踪](UPSTREAMS.md) · [第三方来源](THIRD_PARTY_NOTICES.md)
+*截图来自本地模拟环境。*
+
+| 组件 | 运行方式 | 职责 |
+| --- | --- | --- |
+| 中控 + Web | Linux amd64，Docker Compose | 统一登录、节点管理、账号池、模型目录、API 密钥、调度与审计 |
+| Worker | Linux amd64 / arm64 / armv7，systemd 或 Docker Compose | 国内扫码授权、凭据本地保存、请求执行、心跳与用量上报 |
+
+[CNB 主仓库](https://cnb.cool/imysen/workbuddy-mesh) 负责构建、二进制发布和容器镜像。[GitHub](https://github.com/imysen/workbuddy-mesh) 同步源码、正式标签和版本说明，接受 Issue 与 PR。中控与 Worker 分别编号，部署前请以 [latest.json](latest.json) 的兼容组合和镜像摘要为准。
 
 管理站按 WorkBuddy Manager v2.12.3 的桌面布局、主题和共用组件设计。桌面使用底部悬浮导航，竖屏或宽度不超过 960px 时使用左侧抽屉。按 Ctrl / Cmd + K 可切换页面。国内版账号仅通过扫码授权。详见[上游说明](UPSTREAMS.md)。
 
 ## 第一次使用
 
-1. 按部署手册启动中控并初始化管理员。进入「节点管理 → 添加节点」，填写节点名与 WireGuard IPv4。在节点终端执行生成的命令并选择部署方式，首次按回车默认使用二进制，升级按回车沿用已有方式。将终端显示的证书指纹贴回中控。
+1. 按部署手册启动中控并初始化管理员。进入「节点管理 → 添加节点」，填写节点名与 WireGuard IPv4。在节点终端执行生成的命令并选择部署方式，首次按回车默认使用二进制，升级按回车沿用已有方式。在中控点击「验证宿主机并绑定」，由中控通过 SSH 读取 Worker 证书指纹。
 2. 节点在线后，到「账号管理 → 添加账号」，选择归属节点，点击「获取登录二维码」，用手机扫码确认。**国内 WorkBuddy 账号只支持扫码**。重新授权必须用原节点、原账号。备注可在授权完成后的账号详情里单独填写。
 3. 等模型和积分同步完成；节点在线并不代表账号能接单。客户端从「密钥管理」签发限制模型范围的 Mesh 密钥。这个密钥用于请求 NAS 的 `/v1` 接口；管理员密码只保护控制台。
 4. 需要维护节点时，单独配置 SSH 主机指纹、已有登录账号和中控挂载的专属私钥。浏览器终端支持已获授权的 root；Worker 使用 systemd 动态用户或容器内的非特权用户运行。
@@ -46,6 +54,8 @@ pnpm --dir web build
 
 ## 构建与分发
 
+维护者通过 [CNB 发布流程](docs/cnb-release.md) 生成正式产物。以下为本地离线打包示例，示例版本不代表线上最新版。
+
 ```powershell
 go vet ./...
 go test -race ./...
@@ -58,12 +68,18 @@ python scripts/verify-release.py dist/v0.2.2
 
 | 产物（`dist/v0.2.2/`） | 去向 |
 |---|---|
-| `mesh-center-linux-amd64.tar.gz` 和 `CENTER.SHA256` | 交给 J4125；解压后用包内 Compose 离线构建并启动中控镜像。归档不是 `docker load` 镜像。 |
+| `mesh-center-linux-amd64.tar.gz` 和 `CENTER.SHA256` | 交给中控主机；解压后用包内 Compose 离线构建并启动中控镜像。归档不是 `docker load` 镜像。 |
 | `bucket/` | 仅将其中五个文件上传到 HTTPS 存储桶的同一版本目录。包括安装脚本、amd64、arm64 和 armv7 节点归档、校验和。 |
 | `release.json` | 可信本地清单，初次已包含在中控包中。只更新 Worker 时同步给 NAS。 |
 
-v0.2.2 在 Worker 发布包内加入 Docker 部署文件；两种模式共用同一个架构对应的程序和配对流程。Docker 模式要求节点已安装 Docker Engine 和 Compose v2，构建时无需拉取基础镜像。具体检查范围见[验收记录](TASK_PLAN.md)。真实 WorkBuddy 手机确认、真实模型和扣费需要在接入授权节点后核实。没有内置演示账号或生产凭据。
+v0.2.2 在 Worker 发布包内加入 Docker 部署文件；两种模式共用同一个架构对应的程序和配对流程。Docker 模式要求节点已安装 Docker Engine 和 Compose v2，构建时无需拉取基础镜像。具体检查范围见[兼容性说明](docs/compatibility.md)。真实 WorkBuddy 手机确认、真实模型和扣费需要在接入授权节点后核实。没有内置演示账号或生产凭据。
 
 ## 导出两份独立源码
 
 在完整工程根目录执行 `python -B scripts/package-sources.py`，生成 `dist/sources-v0.2.2/` 下的中控、节点源码目录和同名 ZIP、中文索引与 `SHA256SUMS`。已有目录不会覆盖；重新导出可用 `--out` 指定新目录。脚本需要本地 Go 模块缓存，默认读取当前版本 `dist/v0.2.2/release.json`，也可通过 `--manifest` 指定可信的 Worker 发布清单。源码包内的构建、测试和部署请从各自的 `README.md` 开始。
+
+## 贡献与许可
+
+请先阅读[贡献指南](CONTRIBUTING.md)。安全问题请走[私密反馈](SECURITY.md)，不要在公开 Issue 中粘贴安装命令或账号凭据。
+
+Mesh 采用 [MIT](LICENSE) 许可。感谢 [WorkBuddy Manager](https://github.com/ithtelab/workbuddy-manager) 和 [WorkBuddy2API Panel](https://github.com/jin66god/workbuddy2api-panel)。移植范围、版权及字体许可见[第三方声明](THIRD_PARTY_NOTICES.md)与[上游追踪](UPSTREAMS.md)。本项目为独立社区项目。
