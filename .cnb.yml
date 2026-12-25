@@ -42,6 +42,7 @@ main:
           script: |
             set -eu
             python3 -B scripts/test-cnb-release.py
+            python3 -B scripts/test-github-mirror.py
             go vet ./...
             go test -count=1 ./...
             pnpm --dir web install --frozen-lockfile --prefer-offline
