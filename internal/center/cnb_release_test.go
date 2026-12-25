@@ -51,9 +51,9 @@ func TestDynamicSettingsSyncAndRemoteUpgrade(t *testing.T) {
 
 	// 1. Initial GET /settings falls back to env defaults.
 	var initial struct {
-		Settings      RuntimeSettings  `json:"settings"`
-		ActiveRelease *ReleaseManifest `json:"activeRelease"`
-		Releases      []releaseSummary `json:"releases"`
+		Settings       RuntimeSettings      `json:"settings"`
+		ActiveRelease  *ReleaseManifest     `json:"activeRelease"`
+		WorkerVersions []workerVersionGroup `json:"workerVersions"`
 	}
 	b.call("GET", "/settings", "", 200, &initial)
 	if initial.Settings.Version != 0 || initial.Settings.InternalURL != cfg.InternalURL || initial.ActiveRelease != nil {
@@ -116,7 +116,7 @@ func TestDynamicSettingsSyncAndRemoteUpgrade(t *testing.T) {
 	var n node
 	b.call("POST", "/nodes", `{"nodeId":"cnb-node","name":"CNB测试节点","wireGuardIp":"10.77.62.9"}`, 201, &n)
 
-	// 4. Sync release manifest (preview first, then apply v0.3.0, then v0.3.1, then rollback to v0.3.0).
+	// 4. Sync release manifest (preview first, then apply v0.3.0, then v0.3.1).
 	var syncRes struct {
 		Manifest ReleaseManifest `json:"manifest"`
 		Applied  bool            `json:"applied"`
@@ -149,17 +149,18 @@ func TestDynamicSettingsSyncAndRemoteUpgrade(t *testing.T) {
 		t.Fatalf("invalid upgradeCommand: %s", setup.UpgradeCommand)
 	}
 
-	// Sync v0.3.1 then switch back to v0.3.0 via /releases/activate.
+	// Sync replaces the target, and stale clients cannot select the prior version.
 	servedVersion = "v0.3.1"
 	b.call("POST", "/releases/sync", `{"manifestUrl":"`+manifestSrv.URL+`/latest.json"}`, 200, &syncRes)
 	if syncRes.Manifest.Version != "v0.3.1" {
 		t.Fatalf("expected v0.3.1, got %s", syncRes.Manifest.Version)
 	}
-	var activated ReleaseManifest
-	b.call("POST", "/releases/activate", `{"version":"v0.3.0"}`, 200, &activated)
-	if activated.Version != "v0.3.0" {
-		t.Fatalf("expected rollback to v0.3.0, got %s", activated.Version)
+	b.call("POST", "/releases/activate", `{"version":"v0.3.0"}`, 404, nil)
+	if rel, _ := s.resolveRelease("v0.3.0"); rel != nil {
+		t.Fatal("stale target was accepted")
 	}
+	servedVersion = "v0.3.0"
+	b.call("POST", "/releases/sync", `{"manifestUrl":"`+manifestSrv.URL+`/latest.json"}`, 409, nil)
 
 	// 5. Configure SSH and verify remote upgrade drains, executes verified command, and restores enabled state.
 	if err := os.WriteFile(filepath.Join(cfg.SSHDir, "cnb-node"), []byte("dummy-key"), 0600); err != nil {
@@ -187,7 +188,7 @@ func TestDynamicSettingsSyncAndRemoteUpgrade(t *testing.T) {
 		Output          string `json:"output"`
 	}
 	b.call("POST", "/nodes/cnb-node/upgrade", `{"password":"`+pass+`","mode":"docker"}`, 200, &upRes)
-	if !upRes.OK || upRes.Version != "v0.3.0" || !upRes.RestoredEnabled || !wasDisabledDuringExec {
+	if !upRes.OK || upRes.Version != "v0.3.1" || !upRes.RestoredEnabled || !wasDisabledDuringExec {
 		t.Fatalf("unexpected upgrade result: %+v drained=%v", upRes, wasDisabledDuringExec)
 	}
 	if !strings.Contains(seenCmd, "sha256sum -c") || !strings.Contains(seenCmd, "--upgrade") || !strings.Contains(seenCmd, "--mode 'docker'") || !strings.Contains(seenCmd, "sudo -n sh") {
@@ -198,18 +199,24 @@ func TestDynamicSettingsSyncAndRemoteUpgrade(t *testing.T) {
 		t.Fatal("node should be re-enabled after successful upgrade")
 	}
 
-	// Center-only releases share a Worker, but must remain separately selectable.
+	// Center-only updates replace the manifest even if the Worker is unchanged.
 	custom = &ReleaseManifest{SchemaVersion: 2, Version: "v1.0.0", WorkerVersion: "v1.0.0", WorkerProtocol: 1, SupportedProtocols: []int{1}, MinimumWorkerVersion: minimumWorkerVersion, WorkerRelease: "c1.0.0-w1.0.0", ScriptURL: "https://cdn.example/install.sh", ScriptSHA256: shaA, Docker: &DockerRelease{WorkerImage: wantImage}}
 	for _, c := range []string{"v1.0.0", "v1.0.1"} {
 		custom.CenterVersion = c
 		custom.Release = pairID(c, custom.Version)
 		b.call("POST", "/releases/sync", `{"manifestUrl":"`+manifestSrv.URL+`/latest.json"}`, 200, nil)
 	}
-	history, err := s.listReleases()
-	if err != nil || len(history) != 4 {
-		t.Fatalf("lost release pair: %+v %v", history, err)
+	var count int
+	if err := db.QueryRow(`SELECT count(*) FROM releases`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("expected one release, got %d: %v", count, err)
 	}
-	b.call("POST", "/releases/activate", `{"version":"c1.0.0-w1.0.0"}`, 200, &activated)
+	res := b.call("GET", "/settings", "", 200, &initial)
+	if strings.Contains(res.Body.String(), `"releases":`) || initial.ActiveRelease == nil || initial.ActiveRelease.Release != custom.Release || len(initial.WorkerVersions) != 0 {
+		t.Fatal("unexpected release or unbound Worker in settings")
+	}
+	custom.ScriptSHA256 = shaB
+	b.call("POST", "/releases/sync", `{"manifestUrl":"`+manifestSrv.URL+`/latest.json"}`, 409, nil)
+	custom.ScriptSHA256 = shaA
 	custom.WorkerProtocol = 2
 	custom.SupportedProtocols = []int{2}
 	b.call("POST", "/releases/sync", `{"manifestUrl":"`+manifestSrv.URL+`/latest.json"}`, 409, nil)
@@ -224,7 +231,7 @@ func TestDynamicSettingsSyncAndRemoteUpgrade(t *testing.T) {
 			Skipped bool
 			Version string
 		}
-		b.call("POST", "/nodes/cnb-node/upgrade", `{"password":"`+pass+`","version":"c1.0.0-w1.0.0"}`, 200, &result)
+		b.call("POST", "/nodes/cnb-node/upgrade", `{"password":"`+pass+`","version":"c1.0.1-w1.0.0"}`, 200, &result)
 		if !result.Skipped || result.Version != v || seenCmd != "" {
 			t.Fatalf("unexpected downgrade/reinstall: %+v", result)
 		}
@@ -240,5 +247,37 @@ func TestDynamicSettingsSyncAndRemoteUpgrade(t *testing.T) {
 	cur, _ = s.getNode("cnb-node")
 	if cur.Enabled {
 		t.Fatal("node must remain disabled after failed upgrade")
+	}
+}
+
+func TestReleaseMigrationAndReportedVersions(t *testing.T) {
+	dir := t.TempDir()
+	db, err := openDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`INSERT INTO releases VALUES ('v1.0.0',0,'','{}',1),('v1.2.0',1,'','{"version":"v1.2.0"}',2),('v1.3.0',0,'','{}',3);
+    INSERT INTO nodes(id,name,ip,pin,version) VALUES ('a','a','10.0.0.1','p1','v1.0.0'),('b','b','10.0.0.2','p2','v1.2.0'),('c','c','10.0.0.3','p3','v1.2.0'),('d','d','10.0.0.4',NULL,'');`)
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err = openDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := &server{db: db}
+	var count int
+	if err = db.QueryRow(`SELECT count(*) FROM releases`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("release migration: %d, %v", count, err)
+	}
+	m, err := s.loadStoredRelease()
+	if err != nil || m == nil || m.Version != "v1.2.0" {
+		t.Fatal("active target changed during migration")
+	}
+	groups, err := s.workerVersions(m)
+	if err != nil || len(groups) != 2 || groups[0].State != "available" || groups[1].State != "current" || groups[1].Count != 2 {
+		t.Fatalf("reported versions: %+v %v", groups, err)
 	}
 }

@@ -249,3 +249,7 @@
     min-width: 100%;
   }
 }
+
+.release-versions.acc { min-width: 0; }
+.release-versions td { overflow-wrap: anywhere; }
+.release-versions .who .hint { margin-left: 8px; }

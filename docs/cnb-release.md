@@ -67,7 +67,7 @@ CNB 在一个公开代码仓内保留源码、Release、版本清单和 Docker �
 1. 完成公开仓 main 首次推送。检查 Go vet/test、流水线自测、pnpm 冻结安装、前端测试和构建。普通提交不发布。
 2. 推荐在最新 main 提交上手动触发 `web_trigger`，默认自动选版本。也可以推送组合标签，例如 `c0.3.0-rc.4-w0.3.0-rc.4`。两种方式均要求最新 main；不再使用单一 `v*` 标签。RC 会更新清单，不会自动激活到 NAS。
 3. 先发布镜像和附件、上传可选桶文件，再匿名下载比对，最后提交 `latest.json` 和 `install.sh` 到 main。失败时旧清单不前移，已上传部分可能保留，排障后使用新版本。发布成功后本地下一次推送前先同步远端 main。
-4. 在 NAS 拉取带摘要的中控镜像，检查 `latest.json` 与三个架构的下载、镜像匿名拉取和 CDN 跨域加载，再同步并激活，优先在一台测试节点验证安装和升级。
+4. 在 NAS 拉取带摘要的中控镜像，检查 `latest.json` 与三个架构的下载、镜像匿名拉取和 CDN 跨域加载，再点击「检查更新」同步清单，优先在一台测试节点验证安装和升级。
 
 平台参考：[密钥文件引用](https://docs.cnb.cool/zh/build/file-reference.md)、[构建变量](https://docs.cnb.cool/zh/build/build-in-env.md)、[制品权限](https://docs.cnb.cool/zh/artifact/intro.md)、[Release API](https://api.cnb.cool/swagger.json)。
 
@@ -81,12 +81,12 @@ CNB 在一个公开代码仓内保留源码、Release、版本清单和 Docker �
      - 纯 CNB：`https://cnb.cool/<组织>/workbuddy-mesh/-/git/raw/main/latest.json`
      - 新版本由 `MESH_RELEASE_REPO` 或 CNB 构建时的目标仓推导，桶不提供版本清单。
    - `registryPrefix`（可选）：镜像仓库前缀覆盖（如切换 `docker.cnb.cool/...` 或阿里云 ACR 时直接改此处，仍严格保留 `@sha256` 不可变摘要）
-2. **拉取并激活最新版本**：`POST /api/v1/releases/sync`
-   - 传 `{"preview": true}` 先预览摘要，传 `{}` 拉取并设为当前生效版本；历史版本保存在中控 SQLite，可通过 `POST /api/v1/releases/activate` 传组合标签切回兼容的历史版本。
+2. **检查更新并同步最新兼容清单**：`POST /api/v1/releases/sync`
+   - 「系统更新 → 检查更新」拉取最新清单并在校验通过后替换本地清单。只保存一份；从旧版迁移时保留原生效清单。检查失败或版本不兼容时保留原清单。仅预览可传 `{"preview": true}`。历史版本留在 CNB Release，需回退时手动部署对应版本。
 3. **中控后台远程一键更新节点**：`POST /api/v1/nodes/{id}/upgrade`
    - 复验管理员密码 → 同版或高于推荐版的兼容节点跳过（明确重装或回退传 `force: true`）→ 自动排空节点（等在途请求结束）→ 经已有 WireGuard SSH 私钥 + 主机指纹校验通道执行带 SHA-256 校验的无损升级 → 成功后自动恢复节点启用（失败保持停用且脚本自动回滚）。
 4. **节点本地快捷更新命令**：
-   - 使用新版中控命令安装后写入 `/usr/local/bin/mesh-worker-ctl` 与受信中控证书及地址，升级走内网双向 TLS，只读取中控激活版本：
+   - 使用新版中控命令安装后写入 `/usr/local/bin/mesh-worker-ctl` 与受信中控证书及地址，升级走内网双向 TLS，只读取中控同步的推荐版本：
      ```sh
      sudo mesh-worker-ctl status
      sudo mesh-worker-ctl logs 100

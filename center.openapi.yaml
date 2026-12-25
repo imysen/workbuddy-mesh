@@ -811,7 +811,7 @@ paths:
       x-status: implemented
       security: [{workerIdentity: []}]
       responses:
-        '200': {description: 中控激活且不超过自身版本的 Worker 安装清单}
+        '200': {description: 中控已同步且符合最低版本和协议要求的 Worker 安装清单}
         '409': {description: 无合适版本}
   /internal/v1/heartbeats:
     post:

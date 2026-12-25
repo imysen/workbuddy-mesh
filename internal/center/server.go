@@ -63,7 +63,6 @@ func (s *server) console(lan bool) http.Handler {
 	api.HandleFunc("PUT /api/v1/settings", s.putSettings)
 	api.HandleFunc("PUT /api/v1/settings/cdn", s.putAssetSettings)
 	api.HandleFunc("POST /api/v1/releases/sync", s.syncRelease)
-	api.HandleFunc("POST /api/v1/releases/activate", s.activateRelease)
 	api.HandleFunc("GET /api/v1/audit", s.history)
 	s.management(api)
 	mux := http.NewServeMux()

@@ -171,7 +171,7 @@ func (s *server) checkNode(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "changed", "节点登记已变化，请刷新后重试。")
 		return
 	}
-	active, err := s.loadStoredRelease("")
+	active, err := s.loadStoredRelease()
 	if err != nil {
 		dbError(w, err)
 		return

@@ -5,7 +5,7 @@ import {RequestPanel} from './RequestPanel';
 import {AssetPanel} from './AssetPanel';
 import {Group} from './SettingsGroup';
 import {Mapping} from './Mapping';
-import {ApiError, center} from '@/api/center';
+import {ApiError, center, type UpdateState} from '@/api/center';
 import type {Advanced, Policy as Settings} from '@/api/contracts';
 import {Notice, pushToast, useAction, useResource} from '@/components/shared';
 import './policy.css';
@@ -357,7 +357,7 @@ export default function Policy() {
             {t}
           </button>
         ))}
-        <small>版本 {current?.version}</small>
+        {tab === 0 && <small>策略版本 {current?.version}</small>}
       </div>
       <Notice {...load} loading={load.loading && !current} />
       <Notice error={a.error} />
@@ -409,76 +409,61 @@ export default function Policy() {
   );
 }
 
+const updateLabels = {
+  current: ['ok', '已是最新'], available: ['accent', '有可用更新'],
+  ahead: ['mute', '高于发布版'], incompatible: ['warn', '不兼容'], unknown: ['mute', '无法比较'],
+} as const;
+
 function Releases({s}: {s: ReturnType<typeof useReleases>}) {
-  const [preview, setPreview] = useState<Awaited<ReturnType<typeof center.sync>>['manifest']>();
   const a = useAction();
+  const data = s.data;
+  const latest = data?.activeRelease;
+  const workers = data?.workerVersions ?? [];
+  const rows: {name: string; current?: string; target?: string; state?: UpdateState | ''; detail?: string}[] = [
+    {name: '中控', current: data?.centerVersion, target: latest?.centerVersion ?? latest?.version, state: data?.centerUpdateState},
+    ...(workers.length ? workers.map((w) => ({
+      name: 'Worker', current: w.version || '未上报', target: latest?.version, state: w.state,
+      detail: `${w.count} 台 · 协议 ${w.protocol}`,
+    })) : [{name: 'Worker', current: '暂无已绑定节点', target: latest?.version, state: undefined}]),
+  ];
   return (
     <div className="box">
       <header>
-        <h3>版本管理 · 当前中控 {s.data?.centerVersion}</h3>
+        <h3>系统版本</h3>
         <span className="grow" />
-        <button
-          disabled={a.busy || !s.data?.settings.manifestUrl}
-          onClick={() =>
-            a.run(async () => {
-              setPreview((await center.sync(true)).manifest);
-            })
-          }
-        >
-          检查更新
-        </button>
-        <button
-          disabled={a.busy || !s.data?.settings.manifestUrl}
-          onClick={() =>
-            a.run(async () => {
-              setPreview((await center.sync()).manifest);
-              await s.refresh();
-              pushToast('已同步并激活', 'ok');
-            })
-          }
-        >
-          同步并激活 CNB 版本
+        <button disabled={a.busy || !data?.settings.manifestUrl} onClick={() => a.run(async () => {
+          await center.sync();
+          await s.refresh();
+          pushToast('已同步最新版本清单', 'ok');
+        })}>
+          <RefreshCw size={14} aria-hidden="true" /> {a.busy ? '正在检查…' : '检查更新'}
         </button>
       </header>
-      <Notice error={a.error || s.error} />
-      <div className="fbar">{s.data?.settings.manifestUrl || '请配置中控发布仓 MESH_RELEASE_REPO'}</div>
-      <p className="hint">
-        推荐 Worker {s.data?.activeRelease?.version || '未激活'} · 最低支持{' '}
-        {s.data?.minimumWorkerVersion || '—'} · 通信协议 {s.data?.supportedProtocols?.join('、') || '—'}
-      </p>
-      {preview && (
-        <div className="fbar">
-          最新发布：中控 {preview.centerVersion || preview.version} · Worker {preview.version} · 协议{' '}
-          {preview.workerProtocol ?? 1}
+      <Notice error={a.error || s.error} loading={s.loading && !data} />
+      {data && <>
+        <div className="tbl-wrap">
+          <table className="acc release-versions" aria-label="系统版本">
+            <thead><tr><th>组件</th><th>当前版本</th><th>最新版本</th><th>状态</th></tr></thead>
+            <tbody>{rows.map((row) => {
+              const detail = row.detail;
+              const [tone, label] = !latest ? ['mute', '待检查'] : row.state
+                ? updateLabels[row.state] : ['mute', '—'];
+              return (
+                <tr key={`${row.name}-${row.current}-${detail}`}>
+                  <td className="who"><strong>{row.name}</strong>{detail && <small className="hint">{detail}</small>}</td>
+                  <td data-l="当前版本">{row.current}</td>
+                  <td data-l="最新版本">{row.target || '—'}</td>
+                  <td data-l="状态"><span className={`tag ${tone}`}>{label}</span></td>
+                </tr>
+              );
+            })}</tbody>
+          </table>
         </div>
-      )}
-      <p className="hint">切换组合仅设置推荐 Worker，不会自动更新中控或重启节点。</p>
-      {s.data?.releases.map((r) => (
-        <div className="fbar" key={r.version}>
-          <strong title={r.version}>
-            中控 {r.centerVersion} · Worker {r.workerVersion}
-          </strong>
-          <span className="hint">
-            协议 {r.workerProtocol} {r.publishedAt && new Date(r.publishedAt).toLocaleString()}
-          </span>
-          {!r.compatible && <span className="tag warn">与当前中控不兼容</span>}
-          {r.active ? (
-            <span className="tag ok">当前激活</span>
-          ) : (
-            <button
-              disabled={a.busy || !r.compatible}
-              onClick={() =>
-                a.run(async () => {
-                  await center.activate(r.version);
-                  await s.refresh();
-                })
-              }
-            >
-              切换到此版本
-            </button>
-          )}
+        <div className="fbar hint">
+          <span>最低支持 Worker {data.minimumWorkerVersion || '—'} · 通信协议 {data.supportedProtocols?.join('、') || '—'}</span>
+          <span>{data.settings.manifestUrl ? '检查更新只同步版本清单。Worker 版本取自节点最近一次上报。' : '请先配置中控发布仓 MESH_RELEASE_REPO。'}</span>
         </div>
-      ))}
+      </>}
     </div>
   );
 }

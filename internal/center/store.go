@@ -66,6 +66,10 @@ CREATE TABLE IF NOT EXISTS releases (
  published_at TEXT NOT NULL DEFAULT '',
  manifest_json TEXT NOT NULL,
  synced_at INTEGER NOT NULL
+);
+-- Preserve the previously selected manifest when migrating from release history.
+DELETE FROM releases WHERE active<>1 OR rowid NOT IN (
+ SELECT rowid FROM releases WHERE active=1 ORDER BY synced_at DESC, rowid DESC LIMIT 1
 );`
 
 func openDB(dir string) (*sql.DB, error) {
@@ -215,7 +219,7 @@ func (s *server) getNode(id string) (node, error) {
 	return s.scan(s.db.QueryRow(nodeByIDSQL, id))
 }
 func (s *server) nodes(w http.ResponseWriter, r *http.Request) {
-	active, err := s.loadStoredRelease("")
+	active, err := s.loadStoredRelease()
 	if err != nil {
 		dbError(w, err)
 		return

@@ -41,17 +41,20 @@ func (s *server) resolveRelease(versionOverride string) (*resolvedRelease, strin
 		centerCert = string(cert)
 	}
 
-	// 1. 优先使用中控数据库中已同步并确认的发布清单（支持 CNB / 自有桶 / 版本回退）
-	stored, err := s.loadStoredRelease(versionOverride)
+	// 1. 优先使用中控已同步的唯一清单。显式版本只用于防止检查后目标发生变化。
+	stored, err := s.loadStoredRelease()
 	if err != nil {
 		return nil, "读取中控发布清单失败，请检查数据库。"
+	}
+	if versionOverride != "" && (stored == nil || stored.key() != versionOverride) {
+		return nil, "目标版本已变化，请重新检查更新。"
 	}
 	if stored != nil {
 		if err := validateReleaseManifest(stored, s.allowLocalSync); err != nil {
 			return nil, "已存清单无效，请重新同步"
 		}
 		if stored.compatible() != nil {
-			return nil, "激活的 Worker 与当前中控不兼容，请重新选择版本"
+			return nil, "推荐 Worker 与当前中控不兼容，请检查更新"
 		}
 		scriptURL := stored.ScriptURL
 		baseURL := st.ReleaseURL
@@ -80,10 +83,7 @@ func (s *server) resolveRelease(versionOverride string) (*resolvedRelease, strin
 		}, ""
 	}
 	if st.ManifestURL != "" {
-		return nil, "请先在调度配置同步并激活 CNB 版本。"
-	}
-	if versionOverride != "" {
-		return nil, "未找到已同步的目标版本 " + versionOverride + "。"
+		return nil, "请先前往「调度配置 → 系统更新」检查更新。"
 	}
 
 	// 2. 向后兼容旧版：环境变量 MESH_RELEASE_URL + 本地文件 MESH_RELEASE_MANIFEST

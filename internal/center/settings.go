@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"golang.org/x/mod/semver"
 )
 
 var (
@@ -73,19 +75,6 @@ type ReleaseManifest struct {
 	ScriptSHA256         string         `json:"scriptSha256"`
 	Docker               *DockerRelease `json:"docker,omitempty"`
 	Binary               *BinaryRelease `json:"binary,omitempty"`
-}
-
-type releaseSummary struct {
-	CenterVersion  string    `json:"centerVersion"`
-	WorkerVersion  string    `json:"workerVersion"`
-	WorkerProtocol int       `json:"workerProtocol"`
-	Compatible     bool      `json:"compatible"`
-	Version        string    `json:"version"`
-	PublishedAt    string    `json:"publishedAt,omitempty"`
-	Active         bool      `json:"active"`
-	SyncedAt       time.Time `json:"syncedAt"`
-	HasDocker      bool      `json:"hasDocker"`
-	HasBinary      bool      `json:"hasBinary"`
 }
 
 func (s *server) loadRuntimeSettings() {
@@ -299,14 +288,9 @@ func rewriteImageRegistry(imageRef, prefix string) string {
 	return rewritten
 }
 
-func (s *server) loadStoredRelease(version string) (*ReleaseManifest, error) {
+func (s *server) loadStoredRelease() (*ReleaseManifest, error) {
 	var raw string
-	var err error
-	if version != "" {
-		err = s.db.QueryRow(`SELECT manifest_json FROM releases WHERE version=?`, version).Scan(&raw)
-	} else {
-		err = s.db.QueryRow(`SELECT manifest_json FROM releases WHERE active=1 ORDER BY synced_at DESC LIMIT 1`).Scan(&raw)
-	}
+	err := s.db.QueryRow(`SELECT manifest_json FROM releases WHERE active=1`).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -320,45 +304,51 @@ func (s *server) loadStoredRelease(version string) (*ReleaseManifest, error) {
 	return &m, nil
 }
 
-func (s *server) listReleases() ([]releaseSummary, error) {
-	rows, err := s.db.Query(`SELECT version,published_at,active,manifest_json,synced_at FROM releases ORDER BY synced_at DESC, version DESC LIMIT 50`)
+type workerVersionGroup struct {
+	Version  string `json:"version"`
+	Protocol int    `json:"protocol"`
+	Count    int    `json:"count"`
+	State    string `json:"state"`
+}
+
+// Use last reported versions, not the recommended version or unbound registrations.
+func (s *server) workerVersions(active *ReleaseManifest) ([]workerVersionGroup, error) {
+	rows, err := s.db.Query(`SELECT version,protocol,count(*) FROM nodes WHERE pin<>'' GROUP BY version,protocol ORDER BY version,protocol`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []releaseSummary{}
+	groups := []workerVersionGroup{}
 	for rows.Next() {
-		var item releaseSummary
-		var raw string
-		var ts int64
-		if err := rows.Scan(&item.Version, &item.PublishedAt, &item.Active, &raw, &ts); err != nil {
+		var n node
+		var count int
+		if err := rows.Scan(&n.Version, &n.Protocol, &count); err != nil {
 			return nil, err
 		}
-		item.SyncedAt = time.Unix(ts, 0).UTC()
-		var m ReleaseManifest
-		if json.Unmarshal([]byte(raw), &m) == nil {
-			item.CenterVersion = m.CenterVersion
-			if m.SchemaVersion < 2 {
-				item.CenterVersion = m.Version
-			}
-			item.WorkerVersion = m.Version
-			item.WorkerProtocol = m.protocol()
-			item.Compatible = m.compatible() == nil
-			item.HasDocker = m.Docker != nil && m.Docker.WorkerImage != ""
-			item.HasBinary = m.Binary != nil && m.Binary.AMD64SHA256 != "" && m.Binary.ARM64SHA256 != ""
+		if n.Version != "" {
+			n.VersionIssue = workerIssue(n.Version, n.Protocol)
 		}
-		out = append(out, item)
+		n.compareWorker(active)
+		groups = append(groups, workerVersionGroup{Version: n.Version, Protocol: n.Protocol, Count: count, State: n.UpdateState})
 	}
-	return out, rows.Err()
+	return groups, rows.Err()
 }
 
 func (s *server) getSettings(w http.ResponseWriter, r *http.Request) {
-	active, err := s.loadStoredRelease("")
+	active, err := s.loadStoredRelease()
 	if err != nil {
 		report(w, err)
 		return
 	}
-	history, err := s.listReleases()
+	centerState := "unknown"
+	if active != nil {
+		latest := active.CenterVersion
+		if active.SchemaVersion < 2 {
+			latest = active.Version
+		}
+		centerState = versionState(Version, latest)
+	}
+	workers, err := s.workerVersions(active)
 	if err != nil {
 		report(w, err)
 		return
@@ -368,7 +358,7 @@ func (s *server) getSettings(w http.ResponseWriter, r *http.Request) {
 		"assets":               s.assetSettings(),
 		"minimumWorkerVersion": minimumWorkerVersion, "supportedProtocols": supportedProtocols,
 		"activeRelease": active, "centerVersion": Version, "autoEnroll": s.cfg.WGSocket != "",
-		"releases": history,
+		"centerUpdateState": centerState, "workerVersions": workers,
 	})
 }
 
@@ -573,60 +563,30 @@ func (s *server) syncRelease(w http.ResponseWriter, r *http.Request) {
 	raw := jsonText(manifest)
 	now := time.Now().Unix()
 	if s.manage(w, r, "release.sync", "", func(tx *sql.Tx) error {
-		if manifest.SchemaVersion == 2 {
-			var previous string
-			err := tx.QueryRow(`SELECT manifest_json FROM releases WHERE version=?`, manifest.key()).Scan(&previous)
-			if err == nil && previous != raw {
-				return conflict("已存在同名组合且清单不同，请使用新的发布版本")
-			}
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-		}
-		if _, err := tx.Exec(`UPDATE releases SET active=0`); err != nil {
+		var previous string
+		err := tx.QueryRow(`SELECT manifest_json FROM releases WHERE active=1`).Scan(&previous)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		_, err := tx.Exec(`INSERT INTO releases(version,active,published_at,manifest_json,synced_at) VALUES(?,1,?,?,?) ON CONFLICT(version) DO UPDATE SET active=1,published_at=excluded.published_at,manifest_json=excluded.manifest_json,synced_at=excluded.synced_at`,
+		if err == nil {
+			var old ReleaseManifest
+			if json.Unmarshal([]byte(previous), &old) == nil {
+				if old.key() == manifest.key() && previous != raw && manifest.SchemaVersion == 2 {
+					return conflict("已存在同名组合且清单不同，请使用新的发布版本")
+				}
+				// A slow or cached response must not replace a newer successful check.
+				if semver.Compare(manifest.Version, old.Version) < 0 || (old.SchemaVersion == 2 && semver.Compare(manifest.CenterVersion, old.CenterVersion) < 0) {
+					return conflict("远端清单版本较旧，已保留当前清单")
+				}
+			}
+		}
+		if _, err := tx.Exec(`DELETE FROM releases`); err != nil {
+			return err
+		}
+		_, err = tx.Exec(`INSERT INTO releases(version,active,published_at,manifest_json,synced_at) VALUES(?,1,?,?,?)`,
 			manifest.key(), manifest.PublishedAt, raw, now)
 		return err
 	}) {
 		respond(w, 200, map[string]any{"manifest": manifest, "applied": true})
-	}
-}
-
-func (s *server) activateRelease(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Version string `json:"version"`
-	}
-	if !decode(w, r, &req) {
-		return
-	}
-	req.Version = strings.TrimSpace(req.Version)
-	if !releaseID.MatchString(req.Version) {
-		report(w, invalid("版本号格式无效"))
-		return
-	}
-	var selected ReleaseManifest
-	var raw string
-	if s.manage(w, r, "release.activate", "", func(tx *sql.Tx) error {
-		if err := tx.QueryRow(`SELECT manifest_json FROM releases WHERE version=?`, req.Version).Scan(&raw); err != nil {
-			return err
-		}
-		if err := json.Unmarshal([]byte(raw), &selected); err != nil || selected.key() != req.Version {
-			return invalid("历史版本清单无效")
-		}
-		if err := validateReleaseManifest(&selected, s.allowLocalSync); err != nil {
-			return err
-		}
-		if err := selected.compatible(); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`UPDATE releases SET active=0`); err != nil {
-			return err
-		}
-		_, err := tx.Exec(`UPDATE releases SET active=1 WHERE version=?`, req.Version)
-		return err
-	}) {
-		respond(w, 200, selected)
 	}
 }

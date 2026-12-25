@@ -574,7 +574,7 @@ function Manage({node: n, close, refresh, remove}: NodeDialogProps & {remove: ()
           ['当前 Worker', n.version || '尚未上报'],
           ['系统内核', n.machine?.kernel || '未上报'],
           ['通信协议', n.protocol && n.version ? `P${n.protocol}` : '未上报'],
-          ['推荐 Worker', n.targetVersion || '未激活兼容版本'],
+          ['推荐 Worker', n.targetVersion || '暂无兼容版本'],
           ...(n.clockOffsetMs != null ? [['与中控观测偏差', n.clockOffsetMs + ' ms · 请检查校时及网络延迟'] as [string,string]] : []),
           ['Worker 指纹', n.certificateSha256 || '未确认'],
         ]}
@@ -605,7 +605,7 @@ function Manage({node: n, close, refresh, remove}: NodeDialogProps & {remove: ()
           />
           {guarded && <label className="check-item"><input type="checkbox" checked={force} onChange={e => setForce(e.target.checked)} />
             {n.updateState === 'ahead' ? '确认回退至推荐版' : '确认重新安装'}</label>}
-          <button disabled={a.busy || (guarded && !force)}>{guarded ? '安装推荐版本' : '升级至激活版本'}</button>
+          <button disabled={a.busy || (guarded && !force)}>{guarded ? '安装推荐版本' : '升级至推荐版本'}</button>
         </form>
       )}
       {mode === 'retire' ? (

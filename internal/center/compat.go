@@ -84,18 +84,22 @@ func (n *node) compareWorker(m *ReleaseManifest) {
 	}
 	n.TargetRelease = m.key()
 	n.TargetVersion = m.Version
-	switch {
-	case n.VersionIssue != "":
+	n.UpdateState = versionState(n.Version, m.Version)
+	if n.VersionIssue != "" || (n.UpdateState == "current" && n.Protocol != m.protocol()) {
 		n.UpdateState = "incompatible"
-	case n.Version == "" || !semver.IsValid(n.Version):
-		n.UpdateState = "unknown"
-	case semver.Compare(n.Version, m.Version) > 0:
-		n.UpdateState = "ahead"
-	case semver.Compare(n.Version, m.Version) < 0:
-		n.UpdateState = "available"
-	case n.Protocol != m.protocol():
-		n.UpdateState = "incompatible"
+	}
+}
+
+func versionState(current, latest string) string {
+	if !semver.IsValid(current) || !semver.IsValid(latest) {
+		return "unknown"
+	}
+	switch semver.Compare(current, latest) {
+	case 1:
+		return "ahead"
+	case -1:
+		return "available"
 	default:
-		n.UpdateState = "current"
+		return "current"
 	}
 }

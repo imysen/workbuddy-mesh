@@ -460,7 +460,19 @@ const server = http.createServer(async (req, res) => {
       assets={mode,baseUrl,effectiveUrl:baseUrl,version:assets.version+1};
       return send(res,200,assets);
     }
-    if (path === '/api/v1/settings') return send(res,200,{centerVersion:'dev',autoEnroll:true,assets,settings:{manifestUrl:''},releases:[]});
+    const manifest = {centerVersion:'v1.2.0',version:'v1.0.0'};
+    if (path === '/api/v1/releases/sync' && method === 'POST') return send(res,200,{manifest,applied:true});
+    if (path === '/api/v1/settings') {
+      const workerVersions = [];
+      for (const n of nodes.filter(n=>n.certificateSha256)) {
+        const group = workerVersions.find(w=>w.version===n.version && w.protocol===n.protocol);
+        if (group) group.count++;
+        else workerVersions.push({version:n.version,protocol:n.protocol,count:1,state:n.updateState});
+      }
+      return send(res,200,{centerVersion:manifest.centerVersion,centerUpdateState:'current',workerVersions,
+        minimumWorkerVersion:'v0.2.2',supportedProtocols:[1],activeRelease:manifest,autoEnroll:true,assets,
+        settings:{manifestUrl:'https://example.invalid/latest.json'}});
+    }
     if (path === '/api/v1/trend') {
       const weekly = url.searchParams.get('range') === '7d';
       const length = weekly ? 28 : 24;

@@ -208,9 +208,33 @@ it('前端资源配置变更保留草稿并阻止覆盖新版本', async () => {
   expect(refresh).toHaveBeenCalledOnce();
   expect(screen.queryByLabelText('中控密码或动态码')).toBeNull();
 });
+it('系统更新只同步清单，按已绑定节点实际版本分组，不把推荐版当作运行版本', async () => {
+  vi.spyOn(center, 'requestPolicy').mockResolvedValue(defaultRules);
+  vi.spyOn(center, 'policy').mockResolvedValue({version: 1, strategy:'earliest_expiry', stickySeconds:60, snapshotTtlSeconds:60, quotaTtlSeconds:600});
+  const settings = {centerVersion:'v1.2.0', autoEnroll:true, settings:{manifestUrl:'https://example.invalid/latest.json'}};
+  const manifest = {centerVersion:'v1.2.1', version:'v1.2.0'};
+  vi.spyOn(center, 'releases').mockResolvedValueOnce(settings).mockResolvedValue({...settings,
+    activeRelease:manifest, centerUpdateState:'available', workerVersions:[
+      {version:'v1.0.0',protocol:1,count:2,state:'available'},
+      {version:'v1.2.0',protocol:1,count:1,state:'current'},
+    ]});
+  const sync=vi.spyOn(center,'sync').mockResolvedValue({manifest});
+  const upgrade=vi.spyOn(center,'upgrade');
+  render(<PolicyPage />);
+  await click('系统更新');
+  expect(await screen.findByText('暂无已绑定节点')).toBeTruthy();
+  await click('检查更新');
+  expect(sync).toHaveBeenCalledOnce();
+  expect(upgrade).not.toHaveBeenCalled();
+  expect(await screen.findByText('v1.2.1')).toBeTruthy();
+  expect(screen.getByText('2 台 · 协议 1')).toBeTruthy();
+  expect(screen.getAllByText('有可用更新')).toHaveLength(2);
+  expect(screen.getByText('已是最新')).toBeTruthy();
+  expect(screen.queryByText('切换到此版本')).toBeNull();
+});
 it('并发更新不覆盖本地草稿，明确点击后读取新版本', async () => {
   vi.spyOn(center, 'requestPolicy').mockResolvedValue(defaultRules);
-  vi.spyOn(center,'releases').mockResolvedValue({centerVersion:'dev',autoEnroll:false,settings:{manifestUrl:''},releases:[]});
+  vi.spyOn(center,'releases').mockResolvedValue({centerVersion:'dev',autoEnroll:false,settings:{manifestUrl:''}});
   const original: Policy = {
     version: 1,
     strategy: 'earliest_expiry',
@@ -230,12 +254,12 @@ it('并发更新不覆盖本地草稿，明确点击后读取新版本', async (
   expect(field.value).toBe('831');
   expect(button('保存策略').hasAttribute('disabled')).toBe(true);
   await click('读取最新策略');
-  expect(screen.getByText('版本 2')).toBeTruthy();
+  expect(screen.getByText('策略版本 2')).toBeTruthy();
   expect(field.value).toBe('100');
 });
 it('分区保存不会提交其他组草稿，切换标签和撤销只影响当前组', async()=>{
   vi.spyOn(center,'requestPolicy').mockResolvedValue(defaultRules);
-  vi.spyOn(center,'releases').mockResolvedValue({centerVersion:'dev',autoEnroll:false,settings:{manifestUrl:''},releases:[]});
+  vi.spyOn(center,'releases').mockResolvedValue({centerVersion:'dev',autoEnroll:false,settings:{manifestUrl:''}});
   vi.spyOn(center,'overview').mockResolvedValue({models:['m']} as Overview);
   const initial:Policy={version:4,strategy:'earliest_expiry',stickySeconds:1800,snapshotTtlSeconds:60,quotaTtlSeconds:600,
     advanced:{aliases:{},prices:{},concurrency:3,softSeconds:600,backoffSeconds:7200,emptySeconds:0,creditFloor:0} as Policy['advanced']};
@@ -362,7 +386,7 @@ it('回滚中控后，兼容的高版本节点保持在线，回退须明确确�
 
 it('新宿主机默认一条命令，不再下载配置或请求独立的 Worker 安装命令', async () => {
   vi.spyOn(center,'nodes').mockResolvedValue([]);
-  vi.spyOn(center,'releases').mockResolvedValue({centerVersion:'dev',autoEnroll:true,settings:{manifestUrl:''},releases:[]});
+  vi.spyOn(center,'releases').mockResolvedValue({centerVersion:'dev',autoEnroll:true,settings:{manifestUrl:''}});
   const command = ` (
   cat <<'WGCONF'
 [Interface]

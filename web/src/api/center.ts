@@ -37,6 +37,8 @@ export interface Registration {
   wireGuardIp: string;
 }
 
+export type UpdateState = 'current' | 'available' | 'ahead' | 'incompatible' | 'unknown';
+
 export interface MeshNode extends Registration {
   managed?: boolean;
   enrollCommand?: string;
@@ -52,7 +54,7 @@ export interface MeshNode extends Registration {
   versionIssue?: string;
   targetVersion?: string;
   targetRelease?: string;
-  updateState?: 'current' | 'available' | 'ahead' | 'incompatible' | 'unknown';
+  updateState?: UpdateState;
   arch: string;
   lastSeenAt: string | null;
   uptimeSeconds: number;
@@ -227,18 +229,18 @@ export const center = {
       centerVersion: string;
       minimumWorkerVersion?: string;
       supportedProtocols?: number[];
-      activeRelease?: {version: string; release?: string} | null;
+      activeRelease?: {version: string; centerVersion?: string; release?: string} | null;
+      centerUpdateState?: UpdateState;
+      workerVersions?: {version: string; protocol: number; count: number; state: UpdateState | ''}[];
       autoEnroll: boolean;
       settings: {manifestUrl: string};
       assets?: AssetSettings;
-      releases: {version: string; centerVersion: string; workerVersion: string; workerProtocol: number; compatible: boolean; active: boolean; publishedAt?: string}[];
     }>('/settings'),
   saveAssets: ({version, mode, baseUrl}: AssetSettings, password: string) =>
     request<AssetSettings>('/settings/cdn', 'PUT', {
       version, mode, baseUrl: mode === 'custom' ? baseUrl.trim() : '', password,
     }),
   sync: (preview = false) => request<{manifest: {version: string; centerVersion?: string; workerProtocol?: number; release?: string}}>('/releases/sync', 'POST', {preview}),
-  activate: (version: string) => request('/releases/activate', 'POST', {version}),
   enrollment: (id: string) => request<{enrollCommand: string} | undefined>(nodePath(id) + '/enrollment', 'POST', {}),
   reissue: (id: string) => request<MeshNode>(nodePath(id) + '/reissue', 'POST', {replaceWireGuard: true}),
   pair: (id: string) => request<MeshNode>(nodePath(id) + '/pair', 'POST', {}),
