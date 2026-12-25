@@ -1,34 +1,34 @@
 {
   "schemaVersion": 2,
-  "release": "c1.2.2-w1.2.1",
-  "centerVersion": "v1.2.2",
-  "workerVersion": "v1.2.1",
+  "release": "c1.2.3-w1.2.2",
+  "centerVersion": "v1.2.3",
+  "workerVersion": "v1.2.2",
   "minimumWorkerVersion": "v0.2.2",
   "supportedProtocols": [
     1
   ],
   "workerProtocol": 1,
   "inputs": {
-    "web": "f8fece599e36fdf6ef916c4777b2bdcceeb418bd55e9dfaef495110d26fb278c",
+    "web": "5f5959cd927ecc9b98272c0a8cab888b45fe1752bf5e331ed6c66cd97a122e5d",
     "installer": "9c83adf5df1166086943a4205462df63bfdd89fc122799706707dbf737c785af",
-    "center": "365530361b66b0a67fe407e17a81d168afc948d99c01bf362c609c622e94c801",
-    "worker": "640514524b5b57ecfb7659b9be1e49c84fd1fa7e91d090d3c88655cf375cae17"
+    "center": "545a814b7cdc3302161ceb0d485025d0d0aecc1382b88d3769803058b9f61829",
+    "worker": "5de6df75ddb946d17259665425aba07dd4b48a1f6e87b929014fd43fad647406"
   },
-  "workerRelease": "c1.2.2-w1.2.1",
-  "version": "v1.2.1",
-  "publishedAt": "2026-12-25T13:40:55Z",
-  "scriptUrl": "https://cnb.cool/imysen/workbuddy-mesh/-/releases/download/c1.2.2-w1.2.1/install.sh",
+  "workerRelease": "c1.2.3-w1.2.2",
+  "version": "v1.2.2",
+  "publishedAt": "2026-12-25T14:08:41Z",
+  "scriptUrl": "https://cnb.cool/imysen/workbuddy-mesh/-/releases/download/c1.2.3-w1.2.2/install.sh",
   "scriptSha256": "9c83adf5df1166086943a4205462df63bfdd89fc122799706707dbf737c785af",
   "binary": {
-    "amd64Url": "https://cnb.cool/imysen/workbuddy-mesh/-/releases/download/c1.2.2-w1.2.1/mesh-worker-linux-amd64.tar.gz",
-    "arm64Url": "https://cnb.cool/imysen/workbuddy-mesh/-/releases/download/c1.2.2-w1.2.1/mesh-worker-linux-arm64.tar.gz",
-    "armv7Url": "https://cnb.cool/imysen/workbuddy-mesh/-/releases/download/c1.2.2-w1.2.1/mesh-worker-linux-armv7.tar.gz",
-    "amd64Sha256": "4767e8d12910da07f7acd4fabd6cf5f7575401fcc4de048cd68de5b7ec39386b",
-    "arm64Sha256": "b499ccfc75a288c4e0aaa56bfe1b73338ef6db617206e1d05c56e093402a89eb",
-    "armv7Sha256": "26915af64d61c1f75be8947f23f6e290f770a6b9c29ae0a064c0d806b17da56e"
+    "amd64Url": "https://cnb.cool/imysen/workbuddy-mesh/-/releases/download/c1.2.3-w1.2.2/mesh-worker-linux-amd64.tar.gz",
+    "arm64Url": "https://cnb.cool/imysen/workbuddy-mesh/-/releases/download/c1.2.3-w1.2.2/mesh-worker-linux-arm64.tar.gz",
+    "armv7Url": "https://cnb.cool/imysen/workbuddy-mesh/-/releases/download/c1.2.3-w1.2.2/mesh-worker-linux-armv7.tar.gz",
+    "amd64Sha256": "02358da3374662db5ea1756ecd2033a841a5730411d8dee8af8dad65e68e9d3d",
+    "arm64Sha256": "c041f8a8a87c0b8ac0cb16d90d8b39895347e8cfdc6caed913ca30f00422315d",
+    "armv7Sha256": "ef4c8aaf5a428d49c3d9852e79b83b42c1c49e65ed1ea24b4ba91a137d4fe472"
   },
   "docker": {
-    "workerImage": "docker.cnb.cool/imysen/workbuddy-mesh/worker:v1.2.1@sha256:13d2090414ba0133e0e851015416dcc4cf60390ac66191d10cbee45c7f801c0b",
-    "centerImage": "docker.cnb.cool/imysen/workbuddy-mesh/center:v1.2.2@sha256:c570f8d56c6b95f31e13e23398662e4b706d2fe77da01899ede97a06f38bcc5d"
+    "workerImage": "docker.cnb.cool/imysen/workbuddy-mesh/worker:v1.2.2@sha256:d190aa2ec3d63ca17abdafb7f820ac7472c4ab6854ea13948c23f89a768dbaa9",
+    "centerImage": "docker.cnb.cool/imysen/workbuddy-mesh/center:v1.2.3@sha256:2ba9d5c00d29194789c27b06f26d77bd1c1a002e193f14cd2c85d780f0e13eca"
   }
 }
