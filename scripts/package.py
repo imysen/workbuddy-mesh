@@ -25,13 +25,15 @@ def linux_env(arch):
     return {**os.environ, 'GOOS': 'linux', **target, 'CGO_ENABLED': '0', 'GOFLAGS': '', 'GOWORK': 'off'}
 
 
-def license_files(directory, key):
+def license_files(directory, key, fallback=None):
     found = False
     for file in sorted(directory.iterdir()):
         if file.is_file() and re.match(r'^(licen[sc]e|copying|notice|ofl)([.-]|$)', file.name, re.I):
             found = True
             yield ('licenses/' + key + '/' + file.name, file.read_bytes(), 0o644)
-    if not found:
+    if not found and fallback is not None:
+        yield from license_files(fallback, key)
+    elif not found:
         raise SystemExit('Missing license text: ' + key)
 
 
@@ -67,7 +69,16 @@ def web_notices(pnpm):
                             if vendor.is_dir():
                                 yield from license_files(vendor, key + '/' + vendor.name)
                     else:
-                        yield from license_files(folder, key)
+                        # Several Radix primitives omit the monorepo MIT text from their tarballs.
+                        fallback = None
+                        if (pkg['name'].startswith('@radix-ui/') and pkg.get('license') == 'MIT'
+                                and isinstance(pkg.get('repository'), dict)
+                                and pkg['repository'].get('url') == 'git+https://github.com/radix-ui/primitives.git'):
+                            select = ROOT / 'web/node_modules/@radix-ui/react-select'
+                            source = json.loads((select / 'package.json').read_bytes())
+                            if source.get('license') == 'MIT' and source['repository']['url'] == pkg['repository']['url']:
+                                fallback = select
+                        yield from license_files(folder, key, fallback)
                     seen.add(key)
 
 
