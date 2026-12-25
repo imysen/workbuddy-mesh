@@ -6,6 +6,7 @@ import {timestamp} from '@/utils';
 const actions: Record<string, string> = {
   login: '管理员登录',
   logout: '退出登录',
+  'node.rename': '修改节点名称',
   'node.create': '添加节点',
   'node.enable': '启用节点',
   'node.disable': '停用节点',

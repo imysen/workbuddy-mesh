@@ -251,6 +251,7 @@ export const center = {
       'POST',
       fields.auto ? {auto: true, name: fields.name, nodeId: fields.nodeId} : fields,
     ),
+  renameNode: (id: string, name: string) => request<MeshNode>(nodePath(id) + '/name', 'PUT', {name}),
   enable: (id: string, isEnabled: boolean) => request<MeshNode>(nodePath(id), 'PATCH', {isEnabled}),
   retire: (id: string, confirm: string, certificateSha256: string, password: string) =>
     request<void>(nodePath(id) + '/retire', 'POST', {confirm, certificateSha256, password}),

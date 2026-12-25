@@ -211,12 +211,25 @@ func testHeartbeats(t *testing.T, s *server, pair tls.Certificate, b *browser, p
 	if sla := list[0].SLA; sla == nil || sla.Samples != 2 || sla.Online != 1 || sla.Hourly[0] != nil || sla.Hourly[23] == nil || *sla.Hourly[23] != 0 {
 		t.Fatalf("wrong coverage: %+v", sla)
 	}
+	for _, body := range []string{`{}`, `{"name":"  "}`, `{"name":"a\nb"}`, `{"name":"` + strings.Repeat("名", 81) + `"}`, `{"name":"新名称","isEnabled":false}`} {
+		b.call("PUT", path+"/name", body, 400, nil)
+	}
+	b.call("PUT", "/nodes/nonexistent/name", `{"name":"新名称"}`, 404, nil)
+	var renamed node
+	b.call("PUT", path+"/name", `{"name":"  边缘节点 01  "}`, 200, &renamed)
+	if renamed.Name != "边缘节点 01" || renamed.ID != list[0].ID || renamed.Pin != list[0].Pin || renamed.IP != list[0].IP || renamed.State != "online" || !renamed.Enabled {
+		t.Fatal("rename changed node identity or availability")
+	}
+	var renames int
+	if err := s.db.QueryRow(`SELECT count(*) FROM audit WHERE action='node.rename' AND node='edge-1' AND result='success'`).Scan(&renames); err != nil || renames != 1 {
+		t.Fatalf("expected one successful rename, got %d: %v", renames, err)
+	}
 	b.call("PATCH", path, `{"isEnabled":false}`, 200, nil)
 	b.call("POST", path+"/check", `{}`, 409, nil)
 	sample(now.Add(time.Minute))
 	beat("edge-1", 204)
 	b.call("GET", "/nodes", "", 200, &list)
-	if list[0].State != "disabled" || list[0].SLA.Samples != 2 {
+	if list[0].Name != "边缘节点 01" || list[0].State != "disabled" || list[0].SLA.Samples != 2 {
 		t.Fatal("heartbeat overwrote disabled state")
 	}
 	b.call("DELETE", path, "", 204, nil)

@@ -102,6 +102,26 @@ func (s *server) change(w http.ResponseWriter, r *http.Request, action, id, quer
 	}
 	respond(w, status, n)
 }
+func validNodeName(name string) bool {
+	return name != "" && utf8.RuneCountInString(name) <= 80 && !strings.ContainsAny(name, "\r\n\x00")
+}
+
+func (s *server) renameNode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name string `json:"name"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if !validNodeName(name) {
+		fail(w, 400, "invalid_name", "节点名称须为 1 至 80 个字符，不能包含换行或空字符")
+		return
+	}
+	id := r.PathValue("id")
+	s.change(w, r, "node.rename", id, `UPDATE nodes SET name=? WHERE id=?`, name, id)
+}
+
 func (s *server) create(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ID   string `json:"nodeId"`
@@ -113,7 +133,7 @@ func (s *server) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Name = strings.TrimSpace(req.Name)
-	if !nodeID.MatchString(req.ID) || req.Name == "" || utf8.RuneCountInString(req.Name) > 80 {
+	if !nodeID.MatchString(req.ID) || !validNodeName(req.Name) {
 		fail(w, 400, "invalid_node", "检查节点名称和 ID，ID 须以小写字母开头，仅允许小写字母、数字和短横线")
 		return
 	}

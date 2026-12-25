@@ -2,6 +2,9 @@
 .node-card {min-width:0;background:var(--surface-2);border-radius:14px;padding:18px;overflow-wrap:anywhere;font-size:13px}
 .node-line,.node-actions,.node-accounts summary,.node-account {display:flex;align-items:center;flex-wrap:wrap;gap:7px 10px}
 .node-title h4 {font-size:15px;font-weight:620;letter-spacing:-.01em}
+.node-title .node-rename {vertical-align:middle;color:var(--ink-3);margin-left:4px;width:30px;height:30px}
+.node-title .node-rename:hover {color:var(--ink)}
+@media(pointer:coarse) { .node-title .node-rename {width:40px;height:40px} }
 .node-version,.node-id,.node-meta,.node-sla,.node-result,.node-account small,.node-accounts p {color:var(--ink-3);font-size:12px;font-variant-numeric:tabular-nums}
 .node-id {margin-top:4px;font-family:var(--mono)}
 .node-latency,.node-accounts a {display:inline-flex;align-items:center;gap:4px;font-size:12px}

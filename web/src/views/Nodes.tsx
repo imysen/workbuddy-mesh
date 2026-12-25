@@ -1,5 +1,5 @@
 import {Choice} from '@/components/Choice';
-import {Server, CircleCheck, Clock, WifiOff, CirclePause, RefreshCw, Plus, Download, RotateCw, Settings2, TerminalSquare, Trash2, ChevronDown, ArrowUpRight, Activity} from 'lucide-react';
+import {Server, CircleCheck, Clock, WifiOff, CirclePause, RefreshCw, Plus, Download, RotateCw, Settings2, Pencil, TerminalSquare, Trash2, ChevronDown, ArrowUpRight, Activity} from 'lucide-react';
 import {StatCard, PageHeader} from '@/components/shared';
 import {lazy, Suspense, useState, type Dispatch, type SetStateAction} from 'react';
 import {center, type MeshNode} from '@/api/center';
@@ -20,7 +20,7 @@ const states = {
   disabled: '已停用',
 } as const;
 
-type DialogState = {type: 'add'} | {type: 'install' | 'ssh' | 'manage' | 'remove' | 'terminal'; node: MeshNode};
+type DialogState = {type: 'add'} | {type: 'install' | 'ssh' | 'manage' | 'rename' | 'remove' | 'terminal'; node: MeshNode};
 
 interface NodeDialogProps {
   node: MeshNode;
@@ -90,7 +90,10 @@ function NodeCard({n, rows, show, refresh, accountError}: {
   const machine = [m?.os,n.arch,m && `${m.cpus} 核`,mem && (mem>=1024?`${Number((mem/1024).toFixed(1))} GiB`:`${mem} MiB`),m && (m.mode==='docker'?'Docker':'二进制')].filter(Boolean);
   const href=`#accounts?node=${encodeURIComponent(n.nodeId)}`;
   return <article className="node-card" aria-label={n.name}>
-    <div className="node-line node-title"><h4>{n.name}</h4><span className={nodeTagClass(n.state)}>{states[n.state]}</span>
+    <div className="node-line node-title">
+      <h4>{n.name}<button type="button" className="icon ghost node-rename" title="修改节点名称"
+        aria-label={`修改节点名称 ${n.name}`} onClick={() => open('rename')}><Pencil size={14}/></button></h4>
+      <span className={nodeTagClass(n.state)}>{states[n.state]}</span>
       {retry && <span className="node-latency">{check.busy?'重试中…':check.error?'重试失败':result?'已重试':'未重试'}</span>}
       {n.version && <span className="node-version">{n.version}</span>}
       {result && <span className="node-latency" title={`最近检测 ${result.time}，含 TLS 握手`}><Activity size={13}/>{result.ms} ms</span>}
@@ -257,6 +260,7 @@ export default function Nodes() {
       {props && d?.type === 'manage' && (
         <Manage {...props} remove={() => show({type: 'remove', node: props.node})} />
       )}
+      {props && d?.type === 'rename' && <RenameNode {...props} refresh={s.refresh} />}
       {props && d?.type === 'remove' && <RemoveNode {...props} />}
       {props && d?.type === 'ssh' && <SSH {...props} />}
       {props && d?.type === 'terminal' && (
@@ -515,6 +519,40 @@ if systemctl cat mesh-wg-ddns.timer >/dev/null 2>&1; then
 fi
 systemctl disable --now wg-quick@wg0`}</pre>
     </details>
+  );
+}
+
+function RenameNode({node, close, refresh}: NodeDialogProps) {
+  const a = useAction();
+  const [name, setName] = useState(node.name);
+  const trimmed = name.trim();
+  const tooLong = [...trimmed].length > 80;
+  const canSubmit = trimmed !== '' && trimmed !== node.name && !tooLong && !a.busy;
+
+  return (
+    <Sheet title="修改节点名称" description={`${node.nodeId} · ${node.wireGuardIp}`} size="sm" busy={a.busy} close={close}>
+      <form onSubmit={event => {
+        event.preventDefault();
+        if (!canSubmit) return;
+        void a.run(async () => {
+          await center.renameNode(node.nodeId, trimmed);
+          pushToast('节点名称已更新', 'ok');
+          close();
+          await refresh();
+        });
+      }}>
+        <label className="fld">
+          <span className="lb">节点名称</span>
+          <input autoFocus required disabled={a.busy} value={name} onFocus={e => e.target.select()}
+            onChange={e => { setName(e.target.value); a.clear(); }} />
+        </label>
+        <Notice error={tooLong ? '节点名称不能超过 80 个字符' : a.error} />
+        <div className="acts" style={{justifyContent: 'flex-end', marginTop: 14}}>
+          <button type="button" disabled={a.busy} onClick={close}>取消</button>
+          <button type="submit" className="primary" disabled={!canSubmit}>{a.busy ? '保存中…' : '保存名称'}</button>
+        </div>
+      </form>
+    </Sheet>
   );
 }
 

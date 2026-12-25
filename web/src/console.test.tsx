@@ -455,6 +455,31 @@ it('旧待接入节点只在明确要求时补发，不误给 Worker 单独安�
   expect(button('一键复制安装命令')).toBeTruthy();
 });
 
+it('改名时拒绝空白和超长名称，失败保留输入，重试后更新停用节点卡片', async () => {
+  const disabled: MeshNode = {...node, isEnabled: false, state: 'disabled',
+    ssh: {user: '', port: 22, hostKeySha256: '', enabled: false, keyAvailable: false}};
+  const updated = {...disabled, name: '南京 01'};
+  vi.spyOn(center, 'nodes').mockResolvedValueOnce([disabled]).mockResolvedValue([updated]);
+  const rename = vi.spyOn(center, 'renameNode').mockRejectedValueOnce(new ApiError(500, 'storage', '保存失败')).mockResolvedValue(updated);
+  render(<Nodes />);
+  await screen.findByRole('button', {name: '修改节点名称 测试节点'});
+  await click('修改节点名称 测试节点');
+  const input = screen.getByRole('textbox', {name: '节点名称'}) as HTMLInputElement;
+  expect(input.value).toBe(node.name);
+  for (const value of ['  ', '名'.repeat(81), ` ${node.name} `]) {
+    fireEvent.change(input, {target: {value}});
+    expect(button('保存名称').hasAttribute('disabled')).toBe(true);
+  }
+  fireEvent.change(input, {target: {value: ' 南京 01 '}});
+  await click('保存名称');
+  expect(screen.getByRole('alert').textContent).toContain('保存失败');
+  expect(input.value).toBe(' 南京 01 ');
+  await click('保存名称');
+  expect(rename).toHaveBeenLastCalledWith(node.nodeId, updated.name);
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.getByRole('article', {name: updated.name}).textContent).toContain('已停用');
+});
+
 describe('删除节点', () => {
   const disabled: MeshNode = {...node, managed: true, isEnabled: false, state: 'disabled',
     ssh: {user: '', port: 22, hostKeySha256: '', enabled: false, keyAvailable: false}};

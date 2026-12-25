@@ -523,6 +523,16 @@ const server = http.createServer(async (req, res) => {
       const node = nodes.find((n) => n.nodeId === nodeId);
       if (!node) return send(res, 404, {errorCode: 'not_found', message: '节点不存在'});
 
+      if (sub === '/name' && method === 'PUT') {
+        const body = await readJson(req);
+        const name = typeof body?.name === 'string' ? body.name.trim() : '';
+        if (!name || [...name].length > 80 || /[\r\n\x00]/.test(name) || Object.keys(body).length !== 1) {
+          return send(res, 400, {errorCode: 'invalid_name', message: '请填写 1 至 80 个字符的节点名称'});
+        }
+        node.name = name;
+        auditEvents.unshift({time: new Date().toISOString(), action: 'node.rename', nodeId, result: 'success'});
+        return send(res, 200, node);
+      }
       if (sub === '/check' && method === 'POST') {
         if (node.state === 'offline') return send(res,502,{errorCode:'unreachable',message:'无法连接 Worker，请检查 WireGuard、证书及 Worker 服务。'});
         return send(res,200,{node,latencyMs:nodeId==='j4125-local'?3:36});
