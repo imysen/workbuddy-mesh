@@ -98,7 +98,9 @@ for (const n of nodes) if (n.managed && n.state === 'pending') previewEnrollment
 for (const [i,n] of nodes.slice(0,3).entries()) {
   const hourly = Array.from({length:24},(_,j)=>i===2 && j>=22 ? 0 : j===6+i ? 85 : j===7+i ? 95 : 100);
   Object.assign(n,{
-    machine:{os:['Debian 12','Linux','Armbian / Ubuntu 24.04'][i],kernel:'6.6.51',cpus:[4,2,4][i],memoryMiB:[8192,2048,512][i],mode:i===1?'docker':'binary'},
+    machine:{os:['Debian 12','Linux','Armbian / Ubuntu 24.04'][i],kernel:'6.6.51',cpus:[4,2,4][i],memoryMiB:[8192,2048,512][i],mode:i===1?'docker':'binary',
+      egress:{ip:`203.0.113.${10+i}`,location:['中国 浙江 宁波','中国 北京','中国 江苏 南京'][i],isp:['电信','联通','移动'][i],checkedAt:iso(i===2?-2*HOUR:-60000)}},
+    remark:i===0?'二楼机柜 · 主节点':'',
     arch:i===2?'arm64':'amd64', protocol:1, targetVersion:'v1.0.0',version:i===1?'v0.9.1':'v1.0.0',
     updateState:i===1?'available':'current',sla:{start:iso(-DAY),online:Math.round(hourly.reduce((a,b)=>a+b,0)*.6),samples:1440,hourly},
   });
@@ -500,6 +502,7 @@ const server = http.createServer(async (req, res) => {
       const created = {
         nodeId: body.nodeId || `worker-${crypto.randomBytes(2).toString('hex')}`,
         name: body.name || '新节点',
+        remark: body.remark?.trim() || '',
         wireGuardIp: body.wireGuardIp || `10.77.61.${nodes.length+5}`,
         managed: !!body.auto,
         isEnabled: true,
@@ -523,6 +526,15 @@ const server = http.createServer(async (req, res) => {
       const node = nodes.find((n) => n.nodeId === nodeId);
       if (!node) return send(res, 404, {errorCode: 'not_found', message: '节点不存在'});
 
+      if (sub === '/remark' && method === 'PUT') {
+        const body = await readJson(req);
+        if (typeof body?.remark !== 'string' || [...body.remark.trim()].length > 256 || body.remark.includes('\0') || Object.keys(body).length !== 1) {
+          return send(res, 400, {errorCode:'invalid_remark', message:'请提供不超过 256 个字符的备注'});
+        }
+        node.remark = body.remark.trim();
+        auditEvents.unshift({time:new Date().toISOString(),action:'node.remark',nodeId,result:'success'});
+        return send(res, 200, node);
+      }
       if (sub === '/name' && method === 'PUT') {
         const body = await readJson(req);
         const name = typeof body?.name === 'string' ? body.name.trim() : '';

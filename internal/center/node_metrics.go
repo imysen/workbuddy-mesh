@@ -28,6 +28,9 @@ func readMachine(raw string) *protocol.Machine {
 	if m.OS == "" || len(m.OS) > 128 || len(m.Kernel) > 128 || strings.IndexFunc(m.OS+m.Kernel, unicode.IsControl) >= 0 {
 		return nil
 	}
+	if m.Egress != nil && !m.Egress.Valid() {
+		m.Egress = nil
+	}
 	return &m
 }
 

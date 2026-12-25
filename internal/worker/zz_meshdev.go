@@ -19,5 +19,6 @@ func (l *loopbackTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return l.base.RoundTrip(q)
 }
 func init() {
+	egressClient.Transport = &loopbackTransport{}
 	official = workBuddy{client: &http.Client{Transport: &loopbackTransport{}, Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }

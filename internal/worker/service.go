@@ -16,7 +16,10 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
+
+	"workbuddymesh/internal/protocol"
 )
 
 const workerProtocol = 1
@@ -36,6 +39,7 @@ type service struct {
 	start   time.Time
 	client  *http.Client
 	engine  *engine
+	egress  atomic.Pointer[protocol.Egress]
 }
 
 var workerArch = func() string {
@@ -82,7 +86,7 @@ func (s *service) heartbeat(ctx context.Context) error {
 	req.Header.Set("Content-Type", "application/json")
 	// Protocol 1 receivers reject unknown JSON fields; keep the heartbeat body stable.
 	req.Header.Set("X-Mesh-Protocol", strconv.Itoa(workerProtocol))
-	req.Header.Set("X-Mesh-Machine", machineHeader)
+	req.Header.Set("X-Mesh-Machine", machineHeader(s.egress.Load()))
 	resp, err := s.client.Do(req)
 	if err != nil {
 		return err
@@ -191,6 +195,7 @@ func Run(ctx context.Context, cfg Config, version string) error {
 	controlDone := make(chan struct{})
 	go func() { defer close(controlDone); service.engine.serve(runCtx) }()
 	heartbeatDone := make(chan struct{})
+	go service.monitorEgress(runCtx)
 	go func() { defer close(heartbeatDone); service.sendHeartbeats(runCtx) }()
 	log.Printf("节点控制层就绪 listen=%s version=%s", cfg.Listen, version)
 	select {

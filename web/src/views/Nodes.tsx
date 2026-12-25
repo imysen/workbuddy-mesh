@@ -20,7 +20,7 @@ const states = {
   disabled: '已停用',
 } as const;
 
-type DialogState = {type: 'add'} | {type: 'install' | 'ssh' | 'manage' | 'rename' | 'remove' | 'terminal'; node: MeshNode};
+type DialogState = {type: 'add'} | {type: 'install' | 'ssh' | 'manage' | 'remark' | 'rename' | 'remove' | 'terminal'; node: MeshNode};
 
 interface NodeDialogProps {
   node: MeshNode;
@@ -73,6 +73,8 @@ function NodeCard({n, rows, show, refresh, accountError}: {
   const check = useAction();
   const [result, setResult] = useState<{ms:number; time:string; note:string}>();
   const m = n.machine;
+  const egress = m?.egress;
+  const stale = egress && (n.state === 'offline' || Date.now() - Date.parse(egress.checkedAt) > 3600000);
   const pending = n.state === 'pending';
   const disabled = n.state === 'disabled';
   const retry = !pending && !disabled && n.state !== 'online';
@@ -99,12 +101,24 @@ function NodeCard({n, rows, show, refresh, accountError}: {
       {result && <span className="node-latency" title={`最近检测 ${result.time}，含 TLS 握手`}><Activity size={13}/>{result.ms} ms</span>}
     </div>
     <div className="node-id">{n.nodeId} · {n.wireGuardIp}</div>
-    <div className="node-line node-spec">{machine.length ? machine.join(' · ') : '等待设备上报'}
-
+    <div className="node-line node-egress">
+      <span>公网 IP</span>
+      {egress ? <>
+        <bdi>{egress.ip}</bdi>
+        <span>{[egress.location, egress.isp].filter(Boolean).join(' · ') || '属地未知'}</span>
+        {stale && <span className="tag warn">上次检测</span>}
+      </> : <span>{pending ? '待接入' : '未上报'}</span>}
     </div>
+    <div className="node-line node-spec">{machine.length ? machine.join(' · ') : '等待设备上报'}</div>
     <div className="node-line node-meta"><span>{n.lastSeenAt ? `上报 ${formatTime(n.lastSeenAt)}` : '尚未上报'}</span>
       {n.uptimeSeconds>0 && <span>运行 {duration(n.uptimeSeconds)}</span>}
       <button type="button" className="link-btn" onClick={()=>open('ssh')}>SSH {ssh}</button>
+    </div>
+    <div className="node-remark">
+      <button type="button" className="link-btn" aria-label={`编辑节点备注 ${n.name}`} onClick={() => open('remark')}>
+        <Pencil size={12}/>{n.remark ? '备注' : '添加备注'}
+      </button>
+      {n.remark && <span>{n.remark}</span>}
     </div>
     <AvailabilityChart sla={n.sla}/>
     <details className="node-accounts">
@@ -157,7 +171,8 @@ export default function Nodes() {
   const filtered = nodes.filter(
     (n) =>
       (!status || n.state === status) &&
-      [n.name, n.nodeId, n.wireGuardIp].some((x) => x.toLowerCase().includes(q.trim().toLowerCase())),
+      [n.name, n.nodeId, n.wireGuardIp, n.remark, n.machine?.egress?.ip, n.machine?.egress?.location, n.machine?.egress?.isp]
+        .some((x) => x?.toLowerCase().includes(q.trim().toLowerCase())),
   );
   const props = d && d.type !== 'add' ? {node: d.node, close, refresh} : null;
 
@@ -195,7 +210,7 @@ export default function Nodes() {
                 aria-label="搜索节点"
                 value={q}
                 onChange={(e) => type(e.target.value)}
-                placeholder="搜索名称 / 标识 / WireGuard IP"
+                placeholder="搜索名称、标识、IP、属地、运营商或备注"
               />
               <Choice className="compact-filter" aria-label="节点状态" value={status} onValueChange={selectedValue => filter(selectedValue)}>
                 {Object.entries({'':'全部状态', ...states}).map(([id, name]) => <option key={id} value={id}>{name} ({nodes.filter(n => !id || id === n.state).length})</option>)}
@@ -260,6 +275,7 @@ export default function Nodes() {
       {props && d?.type === 'manage' && (
         <Manage {...props} remove={() => show({type: 'remove', node: props.node})} />
       )}
+      {props && d?.type === 'remark' && <EditRemark {...props} />}
       {props && d?.type === 'rename' && <RenameNode {...props} refresh={s.refresh} />}
       {props && d?.type === 'remove' && <RemoveNode {...props} />}
       {props && d?.type === 'ssh' && <SSH {...props} />}
@@ -275,6 +291,7 @@ export default function Nodes() {
 function Create({close, saved}: {close: () => void; saved: (n: MeshNode) => void}) {
   const a = useAction();
   const [name, set] = useState('');
+  const [remark, setRemark] = useState('');
   const [id, edit] = useState<string>();
   const [ip, address] = useState('');
   const settings = useResource(center.releases, 0);
@@ -303,6 +320,7 @@ function Create({close, saved}: {close: () => void; saved: (n: MeshNode) => void
           void a.run(async () => {
             const created = await center.createNode({
               name: name.trim(),
+              remark: remark.trim() || undefined,
               wireGuardIp: auto ? '' : ip.trim(),
               auto,
               nodeId,
@@ -321,6 +339,10 @@ function Create({close, saved}: {close: () => void; saved: (n: MeshNode) => void
             placeholder="例如：北京节点"
             onChange={(e) => set(e.target.value)}
           />
+        </label>
+        <label className="fld">
+          <span className="lb">节点备注（选填）</span>
+          <textarea rows={2} value={remark} placeholder="例如：机房、用途或到期日期" onChange={e => setRemark(e.target.value)} />
         </label>
         <label className="fld">
           <span className="lb">接入方式</span>
@@ -356,12 +378,12 @@ function Create({close, saved}: {close: () => void; saved: (n: MeshNode) => void
           />
           <span className="hint">小写字母开头，可含数字和短横线，登记后不可修改。</span>
         </label>
-        <Notice error={a.error} />
+        <Notice error={[...remark.trim()].length > 256 ? '备注不能超过 256 个字符' : a.error} />
         <div className="acts" style={{justifyContent: 'flex-end', marginTop: 14}}>
           <button type="button" disabled={a.busy} onClick={close}>
             取消
           </button>
-          <button type="submit" className="primary" disabled={a.busy}>
+          <button type="submit" className="primary" disabled={a.busy || [...remark.trim()].length > 256}>
             {auto ? '生成安装命令' : '登记并查看安装方式'}
           </button>
         </div>
@@ -522,6 +544,38 @@ systemctl disable --now wg-quick@wg0`}</pre>
   );
 }
 
+function EditRemark({node, close, refresh}: NodeDialogProps) {
+  const a = useAction();
+  const [value, setValue] = useState(node.remark ?? '');
+  const remark = value.trim();
+  const count = [...remark].length;
+  const canSave = !a.busy && count <= 256 && remark !== (node.remark ?? '');
+  return <Sheet title="编辑节点备注" description={node.name} size="sm" busy={a.busy} close={close}>
+    <form onSubmit={event => {
+      event.preventDefault();
+      if (!canSave) return;
+      void a.run(async () => {
+        await center.setNodeRemark(node.nodeId, remark);
+        pushToast(remark ? '备注已保存' : '备注已清除', 'ok');
+        close();
+        await refresh();
+      });
+    }}>
+      <label className="fld">
+        <span className="lb">节点备注</span>
+        <textarea autoFocus aria-label="节点备注" rows={4} disabled={a.busy} value={value}
+          placeholder="例如：机房、用途或到期日期" onChange={e => { setValue(e.target.value); a.clear(); }} />
+        <span className="hint">{count} / 256 · 留空保存可清除备注</span>
+      </label>
+      <Notice error={count > 256 ? '备注不能超过 256 个字符' : a.error} />
+      <div className="acts" style={{justifyContent: 'flex-end', marginTop: 14}}>
+        <button type="button" disabled={a.busy} onClick={close}>取消</button>
+        <button type="submit" className="primary" disabled={!canSave}>{a.busy ? '保存中…' : '保存备注'}</button>
+      </div>
+    </form>
+  </Sheet>;
+}
+
 function RenameNode({node, close, refresh}: NodeDialogProps) {
   const a = useAction();
   const [name, setName] = useState(node.name);
@@ -608,6 +662,9 @@ function Manage({node: n, close, refresh, remove}: NodeDialogProps & {remove: ()
         rows={[
           ['节点标识', n.nodeId],
           ['WireGuard', n.wireGuardIp],
+          ['公网 IP', n.machine?.egress?.ip || '未上报'],
+          ['属地及运营商', [n.machine?.egress?.location, n.machine?.egress?.isp].filter(Boolean).join(' · ') || '—'],
+          ['出口检测时间', n.machine?.egress ? formatTime(n.machine.egress.checkedAt) : '—'],
           ['状态', states[n.state]],
           ['当前 Worker', n.version || '尚未上报'],
           ['系统内核', n.machine?.kernel || '未上报'],

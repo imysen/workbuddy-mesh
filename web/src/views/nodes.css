@@ -9,7 +9,13 @@
 .node-id {margin-top:4px;font-family:var(--mono)}
 .node-latency,.node-accounts a {display:inline-flex;align-items:center;gap:4px;font-size:12px}
 .node-latency {color:var(--ink-2);margin-left:auto}
-.node-spec {margin:14px 0 6px;color:var(--ink-2)}
+.node-egress {margin-top:9px;font-size:12px;color:var(--ink-2);gap:4px 8px}
+.node-egress bdi {font-family:var(--mono);color:var(--ink);min-width:0}
+.node-remark {display:flex;align-items:baseline;gap:8px;margin-top:8px;color:var(--ink-2);font-size:12px}
+.node-remark .link-btn {display:inline-flex;align-items:center;gap:4px;flex:none;color:var(--ink-3);min-height:28px}
+.node-remark .link-btn:hover {color:var(--ink)}
+.node-remark span {white-space:pre-wrap;min-width:0;max-height:7em;overflow:auto}
+.node-spec {margin:9px 0 6px;color:var(--ink-2)}
 .node-meta .link-btn {margin-left:auto;box-shadow:none;color:inherit}
 .node-sla {margin:14px 0 8px;border-top:1px solid var(--line-soft);padding-top:12px}
 .node-sla strong {font-weight:600;color:var(--ink)}

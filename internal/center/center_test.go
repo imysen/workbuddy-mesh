@@ -90,7 +90,7 @@ func TestRegistrationThroughHeartbeat(t *testing.T) {
 	b.cookie = saved
 	b.csrf = ss.CSRF
 	var n node
-	reg := `{"nodeId":"edge-1","name":"测试节点","wireGuardIp":"10.77.61.4"}`
+	reg := `{"nodeId":"edge-1","name":"测试节点","remark":" 测试机房 ","wireGuardIp":"10.77.61.4"}`
 	for _, ip := range []string{"127.0.0.1", "10.77.61.1", "10.1.1.2", "example.org", "1.1.1.1"} {
 		b.call("POST", "/nodes", strings.Replace(reg, "10.77.61.4", ip, 1), 400, nil)
 	}
@@ -157,7 +157,7 @@ func testHeartbeats(t *testing.T, s *server, pair tls.Certificate, b *browser, p
 		}
 		req.Header.Set("Content-Type", "application/json")
 		if len(protocols) > 0 {
-			req.Header.Set("X-Mesh-Machine", base64.RawURLEncoding.EncodeToString([]byte(`{"os":"Armbian","cpus":4,"memoryMiB":512,"mode":"binary"}`)))
+			req.Header.Set("X-Mesh-Machine", base64.RawURLEncoding.EncodeToString([]byte(`{"os":"Armbian","cpus":4,"memoryMiB":512,"mode":"binary","egress":{"ip":"203.0.113.8","location":"中国 北京","isp":"电信","checkedAt":"2025-01-02T00:00:00Z"}}`)))
 		}
 		for _, p := range protocols {
 			req.Header.Add("X-Mesh-Protocol", p)
@@ -205,7 +205,7 @@ func testHeartbeats(t *testing.T, s *server, pair tls.Certificate, b *browser, p
 	if len(list) != 1 || list[0].State != "online" || list[0].Uptime != 15 || list[0].Seen == nil {
 		t.Fatal("heartbeat not visible in admin")
 	}
-	if m := list[0].Machine; m == nil || m.OS != "Armbian" || m.MemoryMiB != 512 {
+	if m := list[0].Machine; m == nil || m.OS != "Armbian" || m.MemoryMiB != 512 || m.Egress == nil || m.Egress.IP != "203.0.113.8" || m.Egress.ISP != "电信" {
 		t.Fatal("machine report missing")
 	}
 	if sla := list[0].SLA; sla == nil || sla.Samples != 2 || sla.Online != 1 || sla.Hourly[0] != nil || sla.Hourly[23] == nil || *sla.Hourly[23] != 0 {
@@ -217,20 +217,29 @@ func testHeartbeats(t *testing.T, s *server, pair tls.Certificate, b *browser, p
 	b.call("PUT", "/nodes/nonexistent/name", `{"name":"新名称"}`, 404, nil)
 	var renamed node
 	b.call("PUT", path+"/name", `{"name":"  边缘节点 01  "}`, 200, &renamed)
-	if renamed.Name != "边缘节点 01" || renamed.ID != list[0].ID || renamed.Pin != list[0].Pin || renamed.IP != list[0].IP || renamed.State != "online" || !renamed.Enabled {
+	if renamed.Remark != "测试机房" || renamed.Name != "边缘节点 01" || renamed.ID != list[0].ID || renamed.Pin != list[0].Pin || renamed.IP != list[0].IP || renamed.State != "online" || !renamed.Enabled {
 		t.Fatal("rename changed node identity or availability")
 	}
 	var renames int
 	if err := s.db.QueryRow(`SELECT count(*) FROM audit WHERE action='node.rename' AND node='edge-1' AND result='success'`).Scan(&renames); err != nil || renames != 1 {
 		t.Fatalf("expected one successful rename, got %d: %v", renames, err)
 	}
+	for _, body := range []string{`{}`, `{"remark":null}`, `{"remark":"x\u0000"}`, `{"remark":"` + strings.Repeat("备", 257) + `"}`, `{"remark":"x","name":"y"}`} {
+		b.call("PUT", path+"/remark", body, 400, nil)
+	}
+	b.call("PUT", path+"/remark", `{"remark":" 新机房\n二层 "}`, 200, nil)
 	b.call("PATCH", path, `{"isEnabled":false}`, 200, nil)
 	b.call("POST", path+"/check", `{}`, 409, nil)
 	sample(now.Add(time.Minute))
 	beat("edge-1", 204)
 	b.call("GET", "/nodes", "", 200, &list)
-	if list[0].Name != "边缘节点 01" || list[0].State != "disabled" || list[0].SLA.Samples != 2 {
+	if list[0].Remark != "新机房\n二层" || list[0].Name != "边缘节点 01" || list[0].State != "disabled" || list[0].SLA.Samples != 2 {
 		t.Fatal("heartbeat overwrote disabled state")
+	}
+	var cleared node
+	b.call("PUT", path+"/remark", `{"remark":" "}`, 200, &cleared)
+	if cleared.Remark != "" || cleared.Pin != renamed.Pin || cleared.Enabled {
+		t.Fatal("clearing remark changed node binding or state")
 	}
 	b.call("DELETE", path, "", 204, nil)
 	var count int

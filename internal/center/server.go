@@ -48,6 +48,7 @@ func (s *server) console(lan bool) http.Handler {
 	api.HandleFunc("GET /api/v1/nodes", s.nodes)
 	api.HandleFunc("POST /api/v1/nodes", s.create)
 	api.HandleFunc("PUT /api/v1/nodes/{id}/name", s.renameNode)
+	api.HandleFunc("PUT /api/v1/nodes/{id}/remark", s.setNodeRemark)
 	api.HandleFunc("PATCH /api/v1/nodes/{id}", s.update)
 	api.HandleFunc("DELETE /api/v1/nodes/{id}", s.update)
 	api.HandleFunc("GET /api/v1/nodes/{id}/install", s.install)

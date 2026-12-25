@@ -119,9 +119,6 @@ func (s *server) detach(tx *sql.Tx, id string) (func(), func(), error) {
 	}
 	return func() { s.peer("add", ip, key) }, func() { os.Remove(s.nodeKey(node{ID: id, Managed: true})) }, nil
 }
-func (s *server) enroll(w http.ResponseWriter, r *http.Request, id, name string) {
-	s.issueEnrollment(w, r, id, name, false)
-}
 
 func (s *server) reissueEnrollment(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -139,10 +136,10 @@ func (s *server) reissueEnrollment(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "confirm_replace", "请确认作废旧 wg0 配置后再重新生成")
 		return
 	}
-	s.issueEnrollment(w, r, id, "", true)
+	s.issueEnrollment(w, r, id, "", "", true)
 }
 
-func (s *server) issueEnrollment(w http.ResponseWriter, r *http.Request, id, name string, reissue bool) {
+func (s *server) issueEnrollment(w http.ResponseWriter, r *http.Request, id, name, remark string, reissue bool) {
 	host, port, err := net.SplitHostPort(s.cfg.WGEndpoint)
 	p, _ := strconv.Atoi(port)
 	st := s.effectiveSettings()
@@ -263,7 +260,7 @@ func (s *server) issueEnrollment(w http.ResponseWriter, r *http.Request, id, nam
 		return
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec(`INSERT INTO nodes(id,name,ip) VALUES(?,?,?)`, id, name, ip); err != nil {
+	if _, err = tx.Exec(`INSERT INTO nodes(id,name,ip,remark) VALUES(?,?,?,?)`, id, name, ip, remark); err != nil {
 		fail(w, 409, "duplicate", "节点 ID 或地址重复")
 		return
 	}

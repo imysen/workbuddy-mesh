@@ -1,3 +1,3 @@
-WorkBuddy Mesh 管理站 v1.2.2
+WorkBuddy Mesh 管理站 v1.2.3
 
 - 中控管理站：桌面布局、主题、悬浮导航和组件参考 `ithtelab/workbuddy-manager` v2.12.3；窄屏抽屉参考 WorkBuddy2API Panel，保留此前适配的表格响应式规则。Manager MIT 许可、Inter 与 Noto Sans SC 的 OFL 许可见 本目录。Worker 不包含前端资源。

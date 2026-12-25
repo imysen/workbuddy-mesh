@@ -85,6 +85,14 @@ func openDB(dir string) (*sql.DB, error) {
 		db.Close()
 		return nil, err
 	}
+	var hasRemark bool
+	if err = db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('nodes') WHERE name='remark')`).Scan(&hasRemark); err == nil && !hasRemark {
+		_, err = db.Exec(`ALTER TABLE nodes ADD COLUMN remark TEXT NOT NULL DEFAULT ''`)
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
 	var hasProtocol bool
 	if err = db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('nodes') WHERE name='protocol')`).Scan(&hasProtocol); err == nil && !hasProtocol {
 		_, err = db.Exec(`ALTER TABLE nodes ADD COLUMN protocol INTEGER NOT NULL DEFAULT 1`)
@@ -157,6 +165,7 @@ type node struct {
 	Managed       bool              `json:"managed"`
 	ID            string            `json:"nodeId"`
 	Name          string            `json:"name"`
+	Remark        string            `json:"remark,omitempty"`
 	IP            string            `json:"wireGuardIp"`
 	Enabled       bool              `json:"isEnabled"`
 	State         string            `json:"state"`
@@ -174,14 +183,14 @@ type node struct {
 	SSH           sshOptions        `json:"ssh"`
 }
 
-const nodeSQL = `SELECT id,name,ip,enabled,coalesce(pin,''),version,protocol,arch,seen,uptime,ssh_user,ssh_port,ssh_key,ssh_enabled,EXISTS(SELECT 1 FROM managed_peers WHERE node=nodes.id),(SELECT offset_ms FROM clock_alerts WHERE node=nodes.id) FROM nodes `
+const nodeSQL = `SELECT id,name,remark,ip,enabled,coalesce(pin,''),version,protocol,arch,seen,uptime,ssh_user,ssh_port,ssh_key,ssh_enabled,EXISTS(SELECT 1 FROM managed_peers WHERE node=nodes.id),(SELECT offset_ms FROM clock_alerts WHERE node=nodes.id) FROM nodes `
 const nodeByIDSQL = nodeSQL + `WHERE id=?`
 const listNodesSQL = nodeSQL + `ORDER BY rowid`
 
 func (s *server) scan(row interface{ Scan(...any) error }) (node, error) {
 	var n node
 	var seen sql.NullInt64
-	err := row.Scan(&n.ID, &n.Name, &n.IP, &n.Enabled, &n.Pin, &n.Version, &n.Protocol, &n.Arch, &seen, &n.Uptime, &n.SSH.User, &n.SSH.Port, &n.SSH.HostKey, &n.SSH.Enabled, &n.Managed, &n.Skew)
+	err := row.Scan(&n.ID, &n.Name, &n.Remark, &n.IP, &n.Enabled, &n.Pin, &n.Version, &n.Protocol, &n.Arch, &seen, &n.Uptime, &n.SSH.User, &n.SSH.Port, &n.SSH.HostKey, &n.SSH.Enabled, &n.Managed, &n.Skew)
 	if err != nil {
 		return n, err
 	}

@@ -31,6 +31,7 @@ export interface SshSettings {
 }
 
 export interface Registration {
+  remark?: string;
   auto?: boolean;
   name: string;
   nodeId: string;
@@ -58,7 +59,8 @@ export interface MeshNode extends Registration {
   arch: string;
   lastSeenAt: string | null;
   uptimeSeconds: number;
-  machine?: {os:string; kernel?:string; cpus:number; memoryMiB?:number; mode:'binary'|'docker'};
+  machine?: {os:string; kernel?:string; cpus:number; memoryMiB?:number; mode:'binary'|'docker';
+    egress?: {ip:string; location?:string; isp?:string; checkedAt:string}};
   sla?: {start:string; online:number; samples:number; hourly:(number|null)[]};
   ssh: SshSettings & {keyAvailable: boolean};
 }
@@ -249,8 +251,9 @@ export const center = {
     request<MeshNode>(
       '/nodes',
       'POST',
-      fields.auto ? {auto: true, name: fields.name, nodeId: fields.nodeId} : fields,
+      fields.auto ? {auto: true, name: fields.name, nodeId: fields.nodeId, remark: fields.remark} : fields,
     ),
+  setNodeRemark: (id: string, remark: string) => request<MeshNode>(nodePath(id) + '/remark', 'PUT', {remark}),
   renameNode: (id: string, name: string) => request<MeshNode>(nodePath(id) + '/name', 'PUT', {name}),
   enable: (id: string, isEnabled: boolean) => request<MeshNode>(nodePath(id), 'PATCH', {isEnabled}),
   retire: (id: string, confirm: string, certificateSha256: string, password: string) =>

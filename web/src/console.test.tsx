@@ -480,6 +480,32 @@ it('改名时拒绝空白和超长名称，失败保留输入，重试后更新�
   expect(screen.getByRole('article', {name: updated.name}).textContent).toContain('已停用');
 });
 
+it('可按出口和备注查找节点，保存及清空备注后刷新卡片', async () => {
+  const current: MeshNode = {...node, ssh: {user:'', port:22, hostKeySha256:'', enabled:false, keyAvailable:false},
+    machine:{os:'Linux', cpus:2, mode:'docker', egress:{ip:'203.0.113.18',location:'中国 浙江 宁波',isp:'电信',checkedAt:new Date().toISOString()}}};
+  vi.spyOn(center,'nodes').mockImplementation(async () => [{...current}]);
+  const save = vi.spyOn(center,'setNodeRemark').mockImplementation(async (_,remark) => { current.remark=remark; return {...current}; });
+  render(<Nodes />);
+  await screen.findByText('203.0.113.18');
+  expect(screen.getByText('中国 浙江 宁波 · 电信')).toBeTruthy();
+  const search = screen.getByRole('searchbox', {name:'搜索节点'});
+  for(const value of ['宁波','电信','203.0.113']) {
+    fireEvent.change(search,{target:{value}});
+    expect(screen.getByRole('article')).toBeTruthy();
+  }
+  for(const value of ['  二楼机柜  ','']) {
+    await click('编辑节点备注 测试节点');
+    const field = screen.getByRole('textbox',{name:'节点备注'});
+    fireEvent.change(field,{target:{value:'长'.repeat(257)}});
+    expect(button('保存备注').hasAttribute('disabled')).toBe(true);
+    fireEvent.change(field,{target:{value}});
+    await click('保存备注');
+    expect(save).toHaveBeenLastCalledWith(node.nodeId,value.trim());
+    fireEvent.change(search,{target:{value:'机柜'}});
+    expect(!!screen.queryByRole('article')).toBe(!!value);
+  }
+});
+
 describe('删除节点', () => {
   const disabled: MeshNode = {...node, managed: true, isEnabled: false, state: 'disabled',
     ssh: {user: '', port: 22, hostKeySha256: '', enabled: false, keyAvailable: false}};

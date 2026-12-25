@@ -268,6 +268,7 @@ paths:
               properties:
                 nodeId: {$ref: '#/components/schemas/NodeId'}
                 name: {type: string, minLength: 1, maxLength: 80, description: 去除首尾空白后为 1 至 80 个字符}
+                remark: {type: string, maxLength: 256, description: 仅保存于中控}
                 auto: {type: boolean, default: false}
                 wireGuardIp: {type: string, format: ipv4, description: 必须在已配置的 WireGuard 私网内，不能使用中控自身地址}
       responses:
@@ -321,6 +322,30 @@ paths:
               additionalProperties: false
               properties:
                 name: {type: string, minLength: 1, maxLength: 80, description: 去除首尾空白后须为 1 至 80 个字符，不能包含换行或空字符}
+      responses:
+        '200': {$ref: '#/components/responses/Node'}
+        '400': {$ref: '#/components/responses/InvalidBody'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/Storage'}
+  /api/v1/nodes/{nodeId}/remark:
+    parameters: [{$ref: '#/components/parameters/NodeId'}, {$ref: '#/components/parameters/Origin'}]
+    put:
+      summary: 修改节点备注，空字符串清除备注
+      operationId: setNodeRemark
+      x-status: implemented
+      security: [{adminSession: [], csrf: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [remark]
+              additionalProperties: false
+              properties:
+                remark: {type: string, maxLength: 256, description: 去除首尾空白，支持多行，不含空字符}
       responses:
         '200': {$ref: '#/components/responses/Node'}
         '400': {$ref: '#/components/responses/InvalidBody'}
@@ -1199,6 +1224,15 @@ components:
         cpus: {type: integer, minimum: 1, maximum: 65536}
         memoryMiB: {type: integer, minimum: 0, description: Worker 可见的内存总量}
         mode: {type: string, enum: [binary, docker]}
+        egress:
+          type: object
+          description: 节点经 HTTPS 查询到的最近一次公网出口，非隧道地址。旧版 Worker 或尚未查询成功时省略。
+          required: [ip, checkedAt]
+          properties:
+            ip: {type: string, description: IPv4 或 IPv6 地址}
+            location: {type: string, description: IP 属地}
+            isp: {type: string, description: 网络运营商}
+            checkedAt: {type: string, format: date-time}
     NodeSLA:
       type: object
       required: [start, samples, online, hourly]
@@ -1220,6 +1254,7 @@ components:
       properties:
         nodeId: {$ref: '#/components/schemas/NodeId'}
         name: {type: string, minLength: 1, maxLength: 80}
+        remark: {type: string, maxLength: 256, description: 空备注省略}
         managed: {type: boolean}
         enrollCommand: {type: string, description: 仅在自动创建或补发时返回，含私钥，禁止记录}
         installerUrl: {type: string, description: 安装脚本来源}
