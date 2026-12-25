@@ -148,6 +148,17 @@ ln -s /bin/true wireguard-go
 
 
 class ReleaseTest(unittest.TestCase):
+    def test_isolated_asset_commands(self):
+        # Match the exact interpreter flags used by the two private CI steps.
+        env = {k: os.environ[k] for k in ('SYSTEMROOT', 'PATH') if k in os.environ}
+        for command, code, message in [('sync-assets', 1, 'Asset synchronization failed'),
+                                       ('retain-assets', 0, 'asset maintenance incomplete')]:
+            with self.subTest(command=command):
+                proc = subprocess.run([sys.executable, '-I', '-B', release.__file__, command,
+                                       '--publish-dir', '.'], env=env, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, code)
+                self.assertIn(message, proc.stdout + proc.stderr)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

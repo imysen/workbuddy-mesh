@@ -24,8 +24,7 @@ import tempfile
 import urllib.error
 import urllib.request
 
-from package import LEGACY_ARCHES, WORKER_ARCHES, linux_env
-
+# Keep credential-bearing asset commands stdlib-only under python -I.
 ROOT = Path(__file__).resolve().parents[1]
 GO = os.environ.get('MESH_GO', 'go')
 
@@ -137,6 +136,8 @@ def web_fingerprint(dist):
 
 
 def inputs():
+    from package import WORKER_ARCHES, linux_env
+
     # Inspect exactly the Linux build graphs. Tests, ignored files and unrelated
     # dependencies must not cause spurious Worker releases.
     dist = ROOT/'web/dist'
@@ -556,6 +557,8 @@ def sha256_file(path):
 
 
 def build_go(role, arch, output, version):
+    from package import linux_env
+
     flags = '-s -w'
     if role == 'worker':
         flags += ' -X main.version=' + version
@@ -574,6 +577,8 @@ def build_go(role, arch, output, version):
 
 
 def license_items(role, arch):
+    from package import linux_env
+
     env = linux_env(arch)
     goroot = subprocess.check_output([GO, 'env', 'GOROOT'], cwd=ROOT, text=True, env=env).strip()
     yield ('LICENSE-Go', (Path(goroot) / 'LICENSE').read_bytes(), 0o644)
@@ -626,11 +631,15 @@ def cmd_stage(args):
 
 
 def binary_arches(binary):
+    from package import LEGACY_ARCHES, WORKER_ARCHES
+
     # Existing releases predate ARMv7. A partial entry must still be validated.
     return WORKER_ARCHES if 'armv7Url' in binary or 'armv7Sha256' in binary else LEGACY_ARCHES
 
 
 def legacy_manifest(plan,bucket):
+    from package import WORKER_ARCHES
+
     hashes = {'version':plan['manifest']['workerVersion'], 'script':sha256_file(bucket/'install.sh')}
     arches = WORKER_ARCHES if plan['build']['worker'] else binary_arches(plan['previous']['binary'])
     for arch in arches:
@@ -640,6 +649,8 @@ def legacy_manifest(plan,bucket):
 
 
 def stage_worker(out,bucket,version):
+    from package import WORKER_ARCHES, linux_env
+
     worker_ctx = out / 'docker' / 'worker'
     worker_ctx.mkdir(parents=True)
 
@@ -699,6 +710,8 @@ def stage_center(out,version,legacy):
 
 
 def cmd_manifest(args):
+    from package import WORKER_ARCHES
+
     version = args.version
     stage = Path(args.stage).resolve()
     bucket = stage / 'bucket'
@@ -813,6 +826,8 @@ def cnb_api(method, path, token, body=None):
 
 
 def cmd_publish_cnb(args):
+    from package import WORKER_ARCHES
+
     repo = args.repo.strip('/')
     version = args.version
     token = os.environ['CNB_TOKEN']
