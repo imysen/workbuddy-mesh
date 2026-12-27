@@ -328,7 +328,24 @@ func (e *engine) execute(w http.ResponseWriter, r *http.Request) {
 			}
 			return controller.Flush()
 		})
+		if errors.Is(err, p.ErrEmptyReasoning) {
+			outcome = "failed"
+			f = failure{"emptyReasoningOnly", 502, 0}
+			return
+		}
 		if err != nil {
+			var event *p.ChatError
+			if errors.As(err, &event) {
+				f = chatRetry(res, event, in.Options)
+				if f.code != "upstreamError" {
+					outcome = "failed"
+				}
+				if !started {
+					e.mu.Lock()
+					a.previewWait(meta.Model, &f, in.Options, time.Now())
+					e.mu.Unlock()
+				}
+			}
 			if !started {
 				reject(w, f, v.Phase)
 			} else if ctx.Err() == nil {
@@ -340,6 +357,10 @@ func (e *engine) execute(w http.ResponseWriter, r *http.Request) {
 		data, err := io.ReadAll(io.LimitReader(res.Body, p.MaxResponseBytes+1))
 		if err == nil {
 			usage, err = p.ParseResponse(in.Operation, data)
+			if errors.Is(err, p.ErrEmptyReasoning) {
+				outcome = "failed"
+				f = failure{"emptyReasoningOnly", 502, 0}
+			}
 		}
 		if err != nil {
 			reject(w, f, v.Phase)

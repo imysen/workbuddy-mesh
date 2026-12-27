@@ -56,7 +56,7 @@ export default function Models() {
                   {result?.source === 'demo'
                     ? '本地演示'
                     : result?.source === 'stale'
-                      ? '查询未成功，展示上次目录'
+                      ? (result.partial ? '结果不完整，沿用上次目录' : '查询未成功，展示上次目录')
                       : result?.source === 'upstream'
                         ? '国内版上游目录'
                         : '在线账号快照'}

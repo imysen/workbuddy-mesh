@@ -58,6 +58,12 @@ func RelaySSE(operation string, src io.Reader, emit func([]byte) error) (*Usage,
 		}
 		done, observed, err := parseEvent(operation, raw)
 		usage = mergeUsage(usage, observed)
+		if err == ErrEmptyReasoning && done {
+			if emitErr := emit(frame); emitErr != nil {
+				return usage, emitErr
+			}
+			return usage, err
+		}
 		if err != nil {
 			return usage, err
 		}
@@ -77,6 +83,9 @@ func readEvent(r *bufio.Reader) ([]byte, error) {
 	for {
 		c, err := r.ReadByte()
 		if err != nil {
+			if _, ok := err.(*ChatError); ok {
+				return nil, err
+			}
 			return nil, ErrIncomplete
 		}
 		if len(frame) >= MaxEventBytes {
@@ -153,7 +162,12 @@ func parseEvent(op string, frame []byte) (bool, *Usage, error) {
 	}
 	if op == ChatCompletions {
 		if eventError || failed(body) {
-			return false, usage, ErrUpstream
+			return false, usage, DecodeChatError(data)
+		}
+		if body["choices"] == nil && (body["code"] != nil || body["data"] != nil) {
+			if failure := DecodeChatError(data); failure.Code != 0 && failure.Code != 200 {
+				return false, usage, failure
+			}
 		}
 		if strings.HasPrefix(event, "response.") || strings.HasPrefix(kind, "response.") {
 			return false, usage, ErrInvalidResponse
@@ -173,6 +187,14 @@ func parseEvent(op string, frame []byte) (bool, *Usage, error) {
 			return false, usage, err
 		}
 		usage = mergeUsage(usage, additional)
+	}
+	if kind == "" {
+		kind = event
+	}
+	if (event == "" || event == "message" || event == kind) && kind == "response."+text(response["status"]) && !hasResponseError(body) {
+		if done, e := responseTerminal(response); done {
+			return true, usage, e
+		}
 	}
 	if eventError || failed(body) || failed(response) {
 		return false, usage, ErrUpstream

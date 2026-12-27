@@ -35,12 +35,25 @@ func backoff(base, limit, count int) int {
 	return min(base, limit)
 }
 func (a *localAccount) previewWait(model string, f *failure, o *p.ExecutionOptions, now time.Time) {
+	// 2API: an explicit reset is authoritative. Chat rate limits do not
+	// grow exponentially; only a missing reset uses the configured base.
+	if f.code == "modelLimited" {
+		if f.wait <= 0 {
+			f.wait = 60
+			if o != nil && o.SoftSeconds > 0 {
+				f.wait = o.SoftSeconds
+			}
+		}
+		return
+	}
+	if f.code == "modelUnavailable" {
+		f.wait = backoff(6*3600, 24*3600, a.BlockHits[model])
+		return
+	}
 	if o == nil {
 		return
 	}
 	switch f.code {
-	case "modelLimited":
-		f.wait = max(f.wait, backoff(o.SoftSeconds, o.BackoffSeconds, a.Limits[model]))
 	case "upstreamQueued":
 		f.wait = max(f.wait, backoff(o.SoftSeconds, o.BackoffSeconds, a.Queues))
 	case "quotaExhausted":
@@ -64,18 +77,21 @@ func (a *localAccount) finishChat(model, outcome string, f *failure, o *p.Execut
 		a.Failures = 0
 		a.Queues = 0
 		delete(a.Limits, model)
+		delete(a.BlockHits, model)
 		return
 	}
-	if f.code == "" || f.code == "clientDisconnected" {
+	if f.code == "" || f.code == "clientDisconnected" || (f.status == 400 && f.code != "modelUnavailable") || f.code == "upstreamBusy" || f.code == "emptyReasoningOnly" {
 		return
 	}
 	a.previewWait(model, f, o, now)
 	until := now.Add(time.Duration(f.wait) * time.Second)
-	if f.code == "modelLimited" {
-		if a.Limits == nil {
-			a.Limits = map[string]int{}
+	if f.code == "modelLimited" || f.code == "modelBusy" || f.code == "modelUnavailable" {
+		if f.code == "modelUnavailable" {
+			if a.BlockHits == nil {
+				a.BlockHits = map[string]int{}
+			}
+			a.BlockHits[model] = min(2, a.BlockHits[model]+1)
 		}
-		a.Limits[model]++
 		if a.Limited == nil {
 			a.Limited = map[string]time.Time{}
 		}

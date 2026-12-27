@@ -68,6 +68,9 @@ func ValidNickname(s string) bool {
 }
 
 func (a Account) Validate() error {
+	if a.ReviewResult != "" && (a.State != "auth_review" || !member(a.ReviewResult, "quota_ok", "denied", "inconclusive") || (a.ReviewResult == "quota_ok" && a.QuotaObservedAt == nil)) {
+		return ErrInvalid
+	}
 	if !ValidNickname(a.Nickname) {
 		return ErrInvalid
 	}

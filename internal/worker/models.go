@@ -88,7 +88,9 @@ func (e *engine) queryModels(ctx context.Context, in p.CatalogRequest) (p.Catalo
 	if call.Err() != nil || out.Validate() != nil {
 		return p.CatalogResult{}, failure{"invalidCatalog", 502, 0}
 	}
-	a.Models = out.Models
+	if !out.Partial || len(a.Models) == 0 {
+		a.Models = out.Models
+	}
 	if e.saveLocked() != nil {
 		return p.CatalogResult{}, failure{"storage", 503, 0}
 	}

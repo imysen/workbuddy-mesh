@@ -72,6 +72,7 @@ func (a *localAccount) failAt(f failure, scope string) {
 	case "authorizationRequired":
 		a.State = "auth_pending"
 		a.CheckScope = scope
+		a.ReviewResult = ""
 		a.RetryAt = time.Now().Add(15 * time.Minute)
 	case "sessionDead":
 		a.State = "session_dead"

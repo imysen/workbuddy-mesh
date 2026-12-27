@@ -11,6 +11,12 @@ import {Fields, Notice, pushToast, Sheet, useAction, useResource} from '@/compon
 
 import './snapshot.css';
 
+const reviewLabels = {
+  quota_ok: '余额查询成功，聊天权限未确认',
+  denied: '复核接口拒绝授权，请重新扫码',
+  inconclusive: '复核未完成，请检查日志',
+};
+
 const groups = ['全部', '可用', '需处理', '等待中', '已停用'] as const;
 
 function bucket(a: AccountRow) {
@@ -437,6 +443,7 @@ export default function Accounts() {
                           <td data-l="节点">{nodeName(a.nodeId)}</td>
                           <td data-l="状态">
                             <span className={healthClass(a.availability)}>{accountState[a.availability]}</span>
+                            {a.account.reviewResult && <div className="sub">{reviewLabels[a.account.reviewResult]}</div>}
                             {a.account.reviewAt && <div className="sub">复核 {timestamp(a.account.reviewAt).slice(5)}</div>}
                             {a.account.modelLimits && <div><span className="tag health waiting">部分模型限流</span></div>}
                           </td>
@@ -477,7 +484,7 @@ export default function Accounts() {
                                 title={blocked ? '请先检查账号限制和归属节点' : '重新扫码授权'}
                                 onClick={() => edit(a, 'qr')}
                               >
-                                重授
+                                {a.availability === 'auth_review' ? '重新扫码' : '重授'}
                               </button>
                               <button
                                 type="button"
@@ -634,6 +641,7 @@ function Details({a, node, close, refresh}: Selection & {node: string}) {
           ['归属节点', node],
           ['状态', <span className={healthClass(a.availability)}>{accountState[a.availability]}</span>],
           ['处理建议', healthAdvice[a.availability] ?? '—'],
+          ...(a.account.reviewResult ? [['复核结果', reviewLabels[a.account.reviewResult]] as [string,string]] : []),
           ...(a.account.reviewAt ? [['复核时间', timestamp(a.account.reviewAt)] as [string,string]] : []),
           ...Object.entries(a.account.modelLimits ?? {}).map(([m, until]): [string,string] => ['模型限流', m + ' · 至 ' + timestamp(until)]),
           ['积分余额', amount(a.availableCredits)],

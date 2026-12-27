@@ -63,6 +63,7 @@ export interface AccountRow {
     ownerEpoch: number;
     state: AccountState;
     reviewAt?: string;
+    reviewResult?: 'quota_ok' | 'denied' | 'inconclusive';
     credentialExpiresAt?: string;
     nickname?: string;
     modelLimits?: Record<string, string>;

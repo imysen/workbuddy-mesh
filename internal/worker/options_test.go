@@ -16,7 +16,7 @@ func TestCooldownIsolation(t *testing.T) {
 	now := time.Now()
 	o := &p.ExecutionOptions{SoftSeconds: 600, BackoffSeconds: 900, Failures: 2, BreakSeconds: 300, BreakMaxSeconds: 450}
 	a := localAccount{State: "ready"}
-	for _, want := range []int{600, 900, 900} {
+	for _, want := range []int{600, 600, 600} {
 		f := failure{"modelLimited", 429, 0}
 		a.finishChat("m", "failed", &f, o, now)
 		if f.wait != want || a.State != "ready" || a.Limited["m2"].After(now) {

@@ -88,7 +88,7 @@ func quotaBatch(ref, amount string, expiry *time.Time) p.Package {
 	return p.Package{PackageRef: ref, RemainingCredits: &amount, ExpiresAt: expiry}
 }
 func TestExpiringBatchRanking(t *testing.T) {
-	now := time.Now().UTC()
+	now := time.Date(2026, 12, 27, 22, 0, 0, 0, beijingTime)
 	soon, later, past := now.Add(time.Hour), now.Add(2*time.Hour), now.Add(-time.Minute)
 	makeRow := func(id string, batches ...p.Package) accountView {
 		a := accountView{models: []string{"m"}, Account: p.Account{AccountRef: id, QuotaObservedAt: &now, Packages: batches}}
@@ -108,7 +108,15 @@ func TestExpiringBatchRanking(t *testing.T) {
 	}
 	assert("b", "", "earliest_expiry")
 	assert("a", "a", "earliest_expiry")
-	rows[0] = makeRow("a", quotaBatch("x", "20", &soon), quotaBatch("y", "10.000000000000000001", &soon))
+	// Midnight belongs to the next day. Earlier times on the same day
+	// must be aggregated even if batches arrive in reverse order.
+	early := now.Add(30 * time.Minute)
+	rows[0] = makeRow("a", quotaBatch("y", "17", &soon), quotaBatch("x", "3", &early))
+	if rows[0].expiring.RatString() != "20" || !rows[0].NextExpiry.Equal(early) {
+		t.Fatal("partial day balance")
+	}
+	assert("b", "", "earliest_expiry")
+	rows[0] = makeRow("a", quotaBatch("x", "20", &soon), quotaBatch("y", "10.000000000000000001", &early))
 	assert("a", "", "earliest_expiry")
 	rows[0].busy = 1
 	assert("b", "", "least_busy")

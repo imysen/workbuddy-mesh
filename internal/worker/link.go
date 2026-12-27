@@ -69,6 +69,7 @@ func (e *engine) post(ctx context.Context, path string, in, out any) (int, error
 		// Negotiate before the first snapshot and again after a center rollback.
 		e.mu.Lock()
 		e.reportNames = resp.Header.Get("X-Mesh-Account-Names") == "1"
+		e.reportReview = resp.Header.Get("X-Mesh-Review-Result") == "1"
 		e.mu.Unlock()
 	}
 	return 200, nil
@@ -378,7 +379,7 @@ func (e *engine) maintainFor(ctx context.Context, ref string, demand *p.CatalogR
 		if review && result.Partial && f.code == "" {
 			f = failure{"partialCatalog", 502, 0}
 		}
-		if f.code == "" {
+		if f.code == "" && (!result.Partial || len(models) == 0) {
 			models = result.Models
 		}
 	}
@@ -399,6 +400,15 @@ func (e *engine) maintainFor(ctx context.Context, ref string, demand *p.CatalogR
 		// A successful billing probe cannot attest to a chat permission.
 		if !terminalAuth(f.code) && (f.code != "" || a.CheckScope == "chat") {
 			a.State = "auth_review"
+			a.ReviewResult = "inconclusive"
+			if f.code == "" && observed != nil {
+				a.ReviewResult = "quota_ok"
+				a.Packages, a.Observed = packages, observed
+				a.NeedsBalance = false
+				a.checked = time.Now()
+			} else if f.code == "authorizationRequired" {
+				a.ReviewResult = "denied"
+			}
 			_ = e.saveLocked()
 			return
 		}
@@ -461,6 +471,9 @@ func (e *engine) snapshot() p.Snapshot {
 		// Older centers strictly reject unknown snapshot properties.
 		if e.reportNames {
 			item.Nickname = a.Secret.Nickname
+		}
+		if state == "auth_review" && e.reportReview {
+			item.ReviewResult = a.ReviewResult
 		}
 		if state == "auth_pending" {
 			t := a.RetryAt.UTC()

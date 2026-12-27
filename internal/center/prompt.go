@@ -114,7 +114,6 @@ func (v requestPolicy) apply(op string, raw []byte) ([]byte, error) {
 	}
 	cut := historyCut(items, v.History)
 	kept := make([]promptFields, 0, len(items)+1)
-	calls := map[string]bool{}
 	firstSystem := true
 	insert := 0
 	for i, m := range items {
@@ -130,28 +129,8 @@ func (v requestPolicy) apply(op string, raw []byte) ([]byte, error) {
 		} else if role != "developer" && i < cut {
 			continue
 		}
-		if cut > 0 {
-			if role == "assistant" && m["tool_calls"] != nil {
-				var list []promptFields
-				if json.Unmarshal(m["tool_calls"], &list) != nil {
-					return nil, p.ErrInvalidRequest
-				}
-				for _, c := range list {
-					calls[promptText(c["id"])] = true
-				}
-			}
-			switch promptText(m["type"]) {
-			case "function_call":
-				calls[promptText(m["call_id"])] = true
-			case "function_call_output":
-				if !calls[promptText(m["call_id"])] {
-					return nil, p.ErrInvalidRequest
-				}
-			}
-			if role == "tool" && !calls[promptText(m["tool_call_id"])] {
-				return nil, p.ErrInvalidRequest
-			}
-		}
+		// Worker repairs tool pairs after the final history cut, including
+		// out-of-order results and parallel calls.
 		if v.StripNames && op == p.ChatCompletions && role != "tool" {
 			delete(m, "name")
 		}

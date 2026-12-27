@@ -39,6 +39,14 @@ func TestCatalogPriorityAndFallback(t *testing.T) {
 	if !query(false).Cached {
 		t.Fatal("ordinary request missed cache")
 	}
+	original := s.catalogCache.UpdatedAt
+	partial, err := s.catalog(t.Context(), true, func(context.Context, accountView) (p.CatalogResult, bool) {
+		return p.CatalogResult{Partial: true, Models: []string{"only-one"}}, false
+	})
+	if err != nil || partial.Attempts != 1 || partial.Source != "stale" || !partial.Partial || !slices.Equal(partial.Models, []string{"sample"}) || !partial.UpdatedAt.Equal(*original) {
+		t.Fatal(partial, err)
+	}
+	s.lastManual = time.Time{}
 	attempts = nil
 	success = ""
 	if v := query(true); v.Source != "stale" || v.Models[0] != "sample" || !slices.Equal(attempts, []string{"d"}) {

@@ -149,7 +149,7 @@ func classifyWB(status, code int) failure {
 	}
 }
 func retryDelay(res *http.Response, f failure) failure {
-	if f.code != "upstreamQueued" && f.code != "modelLimited" && f.code != "quotaExhausted" && f.code != "upstreamError" {
+	if f.code != "upstreamBusy" && f.code != "upstreamQueued" && f.code != "modelLimited" && f.code != "quotaExhausted" && f.code != "upstreamError" {
 		return f
 	}
 	raw := res.Header.Get("Retry-After")
@@ -325,8 +325,11 @@ func (b creditBatch) batch(i int) p.Package {
 	}
 	if left != nil && *left >= 0 {
 		n := *left
-		if size > 0 {
-			n = min(n, max(0, size-max(0, used)))
+		if b.CycleCapacitySize > 0 {
+			n = min(n, size)
+			if used > size-n && used <= size {
+				n = size - used
+			}
 		}
 		v := strconv.FormatInt(n, 10)
 		out.RemainingCredits = &v
@@ -354,10 +357,12 @@ type catalogPayload struct {
 		Tags             []string
 		Reasoning        json.RawMessage
 	}
-	Agents []struct {
-		Name   string
-		Models []string
-	}
+	Agents []catalogAgent
+}
+
+type catalogAgent struct {
+	Name   string
+	Models []string
 }
 
 func (data catalogPayload) visible(enterprise bool, efforts map[string]p.EffortProfile) []string {
@@ -432,7 +437,10 @@ func (w *workBuddy) Models(ctx context.Context, c credential) (p.CatalogResult, 
 			ids[i] = catalogs[i].visible(i == 1, efforts)
 		}
 	}
-	out.Partial = len(ids[0]) == 0 || len(ids[1]) == 0
+	// A populated personal catalog without the CLI scope is not evidence
+	// that access to all CLI models was revoked. An explicit [] is different.
+	missingScope := len(catalogs[1].Models) > 0 && !slices.ContainsFunc(catalogs[1].Agents, func(agent catalogAgent) bool { return agent.Name == "cli" && agent.Models != nil })
+	out.Partial = missingScope || failures[0].code != "" || failures[1].code != "" || catalogs[0].Models == nil || catalogs[1].Models == nil
 	out.Models = append(ids[0], ids[1]...)
 	if len(out.Models) == 0 {
 		for _, f := range failures {
@@ -454,7 +462,7 @@ func (w *workBuddy) Models(ctx context.Context, c credential) (p.CatalogResult, 
 	}
 	slices.Sort(out.Models)
 	out.Models = slices.Compact(out.Models)
-	if len(efforts) > 0 {
+	if !out.Partial || w.efforts.Load() == nil {
 		w.efforts.Store(&efforts)
 	}
 	return out, failure{}
@@ -515,6 +523,24 @@ func (w *workBuddy) Execute(ctx context.Context, c credential, in p.ExecutionReq
 	if err != nil {
 		return nil, failure{"invalidRequest", 400, 0}
 	}
+	if c.Subject != "" {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(body, &obj); err != nil {
+			return nil, failure{"invalidRequest", 400, 0}
+		}
+		get := func(key string) string { var v string; _ = json.Unmarshal(obj[key], &v); return strings.TrimSpace(v) }
+		if get("prompt_cache_key") == "" {
+			conv := get("conversation_id")
+			if conv == "" {
+				conv = get("conversationId")
+			}
+			obj["prompt_cache_key"], _ = json.Marshal(buildCacheKey(c.Subject, conv))
+			body, err = json.Marshal(obj)
+			if err != nil {
+				return nil, failure{"invalidRequest", 400, 0}
+			}
+		}
+	}
 	wait := 120
 	if in.Options != nil {
 		wait = in.Options.FirstSeconds
@@ -538,22 +564,11 @@ func (w *workBuddy) Execute(ctx context.Context, c credential, in p.ExecutionReq
 	media, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	if res.StatusCode != http.StatusOK || media == "application/json" || strings.HasSuffix(media, "+json") {
 		defer res.Body.Close()
-		var env struct {
-			Code         int
-			Msg, Message string
-		}
-		_ = json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&env)
-		if env.Msg == "" {
-			env.Msg = env.Message
-		}
+		data, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
 		if context.Cause(call) == errFirstFrame {
 			return nil, timedOut
 		}
-		f = classifyResponse(res, env.Code, env.Msg)
-		if in.Options != nil && (f.code == "upstreamQueued" || f.code == "modelLimited") {
-			f.wait = in.Options.SoftSeconds
-		}
-		return nil, retryDelay(res, f)
+		return nil, chatRetry(res, p.DecodeChatError(data), in.Options)
 	}
 	if media != "text/event-stream" {
 		res.Body.Close()
@@ -566,13 +581,25 @@ func (w *workBuddy) Execute(ctx context.Context, c credential, in p.ExecutionReq
 	}
 	if err != nil {
 		res.Body.Close()
+		var event *p.ChatError
+		if errors.As(err, &event) {
+			return nil, chatRetry(res, event, in.Options)
+		}
 		return nil, failure{"incompleteResponse", 502, 0}
 	}
 	wrapped.Reader = first
 	result, err := p.ConvertChat(ctx, res, in)
 	if err != nil {
 		res.Body.Close()
+		var event *p.ChatError
+		if errors.As(err, &event) {
+			return nil, chatRetry(res, event, in.Options)
+		}
 		return nil, failure{"incompleteResponse", 502, 0}
+	}
+	// Keep retry metadata for errors encountered after converting the first frame.
+	if retry := res.Header.Get("Retry-After"); retry != "" {
+		result.Header.Set("Retry-After", retry)
 	}
 	return result, failure{}
 }

@@ -32,3 +32,24 @@
 - Go 测试：登录、续期、名称校验、手动同步、跨账号拒绝、旧中控兼容、IP 地址族回退和既有调度测试。
 - 前端：`pnpm --dir web test`、`pnpm --dir web build`，核对自动关闭、过期、迟到回包、备注和名称检索。
 - 隔离的 Linux 双节点模拟：`scripts/mesh-integration.py` 使用本地模拟上游、临时证书与数据库。验证名称传递、仅访问指定账号、重启后保留及既有回执链路。未使用生产账号和真实手机扫码。
+
+## 执行层 12 项回归 · 中控 1.2.5 / Worker 1.2.4 之后（本地，待发布）
+
+对照 [固定版本及变更来源](../UPSTREAMS.md)。下表沿用核查编号。运行 `go test ./...`，或按表中测试名用 `go test ./internal/... -run 测试名` 单独复验。样例使用合成请求、模拟响应及临时数据库，不消耗真实账号积分。
+
+| # | 修复与保留的边界 | 代表测试 |
+| --- | --- | --- |
+| 1 | 先读 `usage.credit`，兼容 `credits`，保留十进制精度。缺失不算零，旧账不推算。 | `TestCreditFromChatToLedger`、`TestDebitPrecisionAndSplitUsage` |
+| 2 | 按函数及命名空间过滤 `allowed_tools`，必选但无匹配时不放宽。 | `TestAllowedToolsIdentity`、`TestAllowedAndDeferredTools` |
+| 3 | 请求参数、上下文、图片与工具定义错误返回 400，不累计账号失败。 | `TestChatErrorScopes`、`TestChatFailureEnvelopeAndFirstEvent` |
+| 4 | 聊天 429 按账号和模型暂停，依次采用重置时间、Retry-After、配置基数。渠道队列不罚账号；14018 归积分耗尽，14003 仅停该模型 10 秒。11102 模型缺失不写冷却，11158 权限不足按 6/12/24 小时避让。 | `TestModelCooldownReasons`、`TestMidStreamErrorReceipt` |
+| 5 | 支持结构化输出、客户端工具搜索、自定义工具及图文。按 Manager 将并行工具返回的图片放在整组结果后；不在工具之间插入用户消息。 | `TestZCodeToolImages`、`TestMixedToolImageFormats`、`TestClientToolRoundTrip` |
+| 6 | 正常达到长度上限返回 `response.incomplete`，流缺终止事件仍算中断。 | `TestResponsesTerminalParity` |
+| 7 | 中控裁剪历史后由 Worker 按 2API 修复配对、重排、清理孤儿结果及空文本。 | `TestPromptRulesThroughWorkerConversion`、`TestRepairToolHistoryAndEmptyText` |
+| 8 | 普通积分包取上游剩余额度，周期包单独计算；调度按北京时间最早到期日合计。 | `TestRegularPackageReportedBalance`、`TestExpiringBatchRanking` |
+| 9 | 一路目录失败不覆盖已有完整列表，页面保留原时间并注明来源；明确返回空列表和接口异常分开处理。 | `TestCatalogSeparatedFromBilling`、`TestCatalogPriorityAndFallback` |
+| 10 | 优先保留显式缓存键，缺省按账号和会话生成；缓存命中字段优先取正数。 | `TestCacheKeyAtProvider`、`TestUsageAliasPriority` |
+| 11 | Responses 保留推理摘要；关闭正文兜底时，仅推理且没有调用的正常结束明确返回失败。 | `TestResponsesTerminalParity` |
+| 12 | 普通聊天 401 先暂停，15 分钟后只复核一次余额，分别展示余额正常、再次拒绝或无法确认。余额正常不证明聊天授权有效，不重放请求。 | `TestBoundedReviewAndErasure` |
+
+升级时先暂停派单、排空在途请求，更新 Worker 与中控再恢复。未验证真实模型的视觉能力；兼容图片输入不代表实现托管图片生成。

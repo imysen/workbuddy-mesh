@@ -30,12 +30,32 @@ func TestBoundedReviewAndErasure(t *testing.T) {
 	if a.State != "ready" || x.billing.Load() != 1 {
 		t.Fatal("model review queried billing or failed", a.State)
 	}
+	e.reportReview = true
+	previous := a.Observed
 	a.fail(failure{"authorizationRequired", 403, 0})
 	a.RetryAt = time.Time{}
 	e.maintain(t.Context(), "A")
 	e.maintain(t.Context(), "A")
 	if a.State != "auth_review" || x.billing.Load() != 2 {
 		t.Fatal("quota does not attest chat permission", a.State)
+	}
+	if !a.held() || a.Observed == previous || a.ReviewResult != "quota_ok" {
+		t.Fatal("billing not recorded or restored chat access")
+	}
+	for _, modern := range []bool{true, false} {
+		e.reportReview = modern
+		found := false
+		for _, acct := range e.snapshot().Accounts {
+			if acct.AccountRef == "A" {
+				found = true
+				if (acct.ReviewResult == "quota_ok") != modern || acct.Validate() != nil {
+					t.Fatal("snapshot negotiation", modern)
+				}
+			}
+		}
+		if !found {
+			t.Fatal("missing review snapshot")
+		}
 	}
 	purge := func(want int) {
 		rec := httptest.NewRecorder()

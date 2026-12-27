@@ -63,7 +63,7 @@ func (s *server) infer(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, map[string]any{"object": "list", "data": data})
 		return
 	}
-	for _, field := range []string{"Idempotency-Key", "X-Session-ID"} {
+	for _, field := range []string{"Idempotency-Key", "X-Session-ID", "X-Conversation-ID"} {
 		if vals := r.Header.Values(field); len(vals) > 1 || len(vals) == 1 && (len(vals[0]) > 128 || strings.TrimSpace(vals[0]) == "") {
 			inferError(w, 400, "invalid_header", "会话或幂等标识无效")
 			return
@@ -99,13 +99,20 @@ func (s *server) infer(w http.ResponseWriter, r *http.Request) {
 		inferError(w, 403, "model_blocked", "此模型已被中控禁用")
 		return
 	}
-	if req.Model != original {
+	conversation := r.Header.Get("X-Conversation-ID")
+	if conversation == "" {
+		conversation = r.Header.Get("X-Session-ID")
+	}
+	if req.Model != original || conversation != "" {
 		var body promptFields
 		if p.Decode(raw, &body) != nil {
 			inferError(w, 400, "invalid_request", "请求无效")
 			return
 		}
 		body["model"] = []byte(jsonText(req.Model))
+		if conversation != "" && promptText(body["conversation_id"]) == "" && promptText(body["conversationId"]) == "" {
+			body["conversation_id"] = []byte(jsonText(hashText(key.ID + "\x00" + conversation)))
+		}
 		raw = []byte(jsonText(body))
 	}
 	raw, err = rules.apply(op, raw)
@@ -275,10 +282,19 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, n node, in p.E
 			}
 		}
 		switch res.StatusCode {
-		case 409, 413, 429, 503, 504:
+		case 400, 409, 413, 429, 503, 504:
 			status = res.StatusCode
 		}
-		inferError(w, status, code, "执行失败，请按请求 ID 查看记录")
+		messages := map[string]string{
+			"promptTooLong": "上下文过长，请缩短历史记录", "invalidImage": "上游无法处理图片，请检查格式及模型是否支持图片",
+			"toolMismatch": "工具调用与结果不匹配", "emptyContent": "消息内容为空", "badParams": "上游不接受请求参数或工具定义",
+			"upstreamBusy": "上游服务繁忙，请稍后重试", "modelBusy": "模型繁忙，请稍后重试", "modelMissing": "上游没有此模型，请核对模型 ID 及大小写", "modelUnavailable": "当前账号类型无权使用此模型", "emptyReasoningOnly": "上游只返回思考内容，没有正文或工具调用",
+		}
+		message := messages[code]
+		if message == "" {
+			message = "执行失败，请按请求 ID 查看记录"
+		}
+		inferError(w, status, code, message)
 		return
 	}
 	_, _ = s.db.Exec(`UPDATE executions SET state='running' WHERE id=? AND receipt IS NULL`, in.ExecutionID)
@@ -299,6 +315,10 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, n node, in p.E
 			_ = controller.SetWriteDeadline(in.Deadline.Add(5 * time.Second))
 			return err
 		})
+		if errors.Is(err, p.ErrEmptyReasoning) {
+			complete = true
+			return
+		}
 		if err != nil {
 			if !started {
 				inferError(w, 502, "incomplete_stream", "未收到有效的响应事件")

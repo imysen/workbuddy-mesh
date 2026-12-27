@@ -11,19 +11,32 @@ import (
 // (namespace, name). Build the same mapping in declaration order in both directions.
 type responseFunction struct{ namespace, name string }
 type responseTools struct {
-	tools   []fields
+	tools   []any
+	custom  map[string]bool
+	search  string
 	forward map[responseFunction]string
 	reverse map[string]responseFunction
 	next    map[string]int
 }
 
 // A nil receiver validates the same declarations without retaining the schemas.
-func (b *responseTools) walk(data json.RawMessage, ns string) bool {
+func (b *responseTools) walk(data json.RawMessage, ns string, discovery, loaded bool) bool {
 	tools, ok := objects(data, true)
 	if !ok {
 		return false
 	}
+	if !loaded && ns == "" {
+		for _, tool := range tools {
+			if text(tool["type"]) == "tool_search" {
+				discovery = true
+				break
+			}
+		}
+	}
 	for _, tool := range tools {
+		if discovery && !loaded && string(tool["defer_loading"]) == "true" && text(tool["type"]) != "tool_search" {
+			continue
+		}
 		switch text(tool["type"]) {
 		case "web_search", "web_search_preview", "image_generation":
 			// Hosted declarations can coexist with local functions, but have no Chat executor.
@@ -43,14 +56,21 @@ func (b *responseTools) walk(data json.RawMessage, ns string) bool {
 			if children == nil {
 				children = tool["functions"]
 			}
-			if !b.walk(children, name) {
+			if !b.walk(children, name, discovery, loaded) {
 				return false
 			}
 			continue
-		case "", "function":
+		case "tool_search":
+			if text(tool["execution"]) != "client" {
+				return false
+			}
+			b.enableSearch(tool)
+			continue
+		case "", "function", "custom":
 		default:
 			return false
 		}
+		custom := text(tool["type"]) == "custom"
 		if inner := tool["function"]; inner != nil {
 			var fn object
 			if json.Unmarshal(inner, &fn) != nil {
@@ -80,10 +100,23 @@ func (b *responseTools) walk(data json.RawMessage, ns string) bool {
 		if desc := text(tool["description"]); desc != "" {
 			fn["description"] = desc
 		}
+		if custom {
+			if b.custom == nil {
+				b.custom = map[string]bool{}
+			}
+			b.custom[fn["name"].(string)] = true
+			schema = json.RawMessage(`{"type":"object","properties":{"input":{"type":"string"}},"required":["input"],"additionalProperties":false}`)
+		}
 		if schema == nil || string(schema) == "null" {
 			schema = json.RawMessage(`{"type":"object","properties":{}}`)
 		}
-		fn["parameters"] = schema
+		var params fields
+		dec := json.NewDecoder(strings.NewReader(string(schema)))
+		dec.UseNumber()
+		if dec.Decode(&params) != nil {
+			return false
+		}
+		fn["parameters"] = params
 		if strict := tool["strict"]; member(string(strict), "false", "true") {
 			fn["strict"] = strict
 		}
@@ -157,22 +190,64 @@ func (b *responseTools) restore(name string) responseFunction {
 	return responseFunction{name: name}
 }
 
-func responseToolOutput(raw any) string {
+// Match Manager's _split_tool_output / flush_tool_group. The upstream
+// validates the entire parallel call group before accepting a user message.
+func liftToolImages(messages []any) []any {
+	var out, images []any
+	flush := func() {
+		if len(images) != 0 {
+			out = append(out, fields{"role": "user", "content": images})
+			images = nil
+		}
+	}
+	for _, raw := range messages {
+		m := raw.(fields)
+		if m["role"] != "tool" {
+			flush()
+		} else {
+			m["content"] = splitToolOutput(m["content"], &images)
+		}
+		out = append(out, m)
+	}
+	flush()
+	return out
+}
+
+func splitToolOutput(raw any, images *[]any) string {
 	switch v := raw.(type) {
 	case string:
 		return v
 	case nil:
 		return ""
 	case []any:
+		// Keep JSON arrays that are not content blocks intact. Never
+		// serialize images into a text prompt if another part is unfamiliar.
+		before := len(*images)
 		var text strings.Builder
+		plainJSON := false
 		for _, part := range v {
 			obj, _ := part.(fields)
-			s, _ := obj["text"].(string)
-			text.WriteString(s)
+			if obj["type"] == "image_url" {
+				if ref, ok := obj["image_url"].(fields); ok && ref["url"] != nil {
+					*images = append(*images, part)
+					continue
+				}
+			}
+			if s, ok := obj["text"].(string); ok {
+				text.WriteString(s)
+			} else {
+				plainJSON = true
+				text.WriteString(jsonString(part))
+			}
+		}
+		if plainJSON && len(*images) == before {
+			return jsonString(v)
+		}
+		if text.Len() == 0 && len(*images) > before {
+			return "[图片]"
 		}
 		return text.String()
 	default:
-		data, _ := json.Marshal(raw)
-		return string(data)
+		return jsonString(raw)
 	}
 }

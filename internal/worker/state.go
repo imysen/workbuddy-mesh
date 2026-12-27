@@ -52,11 +52,13 @@ type localAccount struct {
 	RetryAt        time.Time
 	RefreshStarted bool
 	CheckScope     string
+	ReviewResult   string `json:"reviewResult,omitempty"`
 	Limited        map[string]time.Time
 	NeedsBalance   bool
 	Failures       int
 	Queues         int
-	Limits         map[string]int
+	Limits         map[string]int // legacy vault field
+	BlockHits      map[string]int `json:"blockHits,omitempty"`
 	// 只在当前进程有效。重启绝不借用旧租约。
 	lease          time.Time
 	inFlight       int
@@ -97,6 +99,7 @@ type engine struct {
 	total           int
 	accountCapacity int
 	reportNames     bool
+	reportReview    bool
 	emptySeconds    *int
 	broken          bool
 	adapter         officialAdapter

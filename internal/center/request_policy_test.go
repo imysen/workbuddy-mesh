@@ -54,7 +54,7 @@ func TestPromptRulesThroughWorkerConversion(t *testing.T) {
 			t.Fatal("system replacement")
 		}
 	}
-	for _, body := range []string{`{"model":"m","input":"a","instructions":null}`, `{"model":"m","input":"a","instructions":"a","instructions":"b"}`, `{"model":"m","input":"a","instructions":"a","extra":1}`, `{"model":"m","input":"","instructions":"a"}`} {
+	for _, body := range []string{`{"model":"m","input":"a","instructions":null}`, `{"model":"m","input":"a","instructions":"a","instructions":"b"}`, `{"model":"m","input":"a","instructions":"a","nodeId":"x"}`, `{"model":"m","input":"","instructions":"a"}`} {
 		if _, _, err := parseClientRequest(p.Responses, []byte(body)); err == nil {
 			t.Fatal("invalid instructions accepted")
 		}
@@ -64,8 +64,13 @@ func TestPromptRulesThroughWorkerConversion(t *testing.T) {
 		t.Fatal("string input")
 	}
 	split := []byte(`{"model":"m","input":[{"type":"function_call","name":"f","call_id":"c","arguments":"{}"},{"role":"user","content":"new"},{"type":"function_call_output","call_id":"c","output":"result"}]}`)
-	if _, err := rules.apply(p.Responses, split); err == nil {
-		t.Fatal("orphaned output accepted")
+	cut, err := rules.apply(p.Responses, split)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent, err := p.ChatPayload(p.Responses, cut)
+	if err != nil || bytes.Contains(sent, []byte("result")) || !bytes.Contains(sent, []byte("new")) {
+		t.Fatal("orphaned output forwarded or valid history lost", err)
 	}
 }
 

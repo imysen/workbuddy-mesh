@@ -47,6 +47,12 @@ type accountView struct {
 	unitCost                 *big.Rat
 }
 
+// Domestic credit packages compete by their first expiry day, not by second.
+func expiryDay(t time.Time) int {
+	local := t.In(beijingTime)
+	return local.Year()*1000 + local.YearDay()
+}
+
 func (a *accountView) quota(now time.Time, pol policy) string {
 	q := a.Account.QuotaObservedAt
 
@@ -69,11 +75,14 @@ func (a *accountView) quota(now time.Time, pol policy) string {
 			continue
 		}
 		if a.balance.Cmp(before) > 0 && batch.ExpiresAt != nil {
-			if a.NextExpiry == nil || batch.ExpiresAt.Before(*a.NextExpiry) {
+			if a.NextExpiry == nil || expiryDay(*batch.ExpiresAt) < expiryDay(*a.NextExpiry) {
 				a.NextExpiry = batch.ExpiresAt
 				a.expiring.SetInt64(0)
 			}
-			if a.NextExpiry.Equal(*batch.ExpiresAt) {
+			if expiryDay(*a.NextExpiry) == expiryDay(*batch.ExpiresAt) {
+				if batch.ExpiresAt.Before(*a.NextExpiry) {
+					a.NextExpiry = batch.ExpiresAt
+				}
 				a.expiring.Add(&a.expiring, before.Sub(&a.balance, before))
 			}
 		}
@@ -259,7 +268,7 @@ func better(a, b *accountView, strategy string) bool {
 	if a.NextExpiry != nil && b.NextExpiry == nil {
 		return true
 	}
-	if a.NextExpiry != nil && !a.NextExpiry.Equal(*b.NextExpiry) {
+	if a.NextExpiry != nil && expiryDay(*a.NextExpiry) != expiryDay(*b.NextExpiry) {
 		return a.NextExpiry.Before(*b.NextExpiry)
 	}
 	if a.explore != b.explore {

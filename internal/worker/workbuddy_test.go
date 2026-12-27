@@ -25,7 +25,7 @@ func TestWBEnvelopeError(t *testing.T) {
 	for _, tc := range []struct {
 		status, code int
 		want         string
-	}{{200, 12153, "sessionDead"}, {200, 11212, "authorizationExpired"}, {200, 12005, "accountRestricted"}, {403, 12005, "accountRestricted"}, {429, 0, "upstreamQueued"}, {402, 0, "quotaExhausted"}, {200, 11217, "upstreamError"}} {
+	}{{200, 12153, "sessionDead"}, {200, 11212, "authorizationExpired"}, {200, 12005, "accountRestricted"}, {403, 12005, "accountRestricted"}, {429, 0, "modelLimited"}, {402, 0, "quotaExhausted"}, {200, 11217, "upstreamError"}} {
 		w := &workBuddy{client: &http.Client{Transport: wbReply{tc.status, tc.code}}}
 		if r, f := w.Execute(context.Background(), credential{}, in); r != nil || f.code != tc.want {
 			t.Errorf("%d/%d classified as %s", tc.status, tc.code, f.code)
@@ -44,7 +44,7 @@ func TestWBEnvelopeError(t *testing.T) {
 
 type catalogFixture struct {
 	config, personal, billing atomic.Int32
-	deny, complete            bool
+	deny, complete, emptyCLI  bool
 }
 
 func (x *catalogFixture) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -55,6 +55,10 @@ func (x *catalogFixture) RoundTrip(req *http.Request) (*http.Response, error) {
 		data = `{"models":[{"id":"m"},{"id":"disabled","disabled":true},{"id":"image","tags":["text-to-image"]}]}`
 	case "/console/enterprises/personal/models":
 		x.personal.Add(1)
+		if x.emptyCLI {
+			data = `{"models":[],"agents":[]}`
+			break
+		}
 		if x.complete {
 			data = `{"models":[{"id":"cli-model"}],"agents":[{"name":"cli","models":["cli-model"]}]}`
 			break
@@ -99,6 +103,19 @@ func TestCatalogSeparatedFromBilling(t *testing.T) {
 		t.Fatal("stale ownership sent request")
 	}
 	req.OwnerEpoch = 1
+	x.complete = true
+	if _, f = e.queryModels(t.Context(), req); f.code != "" || !slices.Contains(a.Models, "cli-model") {
+		t.Fatal("complete catalog", f)
+	}
+	x.complete = false
+	if next, fail := e.queryModels(t.Context(), req); fail.code != "" || !next.Partial || !slices.Contains(a.Models, "cli-model") {
+		t.Fatal("partial overwrote capabilities", fail)
+	}
+	x.emptyCLI = true
+	if next, fail := e.queryModels(t.Context(), req); fail.code != "" || next.Partial || slices.Contains(a.Models, "cli-model") {
+		t.Fatal("successful empty personal list failed to remove model", fail)
+	}
+	x.emptyCLI = false
 	x.deny = true
 	if _, f = e.queryModels(t.Context(), req); f.code != "accountRestricted" || a.State != "restricted" {
 		t.Fatal("account restriction hidden by partial success")

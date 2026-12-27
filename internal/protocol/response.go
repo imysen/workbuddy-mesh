@@ -4,9 +4,34 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"math/big"
+	"strconv"
+	"strings"
 )
 
 var ErrInvalidResponse = errors.New("推理响应不符合请求协议")
+
+var ErrEmptyReasoning = errors.New("上游只有思考内容，没有正文或工具调用")
+
+func responseTerminal(body object) (bool, error) {
+	switch text(body["status"]) {
+	case "incomplete":
+		var d object
+		if !hasResponseError(body) && json.Unmarshal(body["incomplete_details"], &d) == nil && member(text(d["reason"]), "max_output_tokens", "content_filter") {
+			return true, nil
+		}
+	case "failed":
+		var d object
+		if json.Unmarshal(body["error"], &d) == nil && text(d["code"]) == "empty_reasoning_only" {
+			return true, ErrEmptyReasoning
+		}
+	}
+	return false, nil
+}
+
+func hasResponseError(body object) bool {
+	return body["error"] != nil && string(body["error"]) != "null"
+}
 
 func failed(body object) bool {
 	return body["error"] != nil && string(body["error"]) != "null" ||
@@ -30,6 +55,11 @@ func ParseResponse(operation string, payload []byte) (*Usage, error) {
 	if err != nil {
 		return nil, err
 	}
+	if operation == Responses {
+		if done, e := responseTerminal(body); done {
+			return usage, e
+		}
+	}
 	if failed(body) {
 		return usage, ErrUpstream
 	}
@@ -51,6 +81,35 @@ func ParseResponse(operation string, payload []byte) (*Usage, error) {
 	return usage, nil
 }
 
+// Provider JSON can encode a small debit as 1e-7. The ledger accepts
+// decimal strings only. Never round an unrepresentable charge to zero.
+func providerCredit(value string) string {
+	if ValidCredits(value) {
+		return value
+	}
+	i := strings.IndexAny(value, "eE")
+	if i < 1 || len(value) > 80 || !json.Valid([]byte(value)) {
+		return ""
+	}
+	exp, err := strconv.Atoi(value[i+1:])
+	if err != nil || exp < -100 || exp > 100 {
+		return ""
+	}
+	n, ok := new(big.Rat).SetString(value)
+	if !ok || n.Sign() < 0 {
+		return ""
+	}
+	places, exact := n.FloatPrec()
+	if !exact || places > 18 {
+		return ""
+	}
+	s := n.FloatString(places)
+	if !ValidCredits(s) {
+		return ""
+	}
+	return s
+}
+
 func usageOf(op string, raw json.RawMessage) (*Usage, error) {
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return nil, nil
@@ -70,25 +129,41 @@ func usageOf(op string, raw json.RawMessage) (*Usage, error) {
 	if src := fields[output]; src != nil && json.Unmarshal(src, &u.OutputTokens) != nil {
 		return nil, ErrInvalidResponse
 	}
-	var details struct {
-		Cached *int64 `json:"cached_tokens"`
+	// 2API usage.go: a placeholder zero must not mask a later positive alias.
+	nested := func(section string) json.RawMessage {
+		var v object
+		_ = json.Unmarshal(fields[section], &v)
+		return v["cached_tokens"]
 	}
-	if raw := fields[input+"_details"]; raw != nil {
-		_ = json.Unmarshal(raw, &details)
+	for _, value := range []json.RawMessage{nested("prompt_tokens_details"), fields["prompt_cache_hit_tokens"], fields["cache_read_input_tokens"], fields["cached_tokens"], nested("input_tokens_details")} {
+		var n *int64
+		if json.Unmarshal(value, &n) == nil && n != nil && *n >= 0 && (u.InputTokens == nil || *n <= *u.InputTokens) {
+			u.CachedTokens = n
+			if *n > 0 {
+				break
+			}
+		}
 	}
-	if details.Cached == nil {
-		_ = json.Unmarshal(fields["prompt_cache_hit_tokens"], &details.Cached)
+	// WorkBuddy uses credit. Mesh receipts and older Workers use credits.
+	// Preserve decimal digits; missing usage never means free.
+	src := fields["credit"]
+	if src == nil || string(src) == "null" {
+		src = fields["credits"]
 	}
-	if details.Cached != nil && *details.Cached >= 0 && (u.InputTokens == nil || *details.Cached <= *u.InputTokens) {
-		u.CachedTokens = details.Cached
-	}
-	if src := fields["credits"]; src != nil && json.Unmarshal(src, &u.Credits) != nil {
-		// A numeric JSON decimal must not go through float64 before billing.
+	if src != nil && string(src) != "null" {
 		value := string(src)
-		if !ValidCredits(value) {
+		if src[0] == '"' && json.Unmarshal(src, &value) != nil {
 			return nil, ErrInvalidResponse
 		}
-		u.Credits = &value
+		value = providerCredit(value)
+		if value == "" {
+			// Ignore unusable optional provider metadata rather than losing a valid reply.
+			if fields["credit"] == nil {
+				return nil, ErrInvalidResponse
+			}
+		} else {
+			u.Credits = &value
+		}
 	}
 	if u.Validate() != nil {
 		return nil, ErrInvalidResponse
@@ -114,7 +189,7 @@ func mergeUsage(prev, next *Usage) *Usage {
 	if next.OutputTokens != nil {
 		result.OutputTokens = next.OutputTokens
 	}
-	if next.CachedTokens != nil {
+	if next.CachedTokens != nil && (*next.CachedTokens > 0 || result.CachedTokens == nil) {
 		result.CachedTokens = next.CachedTokens
 	}
 	if result.CachedTokens != nil && result.InputTokens != nil && *result.CachedTokens > *result.InputTokens {

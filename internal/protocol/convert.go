@@ -32,6 +32,11 @@ func ChatPayloadWithEfforts(op string, payload []byte, catalog map[string]Effort
 	if err := d.Decode(&req); err != nil {
 		return nil, err
 	}
+	for k := range req {
+		if !wireOption(k) {
+			delete(req, k)
+		}
+	}
 	req["stream"] = true
 	if req["prompt_cache_key"] == nil || req["prompt_cache_key"] == "" {
 		delete(req, "prompt_cache_key")
@@ -46,6 +51,17 @@ func ChatPayloadWithEfforts(op string, payload []byte, catalog map[string]Effort
 		delete(req, "max_completion_tokens")
 	}
 	if op == Responses {
+		if prefs, ok := req["text"].(fields); ok {
+			if format, ok := prefs["format"].(fields); ok {
+				if format["type"] == "json_schema" {
+					delete(format, "type")
+					req["response_format"] = fields{"type": "json_schema", "json_schema": format}
+				} else {
+					req["response_format"] = format
+				}
+			}
+		}
+		delete(req, "text")
 		delete(req, "include")
 		delete(req, "client_metadata")
 		if reasoning, ok := req["reasoning"].(fields); ok {
@@ -66,22 +82,38 @@ func ChatPayloadWithEfforts(op string, payload []byte, catalog map[string]Effort
 			for _, raw := range items {
 				v := raw.(fields)
 				switch v["type"] {
-				case "reasoning", "item_reference":
+				case "reasoning", "item_reference", "additional_tools":
 					continue
-				case "function_call":
-					call := fields{"type": "function", "id": v["call_id"], "function": fields{"name": bridge.outbound(v), "arguments": v["arguments"]}}
+				case "function_call", "custom_tool_call", "tool_search_call":
+					name, args := bridge.outbound(v), v["arguments"]
+					if v["type"] == "custom_tool_call" {
+						args = jsonString(fields{"input": v["input"]})
+					}
+					if v["type"] == "tool_search_call" {
+						name = bridge.search
+						if _, ok := args.(string); !ok {
+							args = jsonString(args)
+						}
+					}
+					call := fields{"type": "function", "id": v["call_id"], "function": fields{"name": name, "arguments": args}}
 					if n := len(messages); n > 0 && messages[n-1].(fields)["tool_calls"] != nil {
 						last := messages[n-1].(fields)
-						last["tool_calls"] = append(last["tool_calls"].([]fields), call)
+						last["tool_calls"] = append(last["tool_calls"].([]any), call)
 					} else {
-						messages = append(messages, fields{"role": "assistant", "content": nil, "tool_calls": []fields{call}})
+						messages = append(messages, fields{"role": "assistant", "content": nil, "tool_calls": []any{call}})
 					}
-				case "function_call_output":
-					messages = append(messages, fields{"role": "tool", "content": responseToolOutput(v["output"]), "tool_call_id": v["call_id"]})
+				case "function_call_output", "custom_tool_call_output", "tool_search_output":
+					if v["type"] == "tool_search_output" {
+						v["output"] = jsonString(fields{"tools": v["tools"], "status": "completed"})
+					}
+					messages = append(messages, fields{"role": "tool", "content": v["output"], "tool_call_id": v["call_id"]})
 				default:
 					if parts, ok := v["content"].([]any); ok {
 						for i, part := range parts {
-							parts[i] = fields{"type": "text", "text": part.(fields)["text"]}
+							p := part.(fields)
+							if p["type"] != "input_image" && p["type"] != "image_url" && p["type"] != "image" {
+								parts[i] = fields{"type": "text", "text": p["text"]}
+							}
 						}
 					}
 					messages = append(messages, fields{"role": v["role"], "content": v["content"]})
@@ -92,20 +124,35 @@ func ChatPayloadWithEfforts(op string, payload []byte, catalog map[string]Effort
 		if len(bridge.tools) > 0 {
 			req["tools"] = bridge.tools
 		}
-		if choice, ok := req["tool_choice"].(fields); ok && choice["type"] == "function" {
-			if fn, ok := choice["function"].(fields); ok {
-				choice = fn
-			}
-			if name := bridge.outbound(choice); name != "" {
-				choice["name"] = name
-			}
-		}
 		req["messages"] = messages
 		delete(req, "input")
 		delete(req, "background")
 		delete(req, "store")
 	}
+	if err := bridge.applyChoice(req, op); err != nil {
+		return nil, err
+	}
 	normalizeToolChoice(req)
+	normalizeToolPatterns(req)
+	normalizeImageURL(req)
+	for _, raw := range req["messages"].([]any) {
+		msg := raw.(fields)
+		if calls, ok := msg["tool_calls"].([]any); ok && len(calls) == 0 {
+			delete(msg, "tool_calls")
+		}
+	}
+	dropReasoningContentParts(req)
+	msgs, _ := req["messages"].([]any)
+	msgs, _ = reorderEarlyToolResults(msgs)
+	msgs, _ = mergeAdjacentToolCalls(msgs)
+	msgs, _ = repackToolResultBlocks(msgs)
+	msgs, _ = cleanupOrphanToolCalls(msgs)
+	if len(msgs) == 0 {
+		return nil, ErrInvalidRequest
+	}
+	msgs = liftToolImages(msgs)
+	guardEmptyTextParts(msgs)
+	req["messages"] = msgs
 	normalizeReasoning(req, catalog)
 	return json.Marshal(req)
 }
@@ -135,14 +182,14 @@ type chatChoice struct {
 	Message *chatDelta `json:"message,omitempty"`
 }
 type gathered struct {
-	bridge            responseTools
-	fallback          bool
-	id, model, finish string
-	created           int64
-	text, reasoning   strings.Builder
-	calls             []functionCall
-	size              int
-	seen              bool
+	bridge             responseTools
+	fallback           bool
+	id, model, finish  string
+	created            int64
+	text, reasoning    strings.Builder
+	calls              []functionCall
+	size               int
+	seen, usedFallback bool
 }
 
 func (g *gathered) absorb(frame []byte) ([]chatChoice, error) {
@@ -223,6 +270,7 @@ func (g *gathered) useFallback() bool {
 	if !g.fallback || g.finish != "stop" || len(g.calls) > 0 || g.text.Len() != 0 || g.reasoning.Len() == 0 {
 		return false
 	}
+	g.usedFallback = true
 	g.text.WriteString(g.reasoning.String())
 	return true
 }
@@ -247,15 +295,38 @@ func (g *gathered) result(op string, u *Usage) fields {
 		result["created_at"] = g.created
 		result["status"] = "completed"
 		result["error"] = nil
+		if reason := g.truncated(); reason != "" {
+			result["status"] = "incomplete"
+			result["incomplete_details"] = fields{"reason": reason}
+		} else if g.reasoning.Len() > 0 && g.text.Len() == 0 && len(g.calls) == 0 {
+			result["status"] = "failed"
+			result["error"] = fields{"type": "upstream_error", "code": "empty_reasoning_only", "message": "Upstream returned no answer"}
+		}
 		output := []fields{}
-		if g.text.Len() != 0 || len(g.calls) == 0 {
-			output = append(output, fields{"id": "msg_" + g.id, "type": "message", "role": "assistant", "status": "completed", "content": []fields{{"type": "output_text", "text": g.text.String(), "annotations": []any{}}}})
+		if g.text.Len() != 0 {
+			output = append(output, fields{"id": "msg_" + g.id, "type": "message", "role": "assistant", "status": result["status"], "content": []fields{{"type": "output_text", "text": g.text.String(), "annotations": []any{}}}})
+		}
+		if g.reasoning.Len() > 0 && !g.usedFallback {
+			output = append(output, fields{"id": "rs_" + g.id, "type": "reasoning", "summary": []fields{{"type": "summary_text", "text": g.reasoning.String()}}})
 		}
 		for i, c := range g.calls {
 			fn := g.bridge.restore(c.Function.Name)
-			item := fields{"id": fmt.Sprintf("fc_%s_%d", g.id, i), "type": "function_call", "status": "completed", "call_id": c.ID, "name": fn.name, "arguments": c.Function.Arguments}
+			item := fields{"id": fmt.Sprintf("fc_%s_%d", g.id, i), "type": "function_call", "status": result["status"], "call_id": c.ID, "name": fn.name, "arguments": c.Function.Arguments}
 			if fn.namespace != "" {
 				item["namespace"] = fn.namespace
+			}
+			if g.bridge.custom[g.bridge.forward[fn]] {
+				var wrapper struct{ Input string }
+				_ = json.Unmarshal([]byte(c.Function.Arguments), &wrapper)
+				item["type"] = "custom_tool_call"
+				item["input"] = wrapper.Input
+				delete(item, "arguments")
+			} else if g.bridge.search != "" && g.bridge.forward[fn] == g.bridge.search {
+				delete(item, "name")
+				delete(item, "namespace")
+				item["type"] = "tool_search_call"
+				item["execution"] = "client"
+				item["arguments"] = json.RawMessage(c.Function.Arguments)
 			}
 			output = append(output, item)
 		}
@@ -280,17 +351,42 @@ func (g *gathered) result(op string, u *Usage) fields {
 			usage["total_tokens"] = *u.InputTokens + *u.OutputTokens
 		}
 		if u.Credits != nil {
+			usage["credit"] = json.RawMessage(*u.Credits)
 			usage["credits"] = *u.Credits
 		}
 		result["usage"] = usage
 	}
 	return result
 }
+func (g *gathered) truncated() string {
+	switch g.finish {
+	case "length", "max_tokens":
+		return "max_output_tokens"
+	case "content_filter":
+		return "content_filter"
+	}
+	return ""
+}
 func (g *gathered) complete() error {
+	if g.seen && g.truncated() != "" { // Never issue an executable call with partial arguments.
+		g.calls = nil
+		return nil
+	}
 	if !g.seen || g.finish == "" || (g.text.Len() == 0 && g.reasoning.Len() == 0 && len(g.calls) == 0) {
 		return ErrIncomplete
 	}
 	for _, c := range g.calls {
+		fn := g.bridge.restore(c.Function.Name)
+		alias := g.bridge.forward[fn]
+		if g.bridge.custom[alias] {
+			var args object
+			raw := []byte(c.Function.Arguments)
+			if !strictJSON(raw, nil) || json.Unmarshal(raw, &args) != nil || len(args) != 1 || len(args["input"]) == 0 || args["input"][0] != '"' {
+				return ErrIncomplete
+			}
+		} else if alias != "" && alias == g.bridge.search && !validSearchArguments([]byte(c.Function.Arguments)) {
+			return ErrIncomplete
+		}
 		if c.ID == "" || c.Function.Name == "" || !json.Valid([]byte(c.Function.Arguments)) {
 			return ErrIncomplete
 		}
@@ -359,7 +455,7 @@ func (g *gathered) stream(ctx context.Context, in io.Reader, out io.Writer) erro
 	if err = g.complete(); err != nil {
 		return err
 	}
-	if g.finish != "stop" && g.finish != "tool_calls" {
+	if g.finish != "stop" && g.finish != "tool_calls" && g.truncated() == "" {
 		return ErrIncomplete
 	}
 	if g.useFallback() {
@@ -372,6 +468,30 @@ func (g *gathered) stream(ctx context.Context, in io.Reader, out io.Writer) erro
 			begin()
 			e.emit("response.output_text.done", fields{"item_id": msgID, "output_index": index, "content_index": 0, "text": g.text.String()})
 			e.emit("response.content_part.done", fields{"item_id": msgID, "output_index": index, "content_index": 0, "part": item["content"].([]fields)[0]})
+		} else if item["type"] == "reasoning" {
+			ref := fields{"item_id": item["id"], "output_index": index, "summary_index": 0}
+			e.emit("response.output_item.added", fields{"output_index": index, "item": fields{"type": "reasoning", "id": item["id"], "summary": []any{}}})
+			ref["part"] = fields{"type": "summary_text", "text": ""}
+			e.emit("response.reasoning_summary_part.added", ref)
+			delete(ref, "part")
+			ref["delta"] = g.reasoning.String()
+			e.emit("response.reasoning_summary_text.delta", ref)
+			delete(ref, "delta")
+			ref["text"] = g.reasoning.String()
+			e.emit("response.reasoning_summary_text.done", ref)
+			delete(ref, "text")
+			ref["part"] = item["summary"].([]fields)[0]
+			e.emit("response.reasoning_summary_part.done", ref)
+		} else if item["type"] == "tool_search_call" {
+			e.emit("response.output_item.added", fields{"output_index": index, "item": item})
+		} else if item["type"] == "custom_tool_call" {
+			added := fields{"type": "custom_tool_call", "id": item["id"], "call_id": item["call_id"], "name": item["name"], "input": ""}
+			if ns, ok := item["namespace"]; ok {
+				added["namespace"] = ns
+			}
+			e.emit("response.output_item.added", fields{"output_index": index, "item": added})
+			e.emit("response.custom_tool_call_input.delta", fields{"output_index": index, "item_id": item["id"], "delta": item["input"]})
+			e.emit("response.custom_tool_call_input.done", fields{"output_index": index, "item_id": item["id"], "input": item["input"]})
 		} else {
 			added := fields{"id": item["id"], "type": "function_call", "call_id": item["call_id"], "name": item["name"], "arguments": "", "status": "in_progress"}
 			if ns, ok := item["namespace"]; ok {
@@ -383,7 +503,7 @@ func (g *gathered) stream(ctx context.Context, in io.Reader, out io.Writer) erro
 		}
 		e.emit("response.output_item.done", fields{"output_index": index, "item": item})
 	}
-	e.emit("response.completed", fields{"response": response})
+	e.emit("response."+response["status"].(string), fields{"response": response})
 	return e.err
 }
 
@@ -459,7 +579,7 @@ func ConvertChat(ctx context.Context, res *http.Response, in ExecutionRequest) (
 		return nil, ErrInvalidResponse
 	}
 	g := gathered{fallback: in.Options != nil && in.Options.Fallback, id: "resp_" + in.ExecutionID, model: meta.Model, created: time.Now().Unix()}
-	g.bridge.forward, g.bridge.reverse = bridge.forward, bridge.reverse
+	g.bridge = bridge
 	reply := &http.Response{StatusCode: 200, Header: make(http.Header), ContentLength: -1}
 	if meta.Stream {
 		rd, wr := io.Pipe()
@@ -481,7 +601,7 @@ func ConvertChat(ctx context.Context, res *http.Response, in ExecutionRequest) (
 	if err = g.complete(); err != nil {
 		return nil, err
 	}
-	if in.Operation == Responses && g.finish != "stop" && g.finish != "tool_calls" {
+	if in.Operation == Responses && g.finish != "stop" && g.finish != "tool_calls" && g.truncated() == "" {
 		return nil, ErrIncomplete
 	}
 	if in.Operation == ChatCompletions {

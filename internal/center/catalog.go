@@ -148,6 +148,13 @@ func (s *server) catalog(ctx context.Context, force bool, probe modelProbe) (cat
 			break
 		}
 		if result.Validate() == nil {
+			if result.Partial && s.catalogCache.UpdatedAt != nil {
+				view.Source = "stale"
+				view.Models = s.catalogCache.Models
+				view.UpdatedAt = s.catalogCache.UpdatedAt
+				view.Partial = true
+				break
+			}
 			at := time.Now().UTC()
 			view.UpdatedAt = &at
 			view.Models = result.Models
