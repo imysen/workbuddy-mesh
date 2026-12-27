@@ -52,6 +52,10 @@ func objects(data json.RawMessage, allowEmpty bool) ([]object, bool) {
 // ValidateRequest 是中控分配名额前和 Worker 发出请求前共同使用的入口。
 // 只读原始载荷；调用方发送原 JSON，不用此返回值重新序列化请求。
 func ValidateRequest(operation string, payload []byte) (Request, error) {
+	return validateRequest(operation, payload, nil)
+}
+
+func validateRequest(operation string, payload []byte, bridge *responseTools) (Request, error) {
 	if len(payload) > MaxRequestBytes {
 		return Request{}, ErrTooLarge
 	}
@@ -67,13 +71,59 @@ func ValidateRequest(operation string, payload []byte) (Request, error) {
 		return Request{}, ErrInvalidRequest
 	}
 	for k, v := range body {
-		if string(v) == "null" {
+		if string(v) == "null" && k != "tool_choice" {
+			if operation == Responses && member(k, "include", "client_metadata", "prompt_cache_key", "reasoning") {
+				continue
+			}
 			return Request{}, ErrInvalidRequest
 		}
 		switch k {
 		case "model":
+		case "include", "client_metadata":
+			// Responses client preferences, never forwarded to domestic Chat.
+			if operation != Responses {
+				return Request{}, ErrInvalidRequest
+			}
+		case "prompt_cache_key":
+			if v[0] != '"' {
+				return Request{}, ErrInvalidRequest
+			}
 		case "stream":
 			if json.Unmarshal(v, &req.Stream) != nil {
+				return Request{}, ErrInvalidRequest
+			}
+		case "parallel_tool_calls":
+			if string(v) != "true" && string(v) != "false" {
+				return Request{}, ErrInvalidRequest
+			}
+		case "stream_options":
+			var options object
+			if json.Unmarshal(v, &options) != nil {
+				return Request{}, ErrInvalidRequest
+			}
+			for name, flag := range options {
+				if !member(name, "include_usage", "include_obfuscation") || !member(string(flag), "true", "false") {
+					return Request{}, ErrInvalidRequest
+				}
+			}
+		case "tool_choice":
+			// Chat and Responses clients use both nested and flat function choices.
+			// The adapter extracts only the choice string, never the whole object.
+		case "reasoning_effort", "reasoningEffort":
+			if v[0] != '"' {
+				return Request{}, ErrInvalidRequest
+			}
+		case "reasoning":
+			var reasoning object
+			if operation != Responses || json.Unmarshal(v, &reasoning) != nil {
+				return Request{}, ErrInvalidRequest
+			}
+			if effort := reasoning["effort"]; len(effort) != 0 && effort[0] != '"' && string(effort) != "null" {
+				return Request{}, ErrInvalidRequest
+			}
+		case "thinking":
+			var thinking object
+			if json.Unmarshal(v, &thinking) != nil || len(thinking) != 1 || !member(text(thinking["type"]), "enabled", "disabled") {
 				return Request{}, ErrInvalidRequest
 			}
 		case "temperature":
@@ -83,7 +133,7 @@ func ValidateRequest(operation string, payload []byte) (Request, error) {
 			}
 		case "max_tokens", "max_completion_tokens", "max_output_tokens":
 			var limit int32
-			if (operation == Responses) != (k == "max_output_tokens") || json.Unmarshal(v, &limit) != nil || limit < 1 || (k == "max_tokens" && body["max_completion_tokens"] != nil) {
+			if (operation == Responses) != (k == "max_output_tokens") || json.Unmarshal(v, &limit) != nil || limit < 1 {
 				return Request{}, ErrInvalidRequest
 			}
 		case "top_p":
@@ -112,7 +162,7 @@ func ValidateRequest(operation string, payload []byte) (Request, error) {
 				return Request{}, ErrInvalidRequest
 			}
 		case "tools":
-			if !validTools(operation, v) {
+			if (operation == Responses && !bridge.walk(v, "")) || (operation == ChatCompletions && !validChatTools(v)) {
 				return Request{}, ErrInvalidRequest
 			}
 		case "messages":
@@ -146,17 +196,23 @@ func ValidateRequest(operation string, payload []byte) (Request, error) {
 		if !ok {
 			return Request{}, ErrInvalidRequest
 		}
+		hasMessage := false
 		for _, item := range items {
 			if !validResponseInput(item) {
 				return Request{}, ErrInvalidRequest
 			}
+			if !member(text(item["type"]), "reasoning", "item_reference") {
+				hasMessage = true
+			}
+		}
+		if !hasMessage {
+			return Request{}, ErrInvalidRequest
 		}
 	}
 	return req, nil
 }
 
-// 支持自定义函数；托管工具需要服务器状态，不属于这两个无状态接口。
-func validTools(op string, data json.RawMessage) bool {
+func validChatTools(data json.RawMessage) bool {
 	tools, ok := objects(data, true)
 	if !ok {
 		return false
@@ -165,22 +221,15 @@ func validTools(op string, data json.RawMessage) bool {
 		if text(tool["type"]) != "function" {
 			return false
 		}
-		if op == ChatCompletions {
-			var fn object
-			if len(tool) != 2 || json.Unmarshal(tool["function"], &fn) != nil {
-				return false
-			}
-			tool = fn
-		}
-		if strings.TrimSpace(text(tool["name"])) == "" {
+		var fn object
+		if len(tool) != 2 || json.Unmarshal(tool["function"], &fn) != nil {
 			return false
 		}
-		for key, val := range tool {
+		if strings.TrimSpace(text(fn["name"])) == "" {
+			return false
+		}
+		for key, val := range fn {
 			switch key {
-			case "type":
-				if op != Responses {
-					return false
-				}
 			case "name":
 			case "description":
 				if val[0] != '"' {
@@ -207,12 +256,20 @@ func validMessage(msg object, op string) bool {
 	for k, v := range msg {
 		switch k {
 		case "role":
+		case "id", "status", "phase":
+			if op != Responses {
+				return false
+			}
 		case "type":
 			if op != Responses || text(v) != "message" {
 				return false
 			}
 		case "name":
 			if op != ChatCompletions || text(v) == "" {
+				return false
+			}
+		case "reasoning_content", "reasoning":
+			if role != "assistant" || op != ChatCompletions || (v[0] != '"' && string(v) != "null") {
 				return false
 			}
 		case "content":
@@ -226,10 +283,10 @@ func validMessage(msg object, op string) bool {
 			for _, part := range parts {
 				kind := text(part["type"])
 				payload := part["text"]
-				if len(part) != 2 || len(payload) == 0 || payload[0] != '"' {
+				if op == ChatCompletions && len(part) != 2 || len(payload) == 0 || payload[0] != '"' {
 					return false
 				}
-				if op == ChatCompletions && kind != "text" || op == Responses && kind != "input_text" && !(role == "assistant" && kind == "output_text") {
+				if op == ChatCompletions && kind != "text" || op == Responses && !member(kind, "input_text", "text", "output_text", "summary_text") {
 					return false
 				}
 			}
@@ -263,9 +320,11 @@ func validResponseInput(item object) bool {
 	case "", "message":
 		return slices.Contains([]string{"system", "developer", "user", "assistant"}, text(item["role"])) && validMessage(item, Responses)
 	case "function_call":
-		return len(item) == 4 && text(item["call_id"]) != "" && text(item["name"]) != "" && text(item["arguments"]) != ""
+		return text(item["call_id"]) != "" && text(item["name"]) != "" && text(item["arguments"]) != ""
 	case "function_call_output":
-		return len(item) == 3 && text(item["call_id"]) != "" && len(item["output"]) != 0 && item["output"][0] == '"'
+		return text(item["call_id"]) != "" && len(item["output"]) != 0
+	case "reasoning", "item_reference":
+		return true
 	default:
 		return false
 	}

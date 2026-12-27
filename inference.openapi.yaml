@@ -66,7 +66,7 @@ paths:
     post:
       operationId: createResponse
       summary: 创建无服务器端会话存储的 Responses 请求
-      description: 客户端携带完整输入；不支持 previous_response_id、托管工具或后台任务时显式拒绝，不能静默丢弃参数。
+      description: 客户端携带完整输入；不支持 previous_response_id 或后台任务。namespace 函数可调用，web_search、web_search_preview 和 image_generation 仅兼容声明，不执行。
       parameters:
         - {$ref: '#/components/parameters/Session'}
         - {$ref: '#/components/parameters/Idempotency'}
@@ -112,10 +112,10 @@ components:
         - {$ref: '#/components/schemas/Generation'}
         - type: object
           required: [messages]
-          not: {required: [max_tokens, max_completion_tokens]}
           properties:
+            prompt_cache_key: {type: string, description: 非空时原值转发给上游。}
             max_tokens: {type: integer, minimum: 1, maximum: 2147483647}
-            max_completion_tokens: {type: integer, minimum: 1, maximum: 2147483647}
+            max_completion_tokens: {type: integer, minimum: 1, maximum: 2147483647, description: 转为 max_tokens；两者同时出现时优先显式 max_tokens。}
             stop:
               oneOf:
                 - {type: string, minLength: 1, maxLength: 4096}
@@ -143,6 +143,15 @@ components:
           required: [input]
           properties:
             max_output_tokens: {type: integer, minimum: 1, maximum: 2147483647}
+            instructions: {type: string}
+            include: {description: 接受客户端选项，不转发至上游。}
+            client_metadata: {description: 接受客户端元数据，不转发至上游。}
+            prompt_cache_key: {type: [string, 'null'], description: 非空时原值转发给上游。}
+            reasoning:
+              type: [object, 'null']
+              description: 只转换 effort；其他推理选项不发往上游。
+              properties:
+                effort: {type: [string, 'null']}
             input:
               oneOf:
                 - {type: string, minLength: 1}
@@ -157,6 +166,27 @@ components:
       properties:
         model: {type: string, minLength: 1, maxLength: 160}
         stream: {type: boolean, default: false}
+        stream_options:
+          type: object
+          additionalProperties: false
+          properties:
+            include_usage: {type: boolean}
+            include_obfuscation: {type: boolean}
+        parallel_tool_calls: {type: boolean}
+        tool_choice:
+          description: 接受字符串和 Chat 或 Responses 形式的函数选择。none 不发送工具定义。
+          oneOf:
+            - {type: string}
+            - {type: object}
+            - {type: 'null'}
+        reasoning_effort: {type: string}
+        reasoningEffort: {type: string}
+        thinking:
+          type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: {enum: [enabled, disabled]}
         tools: {type: array, items: {type: object}}
         temperature: {type: number, minimum: 0, maximum: 2}
         top_p: {type: number, minimum: 0, maximum: 1}

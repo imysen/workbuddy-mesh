@@ -10,9 +10,9 @@ import (
 	p "workbuddymesh/internal/protocol"
 )
 
-func profileClient(t *testing.T, user, profile string) workBuddy {
+func profileClient(t *testing.T, user, profile string) *workBuddy {
 	t.Helper()
-	return workBuddy{&http.Client{Transport: lookupFunc(func(r *http.Request) (*http.Response, error) {
+	return &workBuddy{client: &http.Client{Transport: lookupFunc(func(r *http.Request) (*http.Response, error) {
 		var body string
 		switch r.URL.Path {
 		case "/v2/plugin/auth/token", "/v2/plugin/auth/token/refresh":

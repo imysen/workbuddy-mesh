@@ -12,7 +12,7 @@ func TestBoundedReviewAndErasure(t *testing.T) {
 	e, _, _ := workerFixture(t)
 	a := e.state.Accounts["A"]
 	x := new(catalogFixture)
-	e.adapter = workBuddy{&http.Client{Transport: x}}
+	e.adapter = &workBuddy{client: &http.Client{Transport: x}}
 	a.failAt(failure{"authorizationRequired", 403, 0}, "quota")
 	e.maintain(t.Context(), "A")
 	if a.State != "auth_pending" || x.billing.Load() != 0 {
@@ -62,7 +62,7 @@ func TestPartialModelReviewStops(t *testing.T) {
 	e, _, _ := workerFixture(t)
 	a := e.state.Accounts["A"]
 	x := new(catalogFixture)
-	e.adapter = workBuddy{&http.Client{Transport: x}}
+	e.adapter = &workBuddy{client: &http.Client{Transport: x}}
 	a.failAt(failure{"authorizationRequired", 403, 0}, "models")
 	a.RetryAt = time.Time{}
 	e.maintain(t.Context(), "A")
@@ -76,7 +76,7 @@ func TestRefreshEvidence(t *testing.T) {
 		status, code int
 		want         string
 	}{{403, 12153, "sessionDead"}, {401, 0, "renewRejected"}, {502, 0, "refreshUnknown"}} {
-		w := workBuddy{&http.Client{Transport: wbReply{tc.status, tc.code}}}
+		w := &workBuddy{client: &http.Client{Transport: wbReply{tc.status, tc.code}}}
 		_, f := w.Refresh(t.Context(), credential{RefreshToken: "fixture"})
 		if f.code != tc.want {
 			t.Fatal(f)

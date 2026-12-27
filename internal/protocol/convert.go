@@ -17,7 +17,13 @@ type fields = map[string]any
 // ChatPayload translates only the subset checked by ValidateRequest. The
 // domestic provider streams Chat chunks even for a non-streaming caller.
 func ChatPayload(op string, payload []byte) ([]byte, error) {
-	if _, err := ValidateRequest(op, payload); err != nil {
+	return ChatPayloadWithEfforts(op, payload, nil)
+}
+
+// ChatPayloadWithEfforts uses the WorkBuddy directory already fetched by this worker.
+func ChatPayloadWithEfforts(op string, payload []byte, catalog map[string]EffortProfile) ([]byte, error) {
+	var bridge responseTools
+	if _, err := validateRequest(op, payload, &bridge); err != nil {
 		return nil, err
 	}
 	var req fields
@@ -27,44 +33,71 @@ func ChatPayload(op string, payload []byte) ([]byte, error) {
 		return nil, err
 	}
 	req["stream"] = true
+	if req["prompt_cache_key"] == nil || req["prompt_cache_key"] == "" {
+		delete(req, "prompt_cache_key")
+	}
+	if _, ok := req["stream_options"]; !ok {
+		req["stream_options"] = fields{"include_usage": true}
+	}
+	if limit, ok := req["max_completion_tokens"]; ok {
+		if _, explicit := req["max_tokens"]; !explicit {
+			req["max_tokens"] = limit
+		}
+		delete(req, "max_completion_tokens")
+	}
 	if op == Responses {
+		delete(req, "include")
+		delete(req, "client_metadata")
+		if reasoning, ok := req["reasoning"].(fields); ok {
+			if effort, ok := reasoning["effort"].(string); ok {
+				req["reasoning_effort"] = effort
+			}
+		}
+		delete(req, "reasoning")
 		if v, ok := req["max_output_tokens"]; ok {
 			req["max_tokens"] = v
 			delete(req, "max_output_tokens")
 		}
-		var messages []fields
+		var messages []any
 		switch items := req["input"].(type) {
 		case string:
-			messages = []fields{{"role": "user", "content": items}}
+			messages = []any{fields{"role": "user", "content": items}}
 		case []any:
 			for _, raw := range items {
 				v := raw.(fields)
 				switch v["type"] {
+				case "reasoning", "item_reference":
+					continue
 				case "function_call":
-					call := fields{"type": "function", "id": v["call_id"], "function": fields{"name": v["name"], "arguments": v["arguments"]}}
-					if n := len(messages); n > 0 && messages[n-1]["tool_calls"] != nil {
-						messages[n-1]["tool_calls"] = append(messages[n-1]["tool_calls"].([]fields), call)
+					call := fields{"type": "function", "id": v["call_id"], "function": fields{"name": bridge.outbound(v), "arguments": v["arguments"]}}
+					if n := len(messages); n > 0 && messages[n-1].(fields)["tool_calls"] != nil {
+						last := messages[n-1].(fields)
+						last["tool_calls"] = append(last["tool_calls"].([]fields), call)
 					} else {
 						messages = append(messages, fields{"role": "assistant", "content": nil, "tool_calls": []fields{call}})
 					}
 				case "function_call_output":
-					messages = append(messages, fields{"role": "tool", "content": v["output"], "tool_call_id": v["call_id"]})
+					messages = append(messages, fields{"role": "tool", "content": responseToolOutput(v["output"]), "tool_call_id": v["call_id"]})
 				default:
-					delete(v, "type")
 					if parts, ok := v["content"].([]any); ok {
-						for _, part := range parts {
-							part.(fields)["type"] = "text"
+						for i, part := range parts {
+							parts[i] = fields{"type": "text", "text": part.(fields)["text"]}
 						}
 					}
-					messages = append(messages, v)
+					messages = append(messages, fields{"role": v["role"], "content": v["content"]})
 				}
 			}
 		}
-		if tools, ok := req["tools"].([]any); ok {
-			for i, v := range tools {
-				fn := v.(fields)
-				delete(fn, "type")
-				tools[i] = fields{"type": "function", "function": fn}
+		delete(req, "tools")
+		if len(bridge.tools) > 0 {
+			req["tools"] = bridge.tools
+		}
+		if choice, ok := req["tool_choice"].(fields); ok && choice["type"] == "function" {
+			if fn, ok := choice["function"].(fields); ok {
+				choice = fn
+			}
+			if name := bridge.outbound(choice); name != "" {
+				choice["name"] = name
 			}
 		}
 		req["messages"] = messages
@@ -72,6 +105,8 @@ func ChatPayload(op string, payload []byte) ([]byte, error) {
 		delete(req, "background")
 		delete(req, "store")
 	}
+	normalizeToolChoice(req)
+	normalizeReasoning(req, catalog)
 	return json.Marshal(req)
 }
 
@@ -100,6 +135,7 @@ type chatChoice struct {
 	Message *chatDelta `json:"message,omitempty"`
 }
 type gathered struct {
+	bridge            responseTools
 	fallback          bool
 	id, model, finish string
 	created           int64
@@ -216,7 +252,12 @@ func (g *gathered) result(op string, u *Usage) fields {
 			output = append(output, fields{"id": "msg_" + g.id, "type": "message", "role": "assistant", "status": "completed", "content": []fields{{"type": "output_text", "text": g.text.String(), "annotations": []any{}}}})
 		}
 		for i, c := range g.calls {
-			output = append(output, fields{"id": fmt.Sprintf("fc_%s_%d", g.id, i), "type": "function_call", "status": "completed", "call_id": c.ID, "name": c.Function.Name, "arguments": c.Function.Arguments})
+			fn := g.bridge.restore(c.Function.Name)
+			item := fields{"id": fmt.Sprintf("fc_%s_%d", g.id, i), "type": "function_call", "status": "completed", "call_id": c.ID, "name": fn.name, "arguments": c.Function.Arguments}
+			if fn.namespace != "" {
+				item["namespace"] = fn.namespace
+			}
+			output = append(output, item)
 		}
 		result["output"] = output
 	}
@@ -332,7 +373,11 @@ func (g *gathered) stream(ctx context.Context, in io.Reader, out io.Writer) erro
 			e.emit("response.output_text.done", fields{"item_id": msgID, "output_index": index, "content_index": 0, "text": g.text.String()})
 			e.emit("response.content_part.done", fields{"item_id": msgID, "output_index": index, "content_index": 0, "part": item["content"].([]fields)[0]})
 		} else {
-			e.emit("response.output_item.added", fields{"output_index": index, "item": fields{"id": item["id"], "type": "function_call", "call_id": item["call_id"], "name": item["name"], "arguments": "", "status": "in_progress"}})
+			added := fields{"id": item["id"], "type": "function_call", "call_id": item["call_id"], "name": item["name"], "arguments": "", "status": "in_progress"}
+			if ns, ok := item["namespace"]; ok {
+				added["namespace"] = ns
+			}
+			e.emit("response.output_item.added", fields{"output_index": index, "item": added})
 			e.emit("response.function_call_arguments.delta", fields{"output_index": index, "item_id": item["id"], "delta": item["arguments"]})
 			e.emit("response.function_call_arguments.done", fields{"output_index": index, "item_id": item["id"], "arguments": item["arguments"], "name": item["name"]})
 		}
@@ -404,7 +449,8 @@ func (g *gathered) chatStream(ctx context.Context, in io.Reader, out io.Writer) 
 }
 
 func ConvertChat(ctx context.Context, res *http.Response, in ExecutionRequest) (*http.Response, error) {
-	meta, err := ValidateRequest(in.Operation, in.Payload)
+	var bridge responseTools
+	meta, err := validateRequest(in.Operation, in.Payload, &bridge)
 	if err != nil {
 		return nil, err
 	}
@@ -413,6 +459,7 @@ func ConvertChat(ctx context.Context, res *http.Response, in ExecutionRequest) (
 		return nil, ErrInvalidResponse
 	}
 	g := gathered{fallback: in.Options != nil && in.Options.Fallback, id: "resp_" + in.ExecutionID, model: meta.Model, created: time.Now().Unix()}
+	g.bridge.forward, g.bridge.reverse = bridge.forward, bridge.reverse
 	reply := &http.Response{StatusCode: 200, Header: make(http.Header), ContentLength: -1}
 	if meta.Stream {
 		rd, wr := io.Pipe()

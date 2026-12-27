@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	p "workbuddymesh/internal/protocol"
 )
@@ -23,12 +24,16 @@ import (
 const loginOrigin = "https://copilot.tencent.com"
 const workOrigin = "https://www.workbuddy.cn"
 
-type workBuddy struct{ client *http.Client }
+type workBuddy struct {
+	client *http.Client
+	// Published catalogs are immutable: a chat never waits for a directory refresh.
+	efforts atomic.Pointer[map[string]p.EffortProfile]
+}
 
 func init() {
-	official = workBuddy{&http.Client{Transport: &http.Transport{TLSHandshakeTimeout: 7 * time.Second, ResponseHeaderTimeout: 90 * time.Second, IdleConnTimeout: 30 * time.Second, MaxResponseHeaderBytes: 32 << 10}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	official = &workBuddy{client: &http.Client{Transport: &http.Transport{TLSHandshakeTimeout: 7 * time.Second, ResponseHeaderTimeout: 90 * time.Second, IdleConnTimeout: 30 * time.Second, MaxResponseHeaderBytes: 32 << 10}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
-func (w workBuddy) request(ctx context.Context, method, endpoint string, c credential, data []byte) (*http.Response, failure) {
+func (w *workBuddy) request(ctx context.Context, method, endpoint string, c credential, data []byte) (*http.Response, failure) {
 	return w.send(ctx, method, endpoint, c, data, p.ExecutionRequest{})
 }
 
@@ -40,7 +45,7 @@ func chatTransport(h2 bool) *http.Transport {
 	protocols.SetHTTP2(h2)
 	return &http.Transport{Protocols: protocols, TLSHandshakeTimeout: 7 * time.Second, IdleConnTimeout: 30 * time.Second, MaxResponseHeaderBytes: 32 << 10}
 }
-func (w workBuddy) send(ctx context.Context, method, endpoint string, c credential, data []byte, in p.ExecutionRequest) (*http.Response, failure) {
+func (w *workBuddy) send(ctx context.Context, method, endpoint string, c credential, data []byte, in p.ExecutionRequest) (*http.Response, failure) {
 	compressed := in.Options != nil && in.Options.Gzip && len(data) > 64<<10
 	if compressed {
 		var buf bytes.Buffer
@@ -155,7 +160,7 @@ func retryDelay(res *http.Response, f failure) failure {
 	}
 	return f
 }
-func (w workBuddy) read(ctx context.Context, method, endpoint string, c credential, data []byte, out any) failure {
+func (w *workBuddy) read(ctx context.Context, method, endpoint string, c credential, data []byte, out any) failure {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	res, f := w.request(ctx, method, endpoint, c, data)
@@ -221,7 +226,7 @@ func scanExpired(message string) bool {
 	return false
 }
 
-func (w workBuddy) Begin(ctx context.Context, _ p.AuthorizationRequest) (string, []byte, failure) {
+func (w *workBuddy) Begin(ctx context.Context, _ p.AuthorizationRequest) (string, []byte, failure) {
 	var auth struct{ State, AuthURL string }
 	f := w.read(ctx, "POST", loginOrigin+"/v2/plugin/auth/state?platform=workbuddy", credential{}, []byte("{}"), &auth)
 	if f.code != "" {
@@ -245,7 +250,7 @@ func (g wbGrant) grant(uid string) (credential, failure) {
 	expiry := time.Now().UTC().Add(time.Second * time.Duration(g.ExpiresIn))
 	return credential{Subject: uid, AccessToken: g.AccessToken, RefreshToken: g.RefreshToken, ExpiresAt: &expiry}, failure{}
 }
-func (w workBuddy) Poll(ctx context.Context, opaque []byte) (*credential, failure) {
+func (w *workBuddy) Poll(ctx context.Context, opaque []byte) (*credential, failure) {
 	if len(opaque) == 0 {
 		return nil, failure{"authorizationExpired", 403, 0}
 	}
@@ -276,7 +281,7 @@ func (w workBuddy) Poll(ctx context.Context, opaque []byte) (*credential, failur
 	c.Nickname = user.displayName()
 	return &c, failure{}
 }
-func (w workBuddy) Refresh(ctx context.Context, c credential) (credential, failure) {
+func (w *workBuddy) Refresh(ctx context.Context, c credential) (credential, failure) {
 	if c.RefreshToken == "" {
 		return credential{}, failure{"authorizationExpired", 403, 0}
 	}
@@ -347,6 +352,7 @@ type catalogPayload struct {
 		Disabled, Hidden bool
 		MaxOutputTokens  int64
 		Tags             []string
+		Reasoning        json.RawMessage
 	}
 	Agents []struct {
 		Name   string
@@ -354,7 +360,7 @@ type catalogPayload struct {
 	}
 }
 
-func (data catalogPayload) visible(enterprise bool) []string {
+func (data catalogPayload) visible(enterprise bool, efforts map[string]p.EffortProfile) []string {
 	allowed := map[string]bool{}
 	for _, agent := range data.Agents {
 		if !enterprise || agent.Name == "cli" {
@@ -375,6 +381,21 @@ func (data catalogPayload) visible(enterprise bool) []string {
 		}
 		if raw := strings.TrimPrefix(m.ID, "cn:"); p.ValidModel(raw) {
 			ids = append(ids, raw)
+			// Optional metadata must not make an otherwise valid catalog unusable.
+			var reasoning struct {
+				SupportedEfforts      []string
+				DefaultEffort, Effort string
+			}
+			if _, seen := efforts[raw]; seen || len(m.Reasoning) == 0 || json.Unmarshal(m.Reasoning, &reasoning) != nil {
+				continue
+			}
+			def := reasoning.DefaultEffort
+			if def == "" {
+				def = reasoning.Effort
+			}
+			if len(reasoning.SupportedEfforts) > 0 || def != "" {
+				efforts[raw] = p.EffortProfile{Supported: reasoning.SupportedEfforts, Default: def}
+			}
 		}
 	}
 	return ids
@@ -387,27 +408,28 @@ func stopCatalog(code string) bool {
 	}
 	return false
 }
-func (w workBuddy) Models(ctx context.Context, c credential) (p.CatalogResult, failure) {
+func (w *workBuddy) Models(ctx context.Context, c credential) (p.CatalogResult, failure) {
 	ctx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
 	defer cancel()
 	// Both endpoints are scoped to the same credential. Only CLI models from the personal endpoint qualify.
 	var wg sync.WaitGroup
-	var ids [2][]string
+	var catalogs [2]catalogPayload
 	var failures [2]failure
 	for i, path := range []string{"/v3/config", "/console/enterprises/personal/models"} {
 		wg.Go(func() {
-			var cfg catalogPayload
-			failures[i] = w.read(ctx, "GET", workOrigin+path, c, nil, &cfg)
-			if failures[i].code == "" {
-				ids[i] = cfg.visible(i == 1)
-			}
+			failures[i] = w.read(ctx, "GET", workOrigin+path, c, nil, &catalogs[i])
 		})
 	}
 	wg.Wait()
 	var out p.CatalogResult
-	for _, f := range failures {
+	var ids [2][]string
+	efforts := make(map[string]p.EffortProfile)
+	for i, f := range failures {
 		if terminalAuth(f.code) {
 			return out, f
+		}
+		if f.code == "" {
+			ids[i] = catalogs[i].visible(i == 1, efforts)
 		}
 	}
 	out.Partial = len(ids[0]) == 0 || len(ids[1]) == 0
@@ -432,10 +454,13 @@ func (w workBuddy) Models(ctx context.Context, c credential) (p.CatalogResult, f
 	}
 	slices.Sort(out.Models)
 	out.Models = slices.Compact(out.Models)
+	if len(efforts) > 0 {
+		w.efforts.Store(&efforts)
+	}
 	return out, failure{}
 }
 
-func (w workBuddy) Quota(ctx context.Context, c credential) ([]p.Package, *time.Time, failure) {
+func (w *workBuddy) Quota(ctx context.Context, c credential) ([]p.Package, *time.Time, failure) {
 	now := time.Now().In(cnZone)
 	packs := []p.Package{}
 	for page := 1; page <= 20; page++ {
@@ -481,8 +506,12 @@ func (b *timedBody) Close() error { defer b.cancel(nil); return b.Closer.Close()
 
 var errFirstFrame = errors.New("首帧超时")
 
-func (w workBuddy) Execute(ctx context.Context, c credential, in p.ExecutionRequest) (*http.Response, failure) {
-	body, err := p.ChatPayload(in.Operation, in.Payload)
+func (w *workBuddy) Execute(ctx context.Context, c credential, in p.ExecutionRequest) (*http.Response, failure) {
+	var catalog map[string]p.EffortProfile
+	if snapshot := w.efforts.Load(); snapshot != nil {
+		catalog = *snapshot
+	}
+	body, err := p.ChatPayloadWithEfforts(in.Operation, in.Payload, catalog)
 	if err != nil {
 		return nil, failure{"invalidRequest", 400, 0}
 	}

@@ -97,7 +97,7 @@ func (x chatFixture) RoundTrip(r *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
 }
 func TestChatOptionsAndCache(t *testing.T) {
-	wb := workBuddy{&http.Client{Transport: chatFixture{t}}}
+	wb := &workBuddy{client: &http.Client{Transport: chatFixture{t}}}
 	for _, op := range []string{p.ChatCompletions, p.Responses} {
 		for _, stream := range []bool{true, false} {
 			in := testOrder("chat")

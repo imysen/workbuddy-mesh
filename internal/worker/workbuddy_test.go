@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,13 +26,13 @@ func TestWBEnvelopeError(t *testing.T) {
 		status, code int
 		want         string
 	}{{200, 12153, "sessionDead"}, {200, 11212, "authorizationExpired"}, {200, 12005, "accountRestricted"}, {403, 12005, "accountRestricted"}, {429, 0, "upstreamQueued"}, {402, 0, "quotaExhausted"}, {200, 11217, "upstreamError"}} {
-		w := workBuddy{&http.Client{Transport: wbReply{tc.status, tc.code}}}
+		w := &workBuddy{client: &http.Client{Transport: wbReply{tc.status, tc.code}}}
 		if r, f := w.Execute(context.Background(), credential{}, in); r != nil || f.code != tc.want {
 			t.Errorf("%d/%d classified as %s", tc.status, tc.code, f.code)
 		}
 	}
 	for _, code := range []int{11217, 12151} {
-		w := workBuddy{&http.Client{Transport: wbReply{200, code}}}
+		w := &workBuddy{client: &http.Client{Transport: wbReply{200, code}}}
 		if c, f := w.Poll(context.Background(), []byte("local")); c != nil || f.code != "" {
 			t.Errorf("waiting for scan: %v", f)
 		}
@@ -73,7 +74,7 @@ func (x *catalogFixture) RoundTrip(req *http.Request) (*http.Response, error) {
 func TestCatalogSeparatedFromBilling(t *testing.T) {
 	e, _, _ := workerFixture(t)
 	x := new(catalogFixture)
-	e.adapter = workBuddy{&http.Client{Transport: x}}
+	e.adapter = &workBuddy{client: &http.Client{Transport: x}}
 	a := e.state.Accounts["A"]
 	expires := time.Now().Add(time.Hour)
 	a.Secret.ExpiresAt = &expires
@@ -104,6 +105,62 @@ func TestCatalogSeparatedFromBilling(t *testing.T) {
 	}
 }
 
+func TestCatalogEffortOverridesReachChat(t *testing.T) {
+	var reads atomic.Int32
+	var got string
+	client := &http.Client{Transport: lookupFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v2/chat/completions" {
+			var body struct {
+				Effort string `json:"reasoning_effort"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			got = body.Effort
+			// Only the outbound body matters here, no stream is needed.
+			return wbReply{503, 1}.RoundTrip(r)
+		}
+		var data string
+		if reads.Add(1) > 2 {
+			data = `{"models":[{"id":"deepseek-test","reasoning":false}]}`
+		} else if r.URL.Path == "/v3/config" {
+			data = `{"models":[{"id":"cn:deepseek-test","reasoning":{"supportedEfforts":["low","medium"],"defaultEffort":"low","effort":"high"}}]}`
+		} else {
+			data = `{"models":[{"id":"deepseek-test","reasoning":{"supportedEfforts":["high"]}},{"id":"deepseek-second","reasoning":{"effort":"minimal"}}],"agents":[{"name":"cli","models":["deepseek-test","deepseek-second"]}]}`
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"code":0,"data":` + data + `}`))}, nil
+	})}
+	w := &workBuddy{client: client}
+	chat := func(adapter *workBuddy, model, effort, want string) {
+		t.Helper()
+		in := testOrder("catalog")
+		body := map[string]any{"model": model, "messages": []map[string]string{{"role": "user", "content": "test"}}}
+		if effort != "" {
+			body["reasoning_effort"] = effort
+		}
+		in.Payload, _ = json.Marshal(body)
+		got = ""
+		adapter.Execute(t.Context(), credential{}, in)
+		if got != want {
+			t.Errorf("%s: requested %q, got %q, want %q", model, effort, got, want)
+		}
+	}
+	if _, f := w.Models(t.Context(), credential{}); f.code != "" {
+		t.Fatal(f)
+	}
+	chat(w, "deepseek-test", "high", "medium")
+	chat(w, "deepseek-test", "", "low")
+	chat(w, "deepseek-second", "", "minimal")
+	chat(&workBuddy{client: client}, "deepseek-test", "high", "high")
+	if _, f := w.Models(t.Context(), credential{}); f.code != "" {
+		t.Fatal(f)
+	}
+	chat(w, "deepseek-test", "high", "medium")
+	if reads.Load() != 4 {
+		t.Fatal("unexpected catalog lookup during chat")
+	}
+}
+
 func TestScanExpiryAndAbandonment(t *testing.T) {
 	e, _, _ := workerFixture(t)
 	task := &authorization{Request: p.AuthorizationRequest{Epoch: 1}, Opaque: []byte("local"), Progress: p.AuthorizationProgress{Status: "pending", ExpiresAt: time.Now().Add(time.Second * 30), VerificationURI: "https://www.workbuddy.cn/login?state=local"}}
@@ -114,7 +171,7 @@ func TestScanExpiryAndAbandonment(t *testing.T) {
 	if time.Until(task.Progress.ExpiresAt) < 9*time.Minute {
 		t.Fatal("active scan was not renewed")
 	}
-	e.adapter = workBuddy{&http.Client{Transport: wbReply{410, 1}}}
+	e.adapter = &workBuddy{client: &http.Client{Transport: wbReply{410, 1}}}
 	e.poll(t.Context(), "scan")
 	if task.Progress.Status != "expired" || task.Progress.VerificationURI != "" || len(task.Opaque) > 0 {
 		t.Fatal("upstream expiry must clear QR before local deadline")
@@ -126,7 +183,7 @@ func TestScanExpiryAndAbandonment(t *testing.T) {
 		t.Fatal("abandoned task revived or misreported as upstream expiry")
 	}
 	for code, want := range map[int]string{12005: "licenseSeatLimit", 11212: "licenseExpired", 11216: "trialExpired"} {
-		w := workBuddy{&http.Client{Transport: wbReply{200, code}}}
+		w := &workBuddy{client: &http.Client{Transport: wbReply{200, code}}}
 		if _, f := w.Poll(t.Context(), []byte("local")); f.code != want {
 			t.Errorf("%d: got %s", code, f.code)
 		}

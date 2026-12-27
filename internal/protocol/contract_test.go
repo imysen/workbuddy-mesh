@@ -147,7 +147,7 @@ func TestRequestBoundaries(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, field := range []string{`"nodeId":"worker"`, `"accountRef":"acct"`, `"upstream":"https://example.invalid"`, `"authorization":"private"`, `"api_key":"private"`, `"ownerEpoch":2`, `"stream":null`, `"model":"m2"`, `"store":true`, `"background":true`, `"previous_response_id":null`, `"tools":[{"type":"web_search"}]`, `"temperature":2.1`, `"messages":[]`, `"input":"duplicate"`} {
+	for _, field := range []string{`"nodeId":"worker"`, `"accountRef":"acct"`, `"upstream":"https://example.invalid"`, `"authorization":"private"`, `"api_key":"private"`, `"ownerEpoch":2`, `"stream":null`, `"model":"m2"`, `"store":true`, `"background":true`, `"previous_response_id":null`, `"tools":[{"type":"namespace","name":"broken","tools":[{"type":"function"}]}]`, `"temperature":2.1`, `"messages":[]`, `"input":"duplicate"`} {
 		payload := []byte(`{"model":"m","input":"hi",` + field + `}`)
 		if _, err := ValidateRequest(Responses, payload); !errors.Is(err, ErrInvalidRequest) {
 			t.Error("accepted forbidden request member", field)

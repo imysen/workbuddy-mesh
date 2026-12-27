@@ -56,7 +56,7 @@ func (a wbAccount) displayName() string {
 
 // Like WorkBuddy2API's manual profile sync, never refresh credentials or
 // change account health just because the web profile is unavailable.
-func (w workBuddy) Profile(ctx context.Context, c credential) string {
+func (w *workBuddy) Profile(ctx context.Context, c credential) string {
 	res, f := w.request(ctx, http.MethodGet, workOrigin+"/console/account", credential{AccessToken: c.AccessToken}, nil)
 	if f.code != "" {
 		return ""

@@ -36,7 +36,7 @@ func TestPromptRulesThroughWorkerConversion(t *testing.T) {
 		if json.Unmarshal(out, &req) != nil || len(req.Messages) != 6 {
 			t.Fatal("incorrect number of messages", op)
 		}
-		for i, role := range []string{"system", "developer", "system", "user", "assistant", "tool"} {
+		for i, role := range []string{"system", "system", "system", "user", "assistant", "tool"} {
 			if promptText(req.Messages[i]["role"]) != role {
 				t.Fatal("order", op, i)
 			}

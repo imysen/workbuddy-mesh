@@ -29,11 +29,16 @@ curl -fsS "$MESH_BASE/models" -H "Authorization: Bearer $MESH_TOKEN"
 | 项目 | 支持范围 |
 |---|---|
 | 通用 | `model`，可选 `stream`、`temperature`（0–2）、`top_p`（0–1）、自定义函数 `tools`。不支持的参数、重复键及错误类型返回 400。 |
-| Chat 可选 | 正整数 `max_tokens` 和 `max_completion_tokens` 二选一；`stop` 为非空字符串或 1–4 个非空字符串，每个最多 4096 字节；`response_format` 仅支持 type 为 text 或 json_object。 |
-| Responses 可选 | 正整数 `max_output_tokens` 转换为 `max_tokens`。参数通过本地校验不代表所有上游模型都支持。 |
-| Chat | 非空 `messages`。文本、文本分块、函数调用及 `tool_call_id` 结果。支持 system、developer、user、assistant、tool。 |
+| Chat 可选 | 正整数 `max_completion_tokens` 转为 `max_tokens`，两者同时提供时优先后者；`stop` 为非空字符串或 1–4 个非空字符串，每个最多 4096 字节；`response_format` 仅支持 type 为 text 或 json_object。 |
+| 工具选择 | 保留布尔 `parallel_tool_calls`。保留 `tool_choice` 的 auto、required 或函数名；扁平和嵌套 function 对象均转为函数名，缺名称回到 auto。none 同时移除工具声明和选择字段，未识别的选择对象不发往上游。 |
+| 流式用量 | Worker 向上游请求流式输出；未传 `stream_options` 时补 `{"include_usage":true}`，显式 false 保留。客户端是否接收流仍取决于客户端的 `stream`。 |
+| 推理档位 | 接受 `reasoning_effort`、`reasoningEffort` 及 Responses 的 `reasoning.effort`。按当前 Worker 已有目录取不超过请求的最高支持档，全部更高时使用最低档；未知档位或缺少能力数据时保留请求值。DeepSeek 未指定档位时使用目录默认值或 high；off、none、disabled 关闭推理。 |
+| 缓存与客户端选项 | 非空 `prompt_cache_key` 按原值发给上游，不保证缓存命中。Responses 的 `include`、`client_metadata` 由适配器忽略，不发给上游，也不生成加密推理内容。正整数 `max_output_tokens` 转换为 `max_tokens`。 |
+| Responses 工具 | `namespace` 内的函数按声明顺序展开，同名函数分配不同名称。指定工具、历史调用、流式及非流式返回共享同一映射；返回时恢复原名和 `namespace`。`web_search`、`web_search_preview`、`image_generation` 声明会被跳过，不执行搜索或绘图。 |
+| Chat | 非空 `messages`。文本、文本分块、函数调用及 `tool_call_id` 结果。支持 system、developer、user、assistant、tool。Worker 在发送前将 developer 转成 system，并处理 assistant 历史中的 `reasoning_content` 与 `reasoning`。 |
 | Responses | `input` 为文本或消息数组，顶层 `instructions` 字符串由中控转换为首条 system 消息，支持 `input_text`、助手的 `output_text`、`function_call` 和 `function_call_output`。`store` 和 `background` 只能省略或设为 false。由节点转为单次流式 Chat 请求。 |
-| 不包含 | 国际版、托管工具、多模态、文件、`previous_response_id`、异步任务、持久化会话内容。不能假设所有 SDK 默认选项均受支持。 |
+| Responses 历史 | 接受带 id、status、phase 的消息及带 namespace 的函数调用。工具结果可以为字符串或文本块数组。跳过 `reasoning` 和 `item_reference`，客户端需提供完整的消息和工具历史。 |
+| 不包含 | 国际版、托管工具执行、多模态、文件、`previous_response_id`、异步任务、持久化会话内容。不能假设所有 SDK 默认选项均受支持。 |
 | 限制 | 客户端请求上限可配置为 1–4 MiB，事件 1 MiB，聚合内容或 JSON 结果 16 MiB。单账号默认 3 个在途，可调；旧版 Worker 默认串行，节点最多 8 个。 |
 
 `X-Session-ID` 仅在相同密钥和模型下提供粘性选择，原账号失效后重新选择。`Idempotency-Key` 以密钥为作用域，两个请求头非空且最多 128 字节。派单登记成功后 24 小时内重复幂等键返回 409 和原 `X-Request-ID`，不会缓存或重放对话正文。已开始的流若中断，客户端需要检查 Chat 的 `[DONE]` 或 Responses 的 `response.completed`，不能只依据 HTTP 200。请在控制台按请求 ID 核对。
