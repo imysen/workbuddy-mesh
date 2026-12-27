@@ -66,6 +66,7 @@ type CatalogResult struct {
 }
 
 type Account struct {
+	Nickname            string               `json:"nickname,omitempty"`
 	ReviewAt            *time.Time           `json:"reviewAt,omitempty"`
 	Limited             map[string]time.Time `json:"modelLimits,omitempty"`
 	CredentialExpiresAt *time.Time           `json:"credentialExpiresAt,omitempty"`

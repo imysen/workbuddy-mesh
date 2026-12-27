@@ -5,7 +5,7 @@ import {useEffect, useState} from 'react';
 import {center} from '@/api/center';
 import type {AccountRow,CreditPackage} from '@/api/contracts';
 import {amount, hashParam, timestamp} from '@/utils';
-import {accountState, healthClass, healthTone, healthAdvice} from '@/labels';
+import {accountName, accountState, healthClass, healthTone, healthAdvice} from '@/labels';
 import {AddAccountDialog} from '@/components/AddAccountDialog';
 import {Fields, Notice, pushToast, Sheet, useAction, useResource} from '@/components/shared';
 
@@ -114,7 +114,7 @@ function HealthSnapshot({rows, show}: {rows: AccountRow[]; show: (a: AccountRow)
             return (
               <button key={a.account.accountRef} className="snapshot-card" onClick={() => show(a)}>
                 <span className="snapshot-line">
-                  <strong title={a.label || a.account.accountRef}>{a.label || a.account.accountRef}</strong>
+                  <strong title={a.account.accountRef}>{accountName(a)}</strong>
                   <span className={'health ' + healthTone(a.availability)}>{accountState[a.availability]}</span>
                 </span>
                 <span className="bar" aria-hidden="true">
@@ -204,7 +204,7 @@ export default function Accounts() {
   const pool = allAccounts.filter(
     (a) =>
       (!node || node === a.nodeId) &&
-      [a.account.accountRef, a.label, nodeName(a.nodeId), ...a.account.models].some((x) =>
+      [a.account.accountRef, a.account.nickname ?? '', a.label, nodeName(a.nodeId), ...a.account.models].some((x) =>
         x.toLowerCase().includes(q.trim().toLowerCase()),
       ),
   );
@@ -248,7 +248,7 @@ export default function Accounts() {
             <StatCard icon={CircleCheck} label="可用" tone="good" value={readyCount} />
             <StatCard icon={TriangleAlert} label="等待 / 需处理" tone={attentionCount ? 'warn' : ''} value={attentionCount} />
             <StatCard icon={CirclePause} label="已停用" value={disabledCount} />
-            <StatCard icon={Clock} label="7 天内到期" tone={expiringSoon ? 'warn' : ''} value={expiringSoon} />
+            <StatCard icon={Clock} label="7 天内积分到期" tone={expiringSoon ? 'warn' : ''} value={expiringSoon} />
             <StatCard icon={Wallet} label="积分余额" value={overview ? amount(overview.knownCredits) : '—'} hint={overview?.unknownBalances ? `${overview.unknownBalances} 未知` : undefined} />
             <StatCard href="#nodes" icon={Server} label="在线节点" tone="accent" value={`${onlineNodes} / ${nodes.length}`} />
           </div>
@@ -264,7 +264,7 @@ export default function Accounts() {
               </h3>
               <span className="grow" />
               <span className="note">
-                {expiringSoon > 0 ? `${expiringSoon} 个账号 7 天内到期` : `${expiringRows.length} 个账号有到期记录`}
+                {expiringSoon > 0 ? `${expiringSoon} 个账号有积分将在 7 天内到期` : `${expiringRows.length} 个账号有到期记录`}
               </span>
               <button
                 type="button"
@@ -287,7 +287,7 @@ export default function Accounts() {
                         className="who-btn exp-nm"
                         onClick={() => edit(a, 'details')}
                       >
-                        {a.label || a.account.accountRef}
+                        {accountName(a)}
                       </button>
                       <div className="exp-main">
                         节点 <b>{nodeName(a.nodeId)}</b> · 距最近批次到期 <b>{info.text}</b>（
@@ -424,13 +424,13 @@ export default function Accounts() {
                               title={a.account.accountRef}
                               onClick={() => edit(a, 'details')}
                             >
-                              <span aria-hidden="true" className="avatar">{Array.from(a.label || a.account.accountRef)[0]}</span>
+                              <span aria-hidden="true" className="avatar">{Array.from(accountName(a))[0]}</span>
                               <div className="nm">
-                                {a.label || a.account.accountRef}
+                                {accountName(a)}
                                 <span className="realm-tag">国内版</span>
                               </div>
                               <div className="id">
-                                {a.label ? a.account.accountRef : `${a.account.models.length} 个模型`}
+                                {a.account.nickname && a.label ? a.label : accountName(a) !== a.account.accountRef ? a.account.accountRef : `${a.account.models.length} 个模型`}
                               </div>
                             </button>
                           </td>
@@ -554,12 +554,13 @@ export default function Accounts() {
         <AddAccountDialog
           nodes={data?.nodes}
           accountRef={selected?.account.accountRef}
+          accountName={selected && accountName(selected)}
           initialNode={initial}
           close={close}
         />
       )}
       {selected && dialog === 'details' && (
-        <Details a={selected} node={nodeName(selected.nodeId)} close={close} refresh={refresh} />
+        <Details a={allAccounts.find(row => row.account.accountRef === selected.account.accountRef) ?? selected} node={nodeName(selected.nodeId)} close={close} refresh={refresh} />
       )}
       {selected && dialog === 'toggle' && (
         <Toggle a={selected} close={close} refresh={refresh} />
@@ -583,6 +584,17 @@ function Details({a, node, close, refresh}: Selection & {node: string}) {
 
   return (
     <Sheet title="账号详情" description={a.account.accountRef} busy={action.busy} close={close}>
+      <div className="inline">
+        <strong style={{flex: 1, overflowWrap: 'anywhere'}}>{a.account.nickname || '未同步账号名称'}</strong>
+        <button type="button" disabled={action.busy || !a.isEnabled}
+          onClick={() => void action.run(async () => {
+            await center.syncProfile(a.account.accountRef);
+            await refresh();
+            pushToast('账号名称已同步', 'ok');
+          })}>
+          <RefreshCw size={14} />同步名称
+        </button>
+      </div>
       <form
         className="inline"
         style={{alignItems: 'flex-end'}}
@@ -675,7 +687,7 @@ function Toggle({a, close, refresh}: Selection) {
   return (
     <Sheet
       title={title}
-      description={a.label || a.account.accountRef}
+      description={accountName(a)}
       size="sm"
       close={close}
       busy={action.busy}

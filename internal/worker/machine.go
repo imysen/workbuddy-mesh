@@ -5,7 +5,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"runtime"
 	"strconv"
@@ -100,12 +102,37 @@ func lookupEgress(ctx context.Context, client *http.Client) *protocol.Egress {
 	return e
 }
 
-var egressClient = &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+func newEgressClient(network string) *http.Client {
+	dialer := new(net.Dialer)
+	return &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, addr)
+		}},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+var egressV4, egressV6 = newEgressClient("tcp4"), newEgressClient("tcp6")
+
+func preferredEgress(ctx context.Context, v4, v6 *http.Client) *protocol.Egress {
+	for i, client := range []*http.Client{v4, v6} {
+		if ctx.Err() != nil {
+			break
+		}
+		if e := lookupEgress(ctx, client); e != nil {
+			if ip, err := netip.ParseAddr(e.IP); err == nil && ip.Is4() == (i == 0) {
+				return e
+			}
+		}
+	}
+	return nil
+}
 
 func (s *service) monitorEgress(ctx context.Context) {
 	for ctx.Err() == nil {
 		delay := 5 * time.Minute
-		if e := lookupEgress(ctx, egressClient); e != nil {
+		if e := preferredEgress(ctx, egressV4, egressV6); e != nil {
 			s.egress.Store(e)
 			delay = 30 * time.Minute
 		}

@@ -1,4 +1,7 @@
-import type {Availability, Execution, Receipt, Settlement} from './api/contracts';
+import type {AccountRow, Availability, Execution, Receipt, Settlement} from './api/contracts';
+
+export const accountName = (row: AccountRow) =>
+  row.account.nickname || row.label || row.account.accountRef;
 
 export const accountState: Record<Availability, string> = {
   clock_skew: '节点时间异常',

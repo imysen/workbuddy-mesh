@@ -57,6 +57,11 @@ class Fixture(BaseHTTPRequestHandler):
                 data = {'accessToken': 'access-' + subjects[state], 'refreshToken': 'private-' + subjects[state], 'expiresIn': 3600}
         elif path == '/v2/plugin/login/account':
             data = {'uid': subjects[state]}
+            if subjects[state] == 'beta':
+                data['nickname'] = '示例昵称'
+        elif path == '/console/account' and self.headers.get('Authorization') == 'Bearer access-alpha':
+            queries.append(('alpha', 'profile'))
+            data = {'uid': 'alpha', 'nickname': '同步名称'}
         elif not who or self.headers.get('Authorization') != 'Bearer access-' + who:
             return self.send(b'{}', status=401)
         elif path == '/console/enterprises/personal/models':
@@ -178,6 +183,15 @@ def run(root):
         require(sorted(queries)==[('beta','config'),('beta','personal')], 'unexpected candidate, billing or duplicate model requests: '+str(queries))
         print('PASS manual upstream catalog sync over pinned mTLS',flush=True)
         req(api+'/accounts/'+a+'/label','PUT',{'label':'local alias'},204)
+        def account(ref):
+            return next(x for x in req(api+'/accounts') if x['account']['accountRef'] == ref)
+        wait(lambda: account(b)['account'].get('nickname') == '示例昵称', 'missing nickname after login')
+        require('nickname' not in account(a)['account'], 'unexpected name for older account')
+        queries.clear()
+        req(api+'/accounts/'+a+'/profile','POST',{},204)
+        require(account(a)['account'].get('nickname') == '同步名称' and account(a)['label'] == 'local alias', 'name sync overwrote alias or did not reach center')
+        require(queries == [('alpha', 'profile')], 'profile sync queried other accounts or billing')
+        print('PASS QR name and single-account profile sync with separate alias', flush=True)
         overview = req(api + '/overview')
         require(a != b and overview['knownCredits'] == '940' and overview['models'] == ['local-model','personal-only'], 'account/quota/model mismatch')
         print('PASS cancelled QR, exclusive ownership, rejected mismatched reauthorization, balances', flush=True)
@@ -246,6 +260,7 @@ def run(root):
         require(req('/')==(web/'index.html').read_bytes(), 'restored Web unavailable')
         require(invoke(secret,'chat/completions',chat(marker),'once',409)[0] == original_id and len(calls)==count+1, 'idempotency did not survive restart')
         require(any(x['label']=='local alias' and x['account']['accountRef']==a for x in req(api+'/accounts')), 'alias lost after restart')
+        require(account(a)['account'].get('nickname') == '同步名称', 'name lost after restart')
         require(ledger(original_id)['settlement']=='confirmed', 'confirmed ledger lost after restart')
         wait(lambda: req(api+'/overview')['readyAccounts'] > 0, 'no ready accounts after restart', 70)
         rid,partial = invoke(secret,'responses',{'model':'local-model','input':'cut','stream':True})

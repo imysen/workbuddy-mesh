@@ -58,10 +58,11 @@ type localAccount struct {
 	Queues         int
 	Limits         map[string]int
 	// 只在当前进程有效。重启绝不借用旧租约。
-	lease      time.Time
-	inFlight   int
-	refreshing bool
-	checked    time.Time
+	lease          time.Time
+	inFlight       int
+	refreshing     bool
+	checked        time.Time
+	profileChecked time.Time
 }
 
 type authorization struct {
@@ -95,6 +96,7 @@ type engine struct {
 	sequence        int64
 	total           int
 	accountCapacity int
+	reportNames     bool
 	emptySeconds    *int
 	broken          bool
 	adapter         officialAdapter

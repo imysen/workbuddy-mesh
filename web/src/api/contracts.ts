@@ -64,6 +64,7 @@ export interface AccountRow {
     state: AccountState;
     reviewAt?: string;
     credentialExpiresAt?: string;
+    nickname?: string;
     modelLimits?: Record<string, string>;
     models: string[];
     capacity: number;

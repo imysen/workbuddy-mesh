@@ -2,7 +2,7 @@ import {Choice} from '@/components/Choice';
 import {useState} from 'react';
 import {center} from '@/api/center';
 import type {Execution, ExecutionFilter, Settlement} from '@/api/contracts';
-import {evidenceBlocked, phases, resultOf, settledCost, settlements} from '@/labels';
+import {accountName, evidenceBlocked, phases, resultOf, settledCost, settlements} from '@/labels';
 import {amount, formatTime, hashParam, timestamp} from '@/utils';
 import {Fields, Notice, pushToast, Sheet, useAction, useResource} from '@/components/shared';
 
@@ -40,6 +40,12 @@ export default function Logs() {
   const [filter, set] = useState<Settlement | ''>(hashParam('settlement') === 'pending' ? 'pending' : '');
   const [q, type] = useState('');
   const keys = useResource(center.keys);
+  const accounts = useResource(center.accounts, 0);
+  const names = new Map(accounts.data?.map(a => [a.account.accountRef, accountName(a)]));
+  const display = (ref: string) => {
+    const name = names.get(ref);
+    return name && name !== ref ? `${name} · ${ref}` : ref;
+  };
   const [draft, change] = useState<ExecutionFilter>({
     model: hashParam('model'),
     accountRef: hashParam('account'),
@@ -98,10 +104,14 @@ export default function Logs() {
             <input
               key={field}
               placeholder={['完整模型名', '节点 ID', '实际或派发账号 ID'][i]}
+              list={field === 'accountRef' ? 'log-accounts' : undefined}
               value={draft[field] || ''}
               onChange={(e) => change({...draft, [field]: e.target.value.trim()})}
             />
           ))}
+          <datalist id="log-accounts">
+            {Array.from(names, ([ref, name]) => <option key={ref} value={ref}>{name}</option>)}
+          </datalist>
           {(['from', 'to'] as const).map((field, i) => (
             <label className="log-time" key={field}>
               {i ? '截至（含）' : '起始'}
@@ -148,6 +158,7 @@ export default function Logs() {
         </form>
 
         <History
+          names={names}
           key={[JSON.stringify(applied), filter, path.at(-1), rev].join('/')}
           cursor={path.at(-1) ?? ''}
           filter={filter}
@@ -160,6 +171,7 @@ export default function Logs() {
 
       {active && (
         <Receipt
+          display={display}
           row={active}
           close={() => view(undefined)}
           update={() => {
@@ -173,6 +185,7 @@ export default function Logs() {
 }
 
 function History({
+  names,
   filter,
   cursor,
   criteria,
@@ -181,6 +194,7 @@ function History({
   view,
 }: {
   filter: Settlement | '';
+  names: Map<string, string>;
   cursor: string;
   criteria: ExecutionFilter;
   page: number;
@@ -233,8 +247,10 @@ function History({
                       <td data-l="节点/账号">
                         <div>{r.nodeId}</div>
                         <div className="hint" style={{marginTop: 1, fontFamily: 'var(--mono)'}}>
-                          {r.receipt?.actualAccountRef ?? '未确认调用'}
-                          {r.receipt?.actualAccountRef !== r.accountRef && <div>派发：{r.accountRef}</div>}
+                          {r.receipt?.actualAccountRef ? <span title={r.receipt.actualAccountRef}>
+                            {names.get(r.receipt.actualAccountRef) || r.receipt.actualAccountRef}
+                          </span> : '未确认调用'}
+                          {r.receipt?.actualAccountRef !== r.accountRef && <div title={r.accountRef}>派发：{names.get(r.accountRef) || r.accountRef}</div>}
                         </div>
                       </td>
                       <td data-l="结果">
@@ -300,7 +316,7 @@ function History({
   );
 }
 
-function Receipt({row: r, close, update}: {row: Execution; close: () => void; update: () => void}) {
+function Receipt({row: r, close, update, display}: {row: Execution; close: () => void; update: () => void; display: (ref: string) => string}) {
   const a = useAction();
   const b = evidenceBlocked(r);
   const receipt = r.receipt;
@@ -316,8 +332,8 @@ function Receipt({row: r, close, update}: {row: Execution; close: () => void; up
           ['Key ID', r.keyId || '—'],
           ['模型', r.model.replace(/^cn:/, '')],
           ['节点', r.nodeId],
-          ['派单账号', r.accountRef],
-          ['实际执行账号', receipt?.actualAccountRef ?? '未知'],
+          ['派单账号', display(r.accountRef)],
+          ['实际执行账号', receipt?.actualAccountRef ? display(receipt.actualAccountRef) : '未知'],
           ['节点 / 归属代次', `${r.epoch} / ${r.ownerEpoch}`],
           ['发起时间', timestamp(r.createdAt)],
           ['结束时间', timestamp(receipt?.finishedAt)],

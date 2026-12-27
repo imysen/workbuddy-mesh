@@ -51,6 +51,55 @@ func (s *server) refreshModels(w http.ResponseWriter, r *http.Request) {
 
 type modelProbe func(context.Context, accountView) (p.CatalogResult, bool)
 
+// Sync only the selected account. The worker commits the new display name
+// through its ordinary, lease-checked snapshot before acknowledging success.
+func (s *server) syncProfile(w http.ResponseWriter, r *http.Request) {
+	ref := r.PathValue("id")
+	pol, err := readPolicy(s.db)
+	if err != nil {
+		report(w, err)
+		return
+	}
+	rows, err := s.inventory(s.db, pol, time.Now().UTC(), "")
+	if err != nil {
+		report(w, err)
+		return
+	}
+	for _, a := range rows {
+		if a.Account.AccountRef != ref {
+			continue
+		}
+		switch a.Availability {
+		case "ready", "unknown_quota", "no_model", "exhausted":
+		default:
+			report(w, conflict("请在账号授权有效、节点在线且空闲时同步名称。"))
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		res, err := s.call(ctx, node{ID: a.NodeID, IP: a.ip, Pin: a.pin}, "accounts/profile", p.CatalogRequest{AccountRef: ref, OwnerEpoch: a.Account.OwnerEpoch, Epoch: a.epoch})
+		if err != nil {
+			fail(w, 503, "workerUnavailable", "无法连接归属节点。")
+			return
+		}
+		defer res.Body.Close()
+		switch res.StatusCode {
+		case 204:
+			w.WriteHeader(204)
+		case 404, 405:
+			report(w, conflict("当前节点不支持同步名称，请更新 Worker。"))
+		case 409:
+			report(w, conflict("账号正在使用或暂不可查询，请稍后重试。"))
+		case 429:
+			fail(w, 429, "profileCooldown", "请间隔 30 秒再同步。")
+		default:
+			fail(w, 502, "profileUnavailable", "未能同步账号名称，请稍后重试。")
+		}
+		return
+	}
+	report(w, missing("账号不存在"))
+}
+
 // One cache for the domestic model page. Inference continues to rely on per-account snapshots.
 func (s *server) catalog(ctx context.Context, force bool, probe modelProbe) (catalogView, error) {
 	s.modelRefresh.Lock()

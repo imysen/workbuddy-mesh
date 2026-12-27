@@ -158,6 +158,7 @@ func (s *server) management(api *http.ServeMux) {
 	api.HandleFunc("PATCH /api/v1/accounts/{id}", s.toggleAccount)
 	api.HandleFunc("GET /api/v1/accounts/{id}/packages", s.packages)
 	api.HandleFunc("PUT /api/v1/accounts/{id}/label", s.labelAccount)
+	api.HandleFunc("POST /api/v1/accounts/{id}/profile", s.syncProfile)
 	api.HandleFunc("GET /api/v1/settings/requests", s.getRequestPolicy)
 	api.HandleFunc("PUT /api/v1/settings/requests", s.putRequestPolicy)
 	api.HandleFunc("GET /api/v1/policy", s.getPolicy)

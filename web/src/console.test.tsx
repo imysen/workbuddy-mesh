@@ -93,19 +93,20 @@ describe('国内扫码授权', () => {
   beforeEach(() =>
     vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date']}),
   );
-  async function begin() {
-    const ui = render(<AddAccountDialog close={() => {}} nodes={[node]} />);
+  async function begin(close = vi.fn()) {
+    const ui = render(<AddAccountDialog close={close} nodes={[node]} />);
     await click('获取登录二维码');
     return ui;
   }
-  it('只提供扫码，二维码本地生成，成功后结束查询并移除二维码', async () => {
+  it('只提供扫码，二维码本地生成，成功后自动关闭并停止查询', async () => {
     const update = vi.fn();
     window.addEventListener('mesh:updated', update, {once: true});
     vi.spyOn(center, 'authorize').mockResolvedValue(task('one'));
     const poll = vi
       .spyOn(center, 'progress')
       .mockResolvedValue({...task('one'), status: 'authorized', accountRef: 'a'});
-    await begin();
+    const close = vi.fn(() => ui.unmount());
+    const ui = await begin(close);
     expect(document.querySelector('input')).toBeNull();
     expect(screen.getByRole('img').getAttribute('src')).toBe(qr);
     expect(screen.getByRole('link',{name:'打开原始登录链接'}).getAttribute('href')).toBe('https://www.workbuddy.cn/login?state=one');
@@ -115,7 +116,9 @@ describe('国内扫码授权', () => {
     expect(poll).toHaveBeenCalledTimes(1);
     expect(update).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole('img')).toBeNull();
-    expect(screen.getByText('授权完成')).toBeTruthy();
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(center.cancelAuthorization).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
   it.each([
     'https://invalid.example/login?state=bad',
@@ -137,18 +140,20 @@ describe('国内扫码授权', () => {
       .mockImplementationOnce(() => new Promise(r => { resolve = r; }))
       .mockResolvedValueOnce(task('new', -60))
       .mockResolvedValueOnce({...task('new'), status:'expired', errorCode:'authorizationExpired'});
-    await begin();
+    const close = vi.fn();
+    await begin(close);
     await advance(3500);
     await click('刷新二维码');
     expect(center.cancelAuthorization).toHaveBeenCalledWith('old');
     await act(async () => resolve({...task('old'), status: 'authorized', accountRef: 'old'}));
-    expect(screen.queryByText('授权完成')).toBeNull();
+    expect(close).not.toHaveBeenCalled();
     await advance(3600);
     expect(screen.getByText('等待扫码')).toBeTruthy();
     expect(screen.getByRole('img')).toBeTruthy();
     await advance(10000);
     expect(poll).toHaveBeenCalledTimes(3);
     expect(screen.getByText('二维码已过期')).toBeTruthy();
+    expect(close).not.toHaveBeenCalled();
     expect(screen.queryByRole('img')).toBeNull();
     expect(screen.queryByRole('link')).toBeNull();
     expect(screen.queryByText(/authorizationExpired/)).toBeNull();
@@ -326,6 +331,9 @@ it('积分保留完整精度，未知排最后，备注修改后可搜索并按�
   vi.spyOn(center, 'labelAccount').mockImplementation(async (ref, label) => {
     list.find((a) => a.account.accountRef === ref)!.label = label;
   });
+  vi.spyOn(center, 'syncProfile').mockImplementation(async ref => {
+    list.find(a => a.account.accountRef === ref)!.account.nickname = '示例昵称';
+  });
   render(<Accounts />);
   const table = within(await screen.findByRole('table'));
   const refs = () => table.getAllByTitle(/^(one|two|unknown)$/).map((x) => x.title);
@@ -335,8 +343,15 @@ it('积分保留完整精度，未知排最后，备注修改后可搜索并按�
   fireEvent.click(table.getByTitle('one'));
   fireEvent.change(screen.getByLabelText('账号备注'), {target: {value: '测试备注'}});
   await click('保存备注');
+  await click('同步名称');
+  expect(center.syncProfile).toHaveBeenCalledWith('one');
+  expect(within(screen.getByRole('dialog')).getByText('示例昵称')).toBeTruthy();
   await click('关闭对话框');
   expect(center.labelAccount).toHaveBeenCalledWith('one', '测试备注');
+  expect(table.getByTitle('one').textContent).toContain('示例昵称');
+  expect(table.getByTitle('one').textContent).toContain('测试备注');
+  fireEvent.change(screen.getByRole('searchbox'), {target: {value: '示例昵称'}});
+  expect(refs()).toEqual(['one']);
   fireEvent.change(screen.getByRole('searchbox'), {target: {value: '测试备注'}});
   expect(refs()).toEqual(['one']);
   await click('已停用 0');

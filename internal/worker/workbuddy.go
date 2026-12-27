@@ -66,6 +66,12 @@ func (w workBuddy) send(ctx context.Context, method, endpoint string, c credenti
 	if c.Subject != "" {
 		req.Header.Set("X-User-Id", c.Subject)
 	}
+	if endpoint == workOrigin+"/console/account" {
+		req.Header.Set("X-Client-Platform", "web")
+		req.Header.Set("Accept", "application/json, text/plain, */*")
+		req.Header.Set("Origin", workOrigin)
+		req.Header.Set("Referer", workOrigin+"/profile/account-settings")
+	}
 	if endpoint == workOrigin+"/v2/chat/completions" {
 		req.Header.Set("Accept", "text/event-stream")
 	}
@@ -179,6 +185,8 @@ func (w workBuddy) read(ctx context.Context, method, endpoint string, c credenti
 	}
 	if polling && (*env.Code != 0 || res.StatusCode != 200) {
 		switch *env.Code {
+		case 12005:
+			return failure{"licenseSeatLimit", 403, 0}
 		case 11212:
 			return failure{"licenseExpired", 403, 0}
 		case 11216:
@@ -253,7 +261,7 @@ func (w workBuddy) Poll(ctx context.Context, opaque []byte) (*credential, failur
 	if g.AccessToken == "" {
 		return nil, failure{}
 	}
-	var user struct{ UID string }
+	var user wbAccount
 	f = w.read(ctx, "GET", loginOrigin+"/v2/plugin/login/account"+suffix, credential{AccessToken: g.AccessToken}, nil, &user)
 	if f.code == "waitingForScan" {
 		return nil, failure{}
@@ -265,6 +273,7 @@ func (w workBuddy) Poll(ctx context.Context, opaque []byte) (*credential, failur
 	if f.code != "" {
 		return nil, f
 	}
+	c.Nickname = user.displayName()
 	return &c, failure{}
 }
 func (w workBuddy) Refresh(ctx context.Context, c credential) (credential, failure) {
@@ -285,7 +294,11 @@ func (w workBuddy) Refresh(ctx context.Context, c credential) (credential, failu
 	if g.RefreshToken == "" {
 		return credential{}, failure{"refreshUnknown", 502, 0}
 	}
-	return g.grant(c.Subject)
+	fresh, f := g.grant(c.Subject)
+	if f.code == "" {
+		fresh.Nickname = c.Nickname
+	}
+	return fresh, f
 }
 
 type creditBatch struct {

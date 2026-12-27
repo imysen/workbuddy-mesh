@@ -125,7 +125,7 @@ func TestScanExpiryAndAbandonment(t *testing.T) {
 	if task.Progress.Status != "failed" || task.Progress.ErrorCode != "scanInactive" {
 		t.Fatal("abandoned task revived or misreported as upstream expiry")
 	}
-	for code, want := range map[int]string{11212: "licenseExpired", 11216: "trialExpired"} {
+	for code, want := range map[int]string{12005: "licenseSeatLimit", 11212: "licenseExpired", 11216: "trialExpired"} {
 		w := workBuddy{&http.Client{Transport: wbReply{200, code}}}
 		if _, f := w.Poll(t.Context(), []byte("local")); f.code != want {
 			t.Errorf("%d: got %s", code, f.code)

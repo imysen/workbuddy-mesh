@@ -9,6 +9,7 @@ interface Props {
   close: () => void;
   initialNode?: string;
   accountRef?: string;
+  accountName?: string;
   nodes?: MeshNode[];
 }
 
@@ -41,7 +42,7 @@ function checkedURL(input: string) {
   return input;
 }
 
-export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props) {
+export function AddAccountDialog({close, initialNode, accountRef, accountName, nodes}: Props) {
   const source = useResource(() => (nodes ? Promise.resolve(nodes) : center.nodes()), 0);
   const list = nodes ?? source.data ?? [];
   const online = list.filter((n) => n.state === 'online');
@@ -57,7 +58,7 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
   const [qr, setQR] = useState<{image: string; url: string}>();
   const [pending, startWait] = useState(false);
   const [error, fail] = useState('');
-  const [phase, show] = useState<Authorization['status']>();
+  const [phase, show] = useState<Exclude<Authorization['status'], 'authorized'>>();
   const current = useRef<Authorization | undefined>(undefined);
   const gen = useRef(0);
   const next = useRef(0);
@@ -90,15 +91,17 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
     function finish(state: Authorization['status'], message = '') {
       if (!valid()) return;
       const task = clear();
+      if (state === 'authorized') {
+        close();
+        pushToast('账号扫码授权完成', 'ok');
+        window.dispatchEvent(new Event('mesh:updated'));
+        return;
+      }
       if (state === 'failed' || state === 'expired') void discard(task);
       setQR(undefined);
       show(state);
       startWait(false);
       fail(message);
-      if (state === 'authorized') {
-        pushToast('账号扫码授权完成', 'ok');
-        window.dispatchEvent(new Event('mesh:updated'));
-      }
     }
 
     async function poll() {
@@ -125,7 +128,7 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
         !idOK(value.authorizationId) ||
         value.nodeId !== nodeId ||
         (previous && value.authorizationId !== previous.authorizationId) ||
-        (value.status === 'authorized' && accountRef && value.accountRef !== accountRef)
+        (value.status === 'authorized' && (!value.accountRef || !idOK(value.accountRef) || (accountRef && value.accountRef !== accountRef)))
       ) {
         return finish('failed', '原节点或账号不符，已停止查询。');
       }
@@ -134,6 +137,9 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
       if (value.status !== 'pending') {
         if (value.status === 'expired') return finish('expired');
         const reason: Record<string, string> = {
+          licenseSeatLimit: '许可证席位已满，请联系管理员检查可用席位。',
+          identityMismatch: '扫码账号与原账号不一致，请使用原账号重新扫码。',
+          identityConflict: '该账号已绑定或归属发生变化，请核对账号池后重试。',
           licenseExpired: '账号许可证已过期，请检查授权。',
           trialExpired: '账号试用期已结束。',
           scanInactive: '扫码任务长时间未查询，请刷新二维码。',
@@ -176,12 +182,10 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
     }
   }
 
-  const ok = phase === 'authorized';
   const waiting = phase === 'pending';
-  const failed = phase && !ok && !waiting;
+  const failed = phase && !waiting;
   const available = selected?.state === 'online';
   const messages = {
-    authorized: '授权完成',
     pending: '等待扫码',
     expired: '二维码已过期',
     denied: '授权被拒绝',
@@ -210,7 +214,7 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
 
         {accountRef ? (
           <div className="code-box">
-            {selected?.name ?? nodeId} · {accountRef}
+            {selected?.name ?? nodeId} · {accountName || accountRef}
           </div>
         ) : (
           <label className="fld" style={{marginBottom: 0}}>
@@ -223,7 +227,7 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
                   ? `已配置 ${used}${caps?.limit ? ` / ${caps.limit}` : ''} 个`
                   : undefined
               }
-              disabled={waiting || pending || ok || !online.length}
+              disabled={waiting || pending || !online.length}
               onValueChange={(selectedValue) => select(selectedValue)}
             >
               {!nodeId && <option value="">{online.length ? '选择在线节点' : '暂无在线节点'}</option>}
@@ -237,7 +241,7 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
           </label>
         )}
 
-        {full && !waiting && !ok && (
+        {full && !waiting && (
           <div role="alert" className="cap-warning">
             {reserved > 0 && `${reserved} 个待扫码，`}已达到设备账号上限。
             {blocked ? '请选择其他节点。' : '当前仅警告，可继续添加。'}{' '}
@@ -249,8 +253,6 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
         <div className="qr-stage">
           {pending ? (
             <span style={{color: '#545c6e', fontSize: 12.5}}>正在生成…</span>
-          ) : ok ? (
-            <span style={{color: '#0f9d63', fontSize: 15, fontWeight: 600}}>✓ 已授权</span>
           ) : phase === 'expired' ? (
             <span aria-hidden="true" style={{color: '#545c6e', fontSize: 13}}>请刷新二维码</span>
           ) : failed ? (
@@ -275,7 +277,7 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
           )}
         </div>
 
-        <div className={ok ? 'state center ok' : 'state center'} role="status" style={{fontSize: 12.5}}>
+        <div className="state center" role="status" style={{fontSize: 12.5}}>
           {phase ? (
             messages[phase]
           ) : pending ? (
@@ -313,13 +315,11 @@ export function AddAccountDialog({close, initialNode, accountRef, nodes}: Props)
 
         <div className="acts" style={{justifyContent: 'flex-end'}}>
           <button type="button" onClick={close}>
-            {ok ? '完成' : '关闭'}
+            关闭
           </button>
-          {!ok && (
-            <button type="submit" className="primary" disabled={!available || pending || blocked}>
-              {phase ? '刷新二维码' : '获取登录二维码'}
-            </button>
-          )}
+          <button type="submit" className="primary" disabled={!available || pending || blocked}>
+            {phase ? '刷新二维码' : '获取登录二维码'}
+          </button>
         </div>
       </form>
     </Sheet>

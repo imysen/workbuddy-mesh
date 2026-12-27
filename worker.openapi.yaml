@@ -36,6 +36,22 @@ paths:
         '403': {description: 授权失效或受限，按 errorCode 分类}
         '429': {description: 上游限流或额度不足}
         '502': {description: 未取得有效目录}
+  /internal/v1/accounts/profile:
+    post:
+      operationId: syncWorkerAccountProfile
+      x-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/paths/~1internal~1v1~1accounts~1balance/post/requestBody/content/application~1json/schema'
+      responses:
+        '204': {description: 已校验身份并上报显示名}
+        '409': {description: 节点或账号不可用}
+        '429': {description: 请间隔 30 秒再同步}
+        '502': {description: 资料不可用或身份不一致}
+        '503': {description: 本地存储或发布快照失败}
   /internal/v1/accounts/balance:
     post:
       operationId: inspectAccountBalance

@@ -5,7 +5,7 @@ import {center} from '@/api/center';
 import type {TrendPoint, CreditFlow} from '@/api/contracts';
 import {FlowChart} from './FlowChart';
 import {Notice, useResource} from '@/components/shared';
-import {accountState, healthClass} from '@/labels';
+import {accountName, accountState, healthClass} from '@/labels';
 import {amount, formatTime} from '@/utils';
 import './overview.css';
 
@@ -137,7 +137,8 @@ function HistoryChart({points, metric}: {points: TrendPoint[]; metric: Exclude<M
     </div>
   );
 }
-function Details({range, set, metric, choose}: {
+function Details({range, set, metric, choose, names}: {
+  names: Map<string, string>;
   range: string; set: (range: string) => void; metric: Metric; choose: (metric: Metric) => void;
 }) {
   const t = useResource(() => center.trend(range));
@@ -169,7 +170,7 @@ function Details({range, set, metric, choose}: {
             >
               <strong>{l.model}</strong>
               <span>
-                {l.nodeId} / {l.accountRef}
+                {l.nodeId} / {names.get(l.accountRef) || l.accountRef}
               </span>
               <span className="tag warn">冷却至 {formatTime(l.until)}</span>
             </a>
@@ -200,7 +201,8 @@ export default function Overview() {
         <StatCard href="#usage" icon={Wallet} label="可调度积分" tone="warn" value={amount(o.knownCredits)} hint={`${o.unknownBalances} 个余额未知`} />
         <StatCard href="#models" icon={Boxes} label="可用模型" tone="accent" value={o.models.length} hint="国内版模型目录" />
       </div>
-      <Details key={range} range={range} set={set} metric={metric} choose={choose} />
+      <Details key={range} range={range} set={set} metric={metric} choose={choose}
+        names={new Map(accounts.map(a => [a.account.accountRef, accountName(a)]))} />
       <div className="issues">
         <div className="box">
           <header>
@@ -214,7 +216,7 @@ export default function Overview() {
               key={a.account.accountRef}
               href={`#accounts?account=${encodeURIComponent(a.account.accountRef)}`}
             >
-              <strong>{a.label || a.account.accountRef}</strong>
+              <strong title={a.account.accountRef}>{accountName(a)}</strong>
               <span>{a.nodeId}</span>
               <span className={healthClass(a.availability)}>{accountState[a.availability] || a.availability}</span>
             </a>

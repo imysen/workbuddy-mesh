@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -61,7 +62,15 @@ func (r CatalogRequest) Validate() error {
 	return valid(ValidID(r.AccountRef) && r.OwnerEpoch > 0 && r.Epoch > 0)
 }
 func (r CatalogResult) Validate() error { return valid(len(r.Models) > 0 && ValidModels(r.Models)) }
+func ValidNickname(s string) bool {
+	return utf8.ValidString(s) && utf8.RuneCountInString(s) <= 64 && strings.TrimSpace(s) == s &&
+		strings.IndexFunc(s, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) }) < 0
+}
+
 func (a Account) Validate() error {
+	if !ValidNickname(a.Nickname) {
+		return ErrInvalid
+	}
 	if !ValidID(a.AccountRef) || a.OwnerEpoch < 1 || !member(a.State, "ready", "busy", "queued", "session_dead", "auth_pending", "auth_review", "revoked", "renew_rejected", "gateway_error", "upstream_error", "network_error", "expired", "refresh_unknown", "exhausted", "restricted", "disabled", "unavailable") || !ValidModels(a.Models) || a.Capacity < 0 || a.InFlight < 0 {
 		return ErrInvalid
 	}

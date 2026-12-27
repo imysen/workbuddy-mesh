@@ -4,6 +4,8 @@ WorkBuddy Mesh 国内版是独立项目。按提交区分已审阅来源与选�
 
 ## 参照起点
 
+当前行为见[国内版移植核对表](docs/upstream-parity.md)。下方历史记录保留当时的取舍；现行模型查询每轮最多使用一个账号，失败回退缓存或快照，不轮询其他账号。
+
 | 来源 | 已查阅的参照版本 | 首要关注点 | Mesh 实际采纳记录 |
 |---|---|---|---|
 | [jin66god/workbuddy2api-panel](https://github.com/jin66god/workbuddy2api-panel/tree/6cff1be3c31349cb48741dd038d81655e84f8a7c) | v1.28.18，`6cff1be3c31349cb48741dd038d81655e84f8a7c` | 国内版单账号授权、模型、积分分包、流式响应和错误分类 | 单账号国内扫码、个人额度及流式兼容适配；见下表 |

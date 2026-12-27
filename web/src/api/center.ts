@@ -279,6 +279,7 @@ export const center = {
   refreshModels: () => request<ModelCatalog>('/models/refresh', 'POST', {}),
   overview: () => request<Overview>('/overview'),
   accounts: () => request<AccountRow[]>('/accounts'),
+  syncProfile: (ref: string) => request<void>(`/accounts/${encodeURIComponent(ref)}/profile`, 'POST'),
   labelAccount: (ref: string, label: string) =>
     request<void>(`/accounts/${encodeURIComponent(ref)}/label`, 'PUT', {label}),
   setAccountEnabled: (ref: string, isEnabled: boolean) =>

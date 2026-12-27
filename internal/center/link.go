@@ -97,6 +97,7 @@ func (s *server) openBoot(w http.ResponseWriter, r *http.Request) {
 		report(w, err)
 		return
 	}
+	w.Header().Set("X-Mesh-Account-Names", "1")
 	respond(w, 200, out)
 }
 func (s *server) acquire(w http.ResponseWriter, r *http.Request) {

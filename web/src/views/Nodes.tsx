@@ -3,7 +3,7 @@ import {Server, CircleCheck, Clock, WifiOff, CirclePause, RefreshCw, Plus, Downl
 import {StatCard, PageHeader} from '@/components/shared';
 import {lazy, Suspense, useState, type Dispatch, type SetStateAction} from 'react';
 import {center, type MeshNode} from '@/api/center';
-import {accountState, healthClass} from '@/labels';
+import {accountName, accountState, healthClass} from '@/labels';
 import type {AccountRow} from '@/api/contracts';
 import './nodes.css';
 import {amount, duration, formatTime, hashParam} from '@/utils';
@@ -102,7 +102,9 @@ function NodeCard({n, rows, show, refresh, accountError}: {
     </div>
     <div className="node-id">{n.nodeId} · {n.wireGuardIp}</div>
     <div className="node-line node-egress">
-      <span>公网 IP</span>
+      <span title={egress ? `IPIP.net · 检测于 ${formatTime(egress.checkedAt)}` : undefined}>
+        {egress ? (egress.ip.includes(':') ? '公网 IPv6' : '公网 IPv4') : '公网 IP'}
+      </span>
       {egress ? <>
         <bdi>{egress.ip}</bdi>
         <span>{[egress.location, egress.isp].filter(Boolean).join(' · ') || '属地未知'}</span>
@@ -126,7 +128,7 @@ function NodeCard({n, rows, show, refresh, accountError}: {
         <span>{accountError ? '快照读取失败' : !rows ? '读取中…' : `${rows.filter(a=>a.availability==='ready').length} 可用`}</span>
       </summary>
       {rows?.map(a => <div className="node-account" key={a.account.accountRef}>
-        <div><strong>{a.label || a.account.accountRef}</strong><small>{a.label && `${a.account.accountRef} · `}{a.account.inFlight}/{a.account.capacity} 并发</small>
+        <div><strong title={a.account.accountRef}>{accountName(a)}</strong><small>{a.label && `${a.account.nickname ? a.label : a.account.accountRef} · `}{a.account.inFlight}/{a.account.capacity} 并发</small>
           <small>快照 {formatTime(a.generatedAt)}{a.availability !== a.account.state && ` · 当时${accountState[a.account.state]}`}</small></div>
         <div><span className={healthClass(a.availability)}>{accountState[a.availability]}</span><small>{amount(a.availableCredits)} 积分</small></div>
       </div>)}

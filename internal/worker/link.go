@@ -62,7 +62,16 @@ func (e *engine) post(ctx context.Context, path string, in, out any) (int, error
 	if err != nil {
 		return 200, err
 	}
-	return 200, p.Decode(b, out)
+	if err := p.Decode(b, out); err != nil {
+		return 200, err
+	}
+	if path == "node-sessions" {
+		// Negotiate before the first snapshot and again after a center rollback.
+		e.mu.Lock()
+		e.reportNames = resp.Header.Get("X-Mesh-Account-Names") == "1"
+		e.mu.Unlock()
+	}
+	return 200, nil
 }
 
 // 启动意图落盘后才发送。若上次丢失应答，恢复上次登记的代次，再为本进程申请新代次。
@@ -212,6 +221,9 @@ func (e *engine) claim(ctx context.Context, id string) {
 		return
 	}
 	a := &localAccount{Ref: out.AccountRef, Owner: out.OwnerEpoch, Tag: t.Tag, Secret: *t.Pending, State: "unavailable", Models: []string{}, lease: out.LeaseUntil}
+	if old := e.state.Accounts[a.Ref]; old != nil && a.Secret.Nickname == "" {
+		a.Secret.Nickname = old.Secret.Nickname
+	}
 	e.state.Accounts[a.Ref] = a
 	t.finish("authorized", "", a.Ref)
 	_ = e.saveLocked()
@@ -446,6 +458,10 @@ func (e *engine) snapshot() p.Snapshot {
 			state = "unavailable"
 		}
 		item := p.Account{CredentialExpiresAt: a.Secret.ExpiresAt, AccountRef: a.Ref, OwnerEpoch: a.Owner, State: state, Models: a.Models, Capacity: max(1, e.accountCapacity), InFlight: a.inFlight, QuotaObservedAt: a.Observed, Packages: a.Packages}
+		// Older centers strictly reject unknown snapshot properties.
+		if e.reportNames {
+			item.Nickname = a.Secret.Nickname
+		}
 		if state == "auth_pending" {
 			t := a.RetryAt.UTC()
 			item.ReviewAt = &t

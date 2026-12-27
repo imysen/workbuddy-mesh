@@ -40,6 +40,7 @@ func readJSON(w http.ResponseWriter, r *http.Request, limit int64, dst any) bool
 }
 func (e *engine) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /internal/v1/accounts/balance", e.balance)
+	mux.HandleFunc("POST /internal/v1/accounts/profile", e.syncProfile)
 	mux.HandleFunc("POST /internal/v1/accounts/purge", e.purgeAccount)
 	mux.HandleFunc("POST /internal/v1/models/refresh", e.refreshModels)
 	mux.HandleFunc("POST /internal/v1/authorizations", e.authorize)

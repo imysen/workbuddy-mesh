@@ -11,6 +11,7 @@ import (
 // credential 仅在节点内部传递，并用本机密钥加密落盘。Subject 须为国内版上游返回的不可变主体标识。
 type credential struct {
 	Subject      string
+	Nickname     string `json:",omitempty"`
 	AccessToken  string
 	RefreshToken string
 	ExpiresAt    *time.Time

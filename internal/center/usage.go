@@ -66,13 +66,13 @@ func (s *server) usage(w http.ResponseWriter, r *http.Request) {
 	since, until := start.UnixMilli(), end.AddDate(0, 0, 1).UnixMilli()
 	hourly := start.Equal(end)
 	rows, err := s.db.QueryContext(r.Context(), `WITH data AS (
- SELECT e.created,e.key_id,coalesce(k.name,e.key_id) key_name,e.node,e.account,coalesce(nullif(l.label,''),e.account) label,e.model,
+ SELECT e.created,e.key_id,coalesce(k.name,e.key_id) key_name,e.node,e.account,coalesce(nullif(json_extract(a.info,'$.nickname'),''),nullif(l.label,''),e.account) label,e.model,
  CASE WHEN NOT e.conflict THEN json_extract(e.receipt,'$.outcome') END outcome,
  CASE WHEN NOT e.conflict THEN e.input_tokens END i, CASE WHEN NOT e.conflict THEN e.output_tokens END o,
  coalesce(json_extract(e.receipt,'$.usage.cachedTokens'),0) cached,
  CASE WHEN e.conflict=0 AND e.settlement='confirmed' THEN cast(e.credits AS REAL) ELSE 0 END credit,
  e.conflict OR e.settlement='pending' pending,p.hit,p.miss,p.output
- FROM executions e LEFT JOIN execution_prices p ON p.id=e.id LEFT JOIN api_keys k ON k.id=e.key_id LEFT JOIN account_labels l ON l.ref=e.account
+ FROM executions e LEFT JOIN execution_prices p ON p.id=e.id LEFT JOIN api_keys k ON k.id=e.key_id LEFT JOIN account_labels l ON l.ref=e.account LEFT JOIN accounts a ON a.ref=e.account
  WHERE e.created>=? AND e.created<?)
  SELECT (created/3600000)*3600000,key_id,key_name,node,account,label,model,count(*),coalesce(sum(outcome='succeeded'),0),coalesce(sum(outcome IN ('failed','rejected')),0),coalesce(sum(i),0),coalesce(sum(o),0),sum(i IS NULL OR o IS NULL),sum(credit),sum(pending),
  coalesce(sum((cached*hit+(i-cached)*miss+o*output)/1000000.0),0),count(i+o+hit+miss+output)

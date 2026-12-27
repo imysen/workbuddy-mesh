@@ -725,6 +725,20 @@ paths:
         '204': {description: 已保存备注}
         '400': {$ref: '#/components/responses/InvalidBody'}
         '404': {$ref: '#/components/responses/Error'}
+  /api/v1/accounts/{accountRef}/profile:
+    post:
+      summary: 手动同步所选账号的上游显示名，不修改备注或授权
+      operationId: syncAccountProfile
+      x-status: implemented
+      parameters: [{$ref: '#/components/parameters/AccountRef'}]
+      security: [{adminSession: [], csrf: []}]
+      responses:
+        '204': {description: 已同步，请重新查询账号快照}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
   /api/v1/accounts/{accountRef}/packages:
     get:
       summary: 查询单账号分包余额和到期时间
@@ -920,6 +934,10 @@ paths:
       responses:
         '200':
           description: 应答落盘后才能续租，每个启动代次从 sequence 1 开始上报状态
+          headers:
+            X-Mesh-Account-Names:
+              description: 值为 1 时允许在快照中携带 nickname，旧中控未声明时省略该字段。
+              schema: {type: string, enum: ['1']}
           content:
             application/json:
               schema:
@@ -1353,6 +1371,7 @@ components:
         reviewAt: {type: string, format: date-time, description: 单次复核的最早时间}
         modelLimits: {type: object, additionalProperties: {type: string, format: date-time}}
         credentialExpiresAt: {type: string, format: date-time, description: 用于模型查询排序及健康快照的访问凭证到期时间，不代表刷新凭证到期，不含令牌}
+        nickname: {type: string, maxLength: 64, description: 上游显示名称，可能为手机号。仅管理端展示，不参与身份匹配。}
         quotaObservedAt: {type: [string, 'null'], format: date-time, description: 最近一次真实额度观测时间；心跳及读取缓存不改变它}
         packages: {$ref: '#/components/schemas/Packages'}
       allOf:
