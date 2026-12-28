@@ -16,6 +16,7 @@ type officialAdapter interface {
 	Begin(context.Context, protocol.AuthorizationRequest) (uri string, opaque []byte, err failure)
 	Poll(context.Context, []byte) (*credential, failure)
 	Profile(context.Context, credential) string
+	Checkin(context.Context, credential, bool) (protocol.CheckinResult, failure)
 	Models(context.Context, credential) (protocol.CatalogResult, failure)
 	Quota(context.Context, credential) ([]protocol.Package, *time.Time, failure)
 	Refresh(context.Context, credential) (credential, failure)

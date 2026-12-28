@@ -16,7 +16,8 @@ Manager 的 [部署说明](https://github.com/ithtelab/workbuddy-manager/blob/v2
 ## 管理站移植范围
 
 - 中控管理站以 `ithtelab/workbuddy-manager` v2.12.3 为界面参照，包括页面布局、悬浮底栏、命令搜索、主题、字体、统计卡和表格。仅竖屏或窄屏的导航交互参照 `jin66god/workbuddy2api-panel` v1.28.18 的左侧抽屉。共用组件和样式在 `web/src/components/`、`web/src/styles/`，两套导航共用 `web/src/lib/pages.tsx`。
-- 页面改为 `web/src/views/` 与 `web/src/components/` 下的 React + TypeScript 组件，使用 Vite、Hash 导航与 `web/src/api/center.ts` 接入 Mesh 中控接口，涵盖总览（默认首页）、账号池、节点管理（含 SSH 终端）、用量、模型列表、密钥管理、请求日志、操作审计与调度配置。仅保留国内扫码；不移植上游更新检查条、更新公告弹窗、会话正文查看、签到及任务中心。前端构建不进入 Worker 包。
+- 页面改为 `web/src/views/` 与 `web/src/components/` 下的 React + TypeScript 组件，使用 Vite、Hash 导航与 `web/src/api/center.ts` 接入 Mesh 中控接口，涵盖总览（默认首页）、账号池、节点管理（含 SSH 终端）、用量、模型列表、密钥管理、请求日志、操作审计与调度配置。仅保留国内扫码；不移植上游更新检查条、更新公告弹窗、会话正文查看。前端构建不进入 Worker 包。
+- 国内版每日签到属于移植范围。按 Manager 核对管理入口、定时任务和扫码后的行为，按 2API 核对节点执行和结果判定；积分查询不能当作签到。其他任务逐项记录实现状态，缺项不等于需求排除。
 
 ## 每次收到更新后怎么处理
 

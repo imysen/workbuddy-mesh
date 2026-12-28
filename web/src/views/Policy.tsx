@@ -14,6 +14,7 @@ import {Security} from './Security';
 const tabs = ['上游配置', '模型映射', '前端资源', '系统更新', '登录安全'];
 type Key = keyof Omit<Advanced, 'prices' | 'aliases'> | keyof Omit<Settings, 'advanced' | 'version'>;
 type Field = [Key, string, string, number?, number?, number?];
+const maxBodyMiB = 2 ** 43 - 1; // Largest whole MiB convertible to signed 64-bit bytes.
 const sections: [string, string, Field[]][] = [
   ['设备账号上限', '按归属节点计数，包含停用和失效账号。重新授权原账号不占用新名额。', [
     ['accountLimit','每台设备最大账号数','0 表示不限制。调整上限不会移除已有账号。',0,1000],
@@ -54,9 +55,9 @@ const sections: [string, string, Field[]][] = [
       [
         'concurrency',
         '单账号最大并发',
-        '0 不另设上限。每个节点合计最多 8 个请求，旧版节点仍为单账号 1 个。',
+        '0 表示不限，可设为 1–64。新版节点不限制并发总数，旧版按节点实际容量调度。',
         0,
-        32,
+        64,
       ],
       ['creditFloor', '保底积分', '优先选余额达标的账号，全部低于保底时仍可用。', 0, 1000000],
       ['failures', '连续失败熔断阈值', '仅统计网络、上游故障和响应中断。授权异常单独处理。', 1, 100],
@@ -76,9 +77,9 @@ const sections: [string, string, Field[]][] = [
   ],
   [
     '请求上限',
-    '保护节点内存和请求等待时间。',
+    '默认不限制推理请求大小。超过 4 MiB 的请求需要新版 Worker。',
     [
-      ['bodyMiB', '请求体上限（MiB）', '包含中控追加的提示词。当前协议最多 4 MiB。', 1, 4],
+      ['bodyMiB', '请求体上限（MiB）', '填 0 关闭限制，或填正整数。上限包含中控追加的提示词。', 0, maxBodyMiB],
       [
         'firstSeconds',
         '首帧等待超时（秒）',

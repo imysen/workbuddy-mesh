@@ -99,6 +99,7 @@ func (s *server) openBoot(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("X-Mesh-Account-Names", "1")
 	w.Header().Set("X-Mesh-Review-Result", "1")
+	w.Header().Set("X-Mesh-Model-Limits", "1")
 	respond(w, 200, out)
 }
 func (s *server) acquire(w http.ResponseWriter, r *http.Request) {
@@ -212,6 +213,9 @@ func claim(tx *sql.Tx, in p.OwnershipRequest, now time.Time) (p.OwnershipRespons
 	if _, err = tx.Exec(`UPDATE auth_tasks SET acquired=?,acquired_owner=? WHERE id=?`, out.AccountRef, out.OwnerEpoch, in.AuthorizationID); err != nil {
 		return out, err
 	}
+	if err := queueLoginCheckin(tx, out.AccountRef, now); err != nil {
+		return out, err
+	}
 	return out, record(tx, "account.claim", in.NodeID, "success")
 }
 func (s *server) snapshot(w http.ResponseWriter, r *http.Request) {
@@ -226,7 +230,7 @@ func (s *server) snapshot(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		capLimit = pol.Advanced.Concurrency
+		capLimit = workerConcurrency(pol.Advanced.Concurrency, in.Capacity)
 		emptySeconds = pol.Advanced.EmptySeconds
 		var seq, generated int64
 		var old string

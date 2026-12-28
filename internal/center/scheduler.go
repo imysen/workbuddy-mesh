@@ -28,16 +28,18 @@ func addAmount(sum *big.Rat, v string) bool {
 }
 
 type accountView struct {
-	Label                    string     `json:"label"`
-	NodeID                   string     `json:"nodeId"`
-	Enabled                  bool       `json:"isEnabled"`
-	GeneratedAt              time.Time  `json:"generatedAt"`
-	Account                  p.Account  `json:"account"`
-	Availability             string     `json:"availability"`
-	AvailableCredits         *string    `json:"availableCredits"`
-	NextExpiry               *time.Time `json:"nextExpiry"`
+	Checkin                  *checkinEntry `json:"checkin,omitempty"`
+	Label                    string        `json:"label"`
+	NodeID                   string        `json:"nodeId"`
+	Enabled                  bool          `json:"isEnabled"`
+	GeneratedAt              time.Time     `json:"generatedAt"`
+	Account                  p.Account     `json:"account"`
+	Availability             string        `json:"availability"`
+	AvailableCredits         *string       `json:"availableCredits"`
+	NextExpiry               *time.Time    `json:"nextExpiry"`
 	epoch                    int64
 	ip, pin                  string
+	largeRequests            bool
 	models                   []string
 	balance, expiring        big.Rat
 	busy, nodeBusy, capacity int
@@ -45,6 +47,17 @@ type accountView struct {
 	lastModel                int64
 	idleBonus                big.Rat
 	unitCost                 *big.Rat
+}
+
+func (a *accountView) nodeFull() bool {
+	return a.capacity != p.UnboundedCapacity && a.nodeBusy >= a.capacity
+}
+
+func (a *accountView) accountFull() bool {
+	if a.capacity == p.UnboundedCapacity && a.Account.Capacity == 0 {
+		return false
+	}
+	return a.busy >= a.Account.Capacity
 }
 
 // Domestic credit packages compete by their first expiry day, not by second.
@@ -108,7 +121,7 @@ func (s *server) inventory(db queryer, pol policy, now time.Time, nodeFilter str
   SELECT node,account,count(*) AS slots FROM executions WHERE released IS NULL AND deadline>? GROUP BY node,account
  ), loads AS (SELECT node,sum(slots) AS slots FROM active GROUP BY node)
  SELECT coalesce(labels.label,''),a.node,a.enabled,a.generated,a.info,a.epoch,a.lease,a.present,a.blocked,
-  n.version,n.protocol,n.ip,n.pin,n.enabled,coalesce(n.seen,0),r.epoch,r.state,r.models,r.capacity,r.in_flight,
+  n.version,n.protocol,n.ip,n.pin,n.enabled,coalesce(n.seen,0),n.large_requests,r.epoch,r.state,r.models,r.capacity,r.in_flight,
   coalesce(l.slots,0),coalesce(b.slots,0), EXISTS(SELECT 1 FROM clock_alerts WHERE node=a.node)
  FROM accounts a JOIN nodes n ON n.id=a.node JOIN runtime r ON r.node=a.node
  LEFT JOIN account_labels labels ON labels.ref=a.ref
@@ -125,7 +138,7 @@ func (s *server) inventory(db queryer, pol policy, now time.Time, nodeFilter str
 		var present, enabled, skew bool
 		var version, state, info, models, blocked string
 		var reported, proto int
-		if err = rows.Scan(&a.Label, &a.NodeID, &a.Enabled, &generated, &info, &a.epoch, &lease, &present, &blocked, &version, &proto, &a.ip, &a.pin, &enabled, &seen, &epoch, &state, &models, &a.capacity, &reported, &a.nodeBusy, &a.busy, &skew); err != nil {
+		if err = rows.Scan(&a.Label, &a.NodeID, &a.Enabled, &generated, &info, &a.epoch, &lease, &present, &blocked, &version, &proto, &a.ip, &a.pin, &enabled, &seen, &a.largeRequests, &epoch, &state, &models, &a.capacity, &reported, &a.nodeBusy, &a.busy, &skew); err != nil {
 			return nil, err
 		}
 		if err = json.Unmarshal([]byte(info), &a.Account); err != nil {
@@ -139,11 +152,22 @@ func (s *server) inventory(db queryer, pol policy, now time.Time, nodeFilter str
 		a.Account.Models = rawIDs(a.Account.Models)
 		// Preserve the later cooldown if an older Worker reported both spellings.
 		for id, until := range a.Account.Limited {
+			if !until.After(now) {
+				delete(a.Account.Limited, id)
+				delete(a.Account.LimitInfo, id)
+				continue
+			}
 			if raw, ok := strings.CutPrefix(id, "cn:"); ok {
 				if until.After(a.Account.Limited[raw]) {
 					a.Account.Limited[raw] = until
+					if info, ok := a.Account.LimitInfo[id]; ok {
+						a.Account.LimitInfo[raw] = info
+					} else {
+						delete(a.Account.LimitInfo, raw)
+					}
 				}
 				delete(a.Account.Limited, id)
+				delete(a.Account.LimitInfo, id)
 			}
 		}
 		for _, m := range a.Account.Models {
@@ -153,7 +177,11 @@ func (s *server) inventory(db queryer, pol policy, now time.Time, nodeFilter str
 		}
 		a.GeneratedAt = utc(generated)
 		a.busy = max(a.busy, a.Account.InFlight)
-		if pol.Advanced != nil && pol.Advanced.Concurrency > 0 {
+		if pol.Advanced != nil && a.capacity == p.UnboundedCapacity {
+			// Modern Workers take this request's limit from execution options.
+			// A policy change need not wait for the next snapshot round-trip.
+			a.Account.Capacity = pol.Advanced.Concurrency
+		} else if pol.Advanced != nil && pol.Advanced.Concurrency > 0 {
 			a.Account.Capacity = min(a.Account.Capacity, pol.Advanced.Concurrency)
 		}
 		a.nodeBusy = max(a.nodeBusy, reported)
@@ -183,7 +211,7 @@ func (s *server) inventory(db queryer, pol policy, now time.Time, nodeFilter str
 			a.Availability = quota
 		case len(a.models) == 0:
 			a.Availability = "no_model"
-		case a.Account.State == "busy" || a.busy >= a.Account.Capacity || a.nodeBusy >= a.capacity:
+		case a.Account.State == "busy" || a.accountFull() || a.nodeFull():
 			a.Availability = "busy"
 		default:
 			a.Availability = "ready"
@@ -334,7 +362,11 @@ func (s *server) accounts(w http.ResponseWriter, r *http.Request) {
 		report(w, err)
 		return
 	}
-	list, err := s.inventory(s.db, pol, time.Now().UTC(), r.URL.Query().Get("nodeId"))
+	now := time.Now().UTC()
+	list, err := s.inventory(s.db, pol, now, r.URL.Query().Get("nodeId"))
+	if err == nil {
+		err = todayCheckins(s.db, list, now)
+	}
 	if err != nil {
 		report(w, err)
 		return

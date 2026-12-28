@@ -38,7 +38,7 @@ func TestClientGenerationOptions(t *testing.T) {
 	if err != nil || !strings.Contains(string(got), `"max_tokens":64`) || !strings.Contains(string(got), `"stop":["DONE"]`) {
 		t.Fatal(string(got), err)
 	}
-	for _, invalid := range []string{`"max_tokens":0`, `"max_completion_tokens":-1`, `"top_p":2`, `"stop":[""]`, `"response_format":{"type":"text","upstream":"x"}`,
+	for _, invalid := range []string{`"max_tokens":{}`, `"max_completion_tokens":[]`, `"top_p":"2"`, `"stop":[2]`, `"response_format":{"type":"text","upstream":"x"}`,
 		`"parallel_tool_calls":"true"`, `"stream_options":{"include_usage":1}`, `"reasoning_effort":{}`,
 		`"tool_choice":"auto","tool_choice":"none"`, `"authorization":"x"`, `"nodeId":"x"`, `"upstream":"x"`} {
 		if _, err := ChatPayload(ChatCompletions, []byte(body+invalid+"}")); err == nil {

@@ -157,6 +157,7 @@ func testHeartbeats(t *testing.T, s *server, pair tls.Certificate, b *browser, p
 		}
 		req.Header.Set("Content-Type", "application/json")
 		if len(protocols) > 0 {
+			req.Header.Set("X-Mesh-Large-Requests", "1")
 			req.Header.Set("X-Mesh-Machine", base64.RawURLEncoding.EncodeToString([]byte(`{"os":"Armbian","cpus":4,"memoryMiB":512,"mode":"binary","egress":{"ip":"203.0.113.8","location":"中国 北京","isp":"电信","checkedAt":"2025-01-02T00:00:00Z"}}`)))
 		}
 		for _, p := range protocols {
@@ -172,6 +173,12 @@ func testHeartbeats(t *testing.T, s *server, pair tls.Certificate, b *browser, p
 		defer res.Body.Close()
 		if res.StatusCode != want {
 			t.Fatalf("heartbeat: got %d want %d", res.StatusCode, want)
+		}
+		if want == 204 {
+			var large bool
+			if err := s.db.QueryRow("SELECT large_requests FROM nodes WHERE id=?", id).Scan(&large); err != nil || large != (len(protocols) > 0) {
+				t.Fatalf("stale large request capability: %v %v", large, err)
+			}
 		}
 	}
 	beat("edge-1", 0)

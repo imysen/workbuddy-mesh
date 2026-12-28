@@ -514,6 +514,23 @@ func (b *timedBody) Close() error { defer b.cancel(nil); return b.Closer.Close()
 
 var errFirstFrame = errors.New("首帧超时")
 
+// Only count time blocked waiting for the next bytes from the provider.
+// Time spent converting a frame or writing to the client isn't upstream idle.
+type idleReader struct {
+	io.Reader
+	wait   time.Duration
+	cancel context.CancelCauseFunc
+}
+
+func (r idleReader) Read(buf []byte) (int, error) {
+	timer := time.AfterFunc(r.wait, func() { r.cancel(context.DeadlineExceeded) })
+	n, err := r.Reader.Read(buf)
+	if !timer.Stop() {
+		return n, context.DeadlineExceeded
+	}
+	return n, err
+}
+
 func (w *workBuddy) Execute(ctx context.Context, c credential, in p.ExecutionRequest) (*http.Response, failure) {
 	var catalog map[string]p.EffortProfile
 	if snapshot := w.efforts.Load(); snapshot != nil {
@@ -587,7 +604,7 @@ func (w *workBuddy) Execute(ctx context.Context, c credential, in p.ExecutionReq
 		}
 		return nil, failure{"incompleteResponse", 502, 0}
 	}
-	wrapped.Reader = first
+	wrapped.Reader = idleReader{first, 5 * time.Minute, cancel}
 	result, err := p.ConvertChat(ctx, res, in)
 	if err != nil {
 		res.Body.Close()

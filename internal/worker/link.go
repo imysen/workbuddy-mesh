@@ -38,15 +38,15 @@ func (e *engine) post(ctx context.Context, path string, in, out any) (int, error
 	if out == nil && resp.StatusCode == 204 {
 		if path == "snapshots" {
 			capLimit, err := strconv.Atoi(resp.Header.Get("X-Mesh-Concurrency"))
-			if err != nil || capLimit < 0 || capLimit > 32 {
+			if err != nil || capLimit < 0 || capLimit > p.MaxAccountConcurrency {
 				capLimit = 1
 			}
 			if capLimit == 0 {
-				capLimit = nodeCapacity
+				capLimit = p.UnboundedCapacity
 			}
 			empty, err := strconv.Atoi(resp.Header.Get("X-Mesh-Empty-Seconds"))
 			e.mu.Lock()
-			e.accountCapacity = min(nodeCapacity, capLimit)
+			e.accountCapacity = capLimit
 			e.emptySeconds = nil
 			if err == nil && empty >= 0 && empty <= 604800 {
 				e.emptySeconds = &empty
@@ -70,6 +70,7 @@ func (e *engine) post(ctx context.Context, path string, in, out any) (int, error
 		e.mu.Lock()
 		e.reportNames = resp.Header.Get("X-Mesh-Account-Names") == "1"
 		e.reportReview = resp.Header.Get("X-Mesh-Review-Result") == "1"
+		e.reportLimits = resp.Header.Get("X-Mesh-Model-Limits") == "1"
 		e.mu.Unlock()
 	}
 	return 200, nil
@@ -222,8 +223,11 @@ func (e *engine) claim(ctx context.Context, id string) {
 		return
 	}
 	a := &localAccount{Ref: out.AccountRef, Owner: out.OwnerEpoch, Tag: t.Tag, Secret: *t.Pending, State: "unavailable", Models: []string{}, lease: out.LeaseUntil}
-	if old := e.state.Accounts[a.Ref]; old != nil && a.Secret.Nickname == "" {
-		a.Secret.Nickname = old.Secret.Nickname
+	if old := e.state.Accounts[a.Ref]; old != nil {
+		a.CheckedDay, a.UncertainDay = old.CheckedDay, old.UncertainDay
+		if a.Secret.Nickname == "" {
+			a.Secret.Nickname = old.Secret.Nickname
+		}
 	}
 	e.state.Accounts[a.Ref] = a
 	t.finish("authorized", "", a.Ref)
@@ -451,14 +455,16 @@ func (e *engine) snapshot() p.Snapshot {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.sequence++
-	out := p.Snapshot{NodeID: e.svc.cfg.NodeID, Epoch: e.state.Epoch, Sequence: e.sequence, GeneratedAt: time.Now().UTC(), State: "ready", Models: []string{}, Capacity: nodeCapacity, InFlight: e.total, Accounts: []p.Account{}}
+	out := p.Snapshot{NodeID: e.svc.cfg.NodeID, Epoch: e.state.Epoch, Sequence: e.sequence, GeneratedAt: time.Now().UTC(), State: "ready", Models: []string{}, Capacity: p.UnboundedCapacity, InFlight: e.total, Accounts: []p.Account{}}
 	seen := map[string]bool{}
 	for _, a := range e.state.Accounts {
 		if !a.leased(out.GeneratedAt) {
 			continue
 		}
 		state := a.State
-		if (a.inFlight >= max(1, e.accountCapacity) || a.refreshing) && state == "ready" {
+		// Slot use is reported separately. The Center compares it against the
+		// latest policy, so raising the limit does not leave a stale busy flag.
+		if a.refreshing && state == "ready" {
 			state = "busy"
 		}
 		if e.adapter == nil {
@@ -485,6 +491,12 @@ func (e *engine) snapshot() p.Snapshot {
 					item.Limited = map[string]time.Time{}
 				}
 				item.Limited[model] = until
+				if info, ok := a.LimitInfo[model]; ok && e.reportLimits {
+					if item.LimitInfo == nil {
+						item.LimitInfo = map[string]p.LimitInfo{}
+					}
+					item.LimitInfo[model] = info
+				}
 			}
 		}
 		out.Accounts = append(out.Accounts, item)

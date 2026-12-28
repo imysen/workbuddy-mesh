@@ -82,6 +82,11 @@ func (a Account) Validate() error {
 			return ErrInvalid
 		}
 	}
+	for model, info := range a.LimitInfo {
+		if info.StartedAt.IsZero() || !info.StartedAt.Before(a.Limited[model]) || !member(info.Reason, "modelLimited", "modelBusy", "modelUnavailable") {
+			return ErrInvalid
+		}
+	}
 	if (a.QuotaObservedAt == nil) != (a.Packages == nil) || a.QuotaObservedAt != nil && a.QuotaObservedAt.IsZero() {
 		return ErrInvalid
 	}

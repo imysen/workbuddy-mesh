@@ -3,6 +3,9 @@ import type {AccountRow, Availability, Execution, Receipt, Settlement} from './a
 export const accountName = (row: AccountRow) =>
   row.account.nickname || row.label || row.account.accountRef;
 
+export const accountConcurrency = ({account}: AccountRow) =>
+  `${account.inFlight} / ${account.capacity === 0 ? '不限' : account.capacity}`;
+
 export const accountState: Record<Availability, string> = {
   clock_skew: '节点时间异常',
   version_low: '节点版本过低', protocol_incompatible: '通信协议不兼容', version_invalid: '节点版本无效',

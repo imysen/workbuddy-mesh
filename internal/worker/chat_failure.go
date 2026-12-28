@@ -31,6 +31,11 @@ func chatRetry(res *http.Response, e *p.ChatError, o *p.ExecutionOptions) failur
 }
 
 func classifyChat(res *http.Response, e *p.ChatError) failure {
+	// A gateway can return HTML or echo unrelated business codes in its 413.
+	// The rejection is specific to the request, not to the account or model.
+	if res.StatusCode == http.StatusRequestEntityTooLarge {
+		return failure{"upstreamRequestTooLarge", res.StatusCode, 0}
+	}
 	code, msg := e.Code, e.Message
 	if code == 11140 && e.HasMessage("request illegal") {
 		msg = "request illegal"
@@ -85,7 +90,7 @@ func classifyChat(res *http.Response, e *p.ChatError) failure {
 	case 11151:
 		return failure{"emptyContent", 400, 0}
 	}
-	if res.StatusCode == 400 || res.StatusCode == 413 || res.StatusCode == 422 ||
+	if res.StatusCode == 400 || res.StatusCode == 422 ||
 		strings.Contains(msg, "unmarshal chat params failed") || strings.Contains(msg, "prompt is too long") {
 		return failure{"badParams", 400, 0}
 	}

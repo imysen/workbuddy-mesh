@@ -5,8 +5,10 @@ import {useEffect, useState} from 'react';
 import {center} from '@/api/center';
 import type {AccountRow,CreditPackage} from '@/api/contracts';
 import {amount, hashParam, timestamp} from '@/utils';
-import {accountName, accountState, healthClass, healthTone, healthAdvice} from '@/labels';
+import {accountConcurrency, accountName, accountState, healthClass, healthTone, healthAdvice} from '@/labels';
 import {AddAccountDialog} from '@/components/AddAccountDialog';
+import {ModelLimits} from '@/components/ModelLimits';
+import {CheckinMenu, CheckinButton, canCheckin} from '@/components/Checkin';
 import {Fields, Notice, pushToast, Sheet, useAction, useResource} from '@/components/shared';
 
 import './snapshot.css';
@@ -149,6 +151,18 @@ export default function Accounts() {
     return {nodes, list, overview};
   });
   const {data, loading, error, refresh} = source;
+  const sign = useAction();
+  const checkin = (accounts:AccountRow[]) => sign.run(async () => {
+    const result = await center.checkin(accounts.map(a=>a.account.accountRef));
+    pushToast(`已安排 ${result.queued} 个账号签到，跳过 ${result.skipped} 个`, 'ok');
+    await refresh();
+  });
+  const pending = data?.list.some(a => ['pending','running'].includes(a.checkin?.state ?? ''));
+  useEffect(() => {
+    if (!pending) return;
+    const timer = window.setTimeout(()=>void refresh(), 4000);
+    return ()=>window.clearTimeout(timer);
+  }, [pending,data,refresh]);
 
   const [node, setNode] = useState(hashParam('node'));
   const [q, search] = useState(hashParam('account') || hashParam('model'));
@@ -242,10 +256,12 @@ export default function Accounts() {
   return (
     <div aria-busy={loading}>
       <PageHeader id="accounts">
+        <CheckinMenu accounts={allAccounts} targets={rows.filter(canCheckin)} busy={sign.busy} submit={checkin} />
         <button disabled={loading} onClick={() => refresh()}><RefreshCw size={15} />刷新快照</button>
         <button className="primary" onClick={add}><Plus size={16} />添加账号</button>
       </PageHeader>
       <Notice error={error} loading={loading && !data} refresh={refresh} />
+      <Notice error={sign.error} />
 
       {data && (
         <>
@@ -445,7 +461,7 @@ export default function Accounts() {
                             <span className={healthClass(a.availability)}>{accountState[a.availability]}</span>
                             {a.account.reviewResult && <div className="sub">{reviewLabels[a.account.reviewResult]}</div>}
                             {a.account.reviewAt && <div className="sub">复核 {timestamp(a.account.reviewAt).slice(5)}</div>}
-                            {a.account.modelLimits && <div><span className="tag health waiting">部分模型限流</span></div>}
+                            <ModelLimits rows={[a]} />
                           </td>
                           <td className="cred" data-l="积分">
                             <div className="n">{amount(a.availableCredits)}</div>
@@ -456,7 +472,7 @@ export default function Accounts() {
                             </div>
                           </td>
                           <td className="num" data-l="在途">
-                            {a.account.inFlight} / {a.account.capacity}
+                            {accountConcurrency(a)}
                           </td>
                           <td data-l="到期">
                             <div className="num" style={{fontSize: 12.5}}>
@@ -470,6 +486,7 @@ export default function Accounts() {
                           </td>
                           <td className="c-acts">
                             <div className="acts">
+                              <CheckinButton row={a} busy={sign.busy} submit={checkin}/>
                               <button
                                 type="button"
                                 className="xs"
@@ -643,9 +660,9 @@ function Details({a, node, close, refresh}: Selection & {node: string}) {
           ['处理建议', healthAdvice[a.availability] ?? '—'],
           ...(a.account.reviewResult ? [['复核结果', reviewLabels[a.account.reviewResult]] as [string,string]] : []),
           ...(a.account.reviewAt ? [['复核时间', timestamp(a.account.reviewAt)] as [string,string]] : []),
-          ...Object.entries(a.account.modelLimits ?? {}).map(([m, until]): [string,string] => ['模型限流', m + ' · 至 ' + timestamp(until)]),
+          ...(a.account.modelLimits ? [['模型限制', <ModelLimits rows={[a]}/>] as [string,React.ReactNode]] : []),
           ['积分余额', amount(a.availableCredits)],
-          ['在途请求', `${a.account.inFlight} / ${a.account.capacity}`],
+          ['在途请求', accountConcurrency(a)],
           ['积分更新时间', timestamp(a.account.quotaObservedAt)],
           ['节点快照', timestamp(a.generatedAt)],
           ['可用模型', a.account.models.join('、') || '暂无'],

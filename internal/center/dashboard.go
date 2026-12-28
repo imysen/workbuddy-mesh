@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math/big"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -121,17 +122,27 @@ func (s *server) trend(w http.ResponseWriter, r *http.Request) {
 		report(w, err)
 		return
 	}
-	rows, err = s.db.Query(`SELECT model,node,account,receipt FROM executions WHERE created BETWEEN ? AND ? AND conflict=0 AND json_extract(receipt,'$.errorCode') IN ('upstreamQueued','modelLimited') ORDER BY created DESC`, now.Add(-8*24*time.Hour).UnixMilli(), now.UnixMilli())
+	rows, err = s.db.Query(`SELECT model,node,account,receipt FROM executions WHERE created BETWEEN ? AND ? AND conflict=0 AND json_extract(receipt,'$.errorCode') IN ('upstreamQueued','modelLimited','modelBusy','modelUnavailable') ORDER BY created DESC`, now.Add(-8*24*time.Hour).UnixMilli(), now.UnixMilli())
 	if err != nil {
 		report(w, err)
 		return
 	}
 	defer rows.Close()
-	limits := []any{}
-	seen := map[[3]string]bool{}
+	type limit struct {
+		Model      string    `json:"model"`
+		NodeID     string    `json:"nodeId"`
+		AccountRef string    `json:"accountRef"`
+		Until      time.Time `json:"until"`
+		StartedAt  time.Time `json:"startedAt"`
+		Reason     string    `json:"reason"`
+	}
+	limits := []limit{}
+	seen := map[[4]string]int{}
 	for rows.Next() {
 		var m, n, a, raw string
 		var rec struct {
+			ErrorCode         string
+			ActualAccountRef  string
 			FinishedAt        time.Time
 			RetryAfterSeconds int
 		}
@@ -139,14 +150,28 @@ func (s *server) trend(w http.ResponseWriter, r *http.Request) {
 			report(w, err)
 			return
 		}
-		key := [3]string{m, n, a}
-		if seen[key] || json.Unmarshal([]byte(raw), &rec) != nil || rec.RetryAfterSeconds < 1 || rec.RetryAfterSeconds > 2147483647 {
+		if json.Unmarshal([]byte(raw), &rec) != nil || rec.RetryAfterSeconds < 1 || rec.RetryAfterSeconds > 2147483647 || rec.FinishedAt.After(now.Add(time.Second*5)) {
 			continue
+		}
+		if rec.ActualAccountRef != "" {
+			a = rec.ActualAccountRef
+		}
+		m = strings.TrimPrefix(m, "cn:")
+		key := [4]string{m, n, a, "model"}
+		if rec.ErrorCode == "upstreamQueued" {
+			key[0], key[3] = "", "account"
 		}
 		until := rec.FinishedAt.Add(time.Duration(rec.RetryAfterSeconds) * time.Second)
 		if until.After(now) {
-			seen[key] = true
-			limits = append(limits, map[string]any{"model": m, "nodeId": n, "accountRef": a, "until": until})
+			l := limit{m, n, a, until, rec.FinishedAt, rec.ErrorCode}
+			if i, ok := seen[key]; ok {
+				if until.After(limits[i].Until) {
+					limits[i] = l
+				}
+				continue
+			}
+			seen[key] = len(limits)
+			limits = append(limits, l)
 		}
 	}
 	if err = rows.Err(); err != nil {

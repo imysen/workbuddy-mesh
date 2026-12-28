@@ -38,9 +38,6 @@ func (b *responseTools) walk(data json.RawMessage, ns string, discovery, loaded 
 			continue
 		}
 		switch text(tool["type"]) {
-		case "web_search", "web_search_preview", "image_generation":
-			// Hosted declarations can coexist with local functions, but have no Chat executor.
-			continue
 		case "namespace":
 			name := strings.TrimSpace(text(tool["name"]))
 			if name == "" {
@@ -68,7 +65,9 @@ func (b *responseTools) walk(data json.RawMessage, ns string, discovery, loaded 
 			continue
 		case "", "function", "custom":
 		default:
-			return false
+			// 2API skips hosted declarations without a Chat executor, preserving
+			// the other functions in the same request.
+			continue
 		}
 		custom := text(tool["type"]) == "custom"
 		if inner := tool["function"]; inner != nil {

@@ -6,6 +6,8 @@ import {Security} from './views/Security';
 import {CopyText} from './components/shared';
 import {AddAccountDialog} from './components/AddAccountDialog';
 import Accounts from './views/Accounts';
+import Home from './views/Overview';
+import {ModelLimits} from './components/ModelLimits';
 import Nodes from './views/Nodes';
 import PolicyPage from './views/Policy';
 import {RequestPanel} from './views/RequestPanel';
@@ -262,6 +264,30 @@ it('并发更新不覆盖本地草稿，明确点击后读取新版本', async (
   expect(screen.getByText('策略版本 2')).toBeTruthy();
   expect(field.value).toBe('100');
 });
+it('推理请求上限可设为超过 4 MiB 的整数，填 0 取消限制', async () => {
+  vi.spyOn(center, 'requestPolicy').mockResolvedValue(defaultRules);
+  vi.spyOn(center, 'releases').mockResolvedValue({centerVersion: 'dev', autoEnroll: false, settings: {manifestUrl: ''}});
+  vi.spyOn(center, 'overview').mockResolvedValue({models: ['m']} as Overview);
+  const initial: Policy = {
+    version: 1, strategy: 'earliest_expiry', stickySeconds: 1800, snapshotTtlSeconds: 60, quotaTtlSeconds: 600,
+    advanced: {aliases: {}, prices: {}, bodyMiB: 0, firstSeconds: 120} as Policy['advanced'],
+  };
+  vi.spyOn(center, 'policy').mockResolvedValue(initial);
+  const put = vi.spyOn(center, 'updatePolicy').mockImplementation(async (s) => ({...s, version: s.version + 1}));
+  render(<PolicyPage />);
+  const field = await screen.findByLabelText('请求体上限（MiB）') as HTMLInputElement;
+  expect(field.value).toBe('0');
+  for (const value of ['-1', '1.5', '8796093022208']) {
+    fireEvent.change(field, {target: {value}});
+    await click('保存请求上限');
+  }
+  expect(put).not.toHaveBeenCalled();
+  for (const bodyMiB of [64, 0]) {
+    fireEvent.change(field, {target: {value: String(bodyMiB)}});
+    await click('保存请求上限');
+    expect(put).toHaveBeenLastCalledWith(expect.objectContaining({advanced: {...initial.advanced, bodyMiB}}));
+  }
+});
 it('分区保存不会提交其他组草稿，切换标签和撤销只影响当前组', async()=>{
   vi.spyOn(center,'requestPolicy').mockResolvedValue(defaultRules);
   vi.spyOn(center,'releases').mockResolvedValue({centerVersion:'dev',autoEnroll:false,settings:{manifestUrl:''}});
@@ -273,15 +299,18 @@ it('分区保存不会提交其他组草稿，切换标签和撤销只影响当�
   render(<PolicyPage/>);
   const soft=await screen.findByLabelText('软限流冷却') as HTMLInputElement;
   fireEvent.change(soft,{target:{value:'12m'}});
-  fireEvent.change(screen.getByLabelText('单账号最大并发'),{target:{value:'2'}});
+  fireEvent.change(screen.getByLabelText('单账号最大并发'),{target:{value:'65'}});
   await click('保存并发与熔断');
-  expect(put).toHaveBeenCalledWith({...initial,advanced:{...initial.advanced,concurrency:2}});
+  expect(put).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText('单账号最大并发'),{target:{value:'64'}});
+  await click('保存并发与熔断');
+  expect(put).toHaveBeenCalledWith({...initial,advanced:{...initial.advanced,concurrency:64}});
   await click('模型映射');await click('添加映射');
   fireEvent.change(screen.getByLabelText('别名 1'),{target:{value:'*'}});
   fireEvent.change(screen.getByLabelText('目标模型 1'),{target:{value:'m'}});
   await click('保存模型别名');await click('上游配置');
   expect(soft.value).toBe('12m');await click('保存限流与冷却');
-  expect(put).toHaveBeenLastCalledWith({...initial,version:6,advanced:{...initial.advanced,concurrency:2,aliases:{'*':'m'},softSeconds:720}});
+  expect(put).toHaveBeenLastCalledWith({...initial,version:6,advanced:{...initial.advanced,concurrency:64,aliases:{'*':'m'},softSeconds:720}});
   fireEvent.change(soft,{target:{value:'19m'}});await click('撤销限流与冷却');expect(soft.value).toBe('12m');
 });
 it('回执冲突或结果未知不允许补录费用', () => {
@@ -308,6 +337,56 @@ it('密钥仅创建成功时展示一次，关闭后仅显示前缀', async () =
   await click('我已保存');
   expect(document.body.innerHTML).not.toContain('mock-private');
   expect(screen.getByText('display…')).toBeTruthy();
+});
+function limitedAccount(ref:string):AccountRow {
+  return {
+    account:{accountRef:ref, nickname:'测试用户'+ref, models:['embedding-demo'], capacity:1, inFlight:0, state:'ready',
+      ownerEpoch:1,packages:null,quotaObservedAt:null,
+      modelLimits:{'embedding-demo':new Date(Date.now()+60000).toISOString()},
+      modelLimitInfo:{'embedding-demo':{reason:'modelUnavailable',startedAt:new Date(Date.now()-3540000).toISOString()}}},
+    availability:'unknown_quota', nodeId:node.nodeId, label:'',isEnabled:true,availableCredits:'17',
+    generatedAt:new Date().toISOString(),nextExpiry:null,
+  };
+}
+it('首页按账号显示节点模型限制，即使回执列表为空，余额仍待核对',async()=>{
+  vi.spyOn(center,'nodes').mockResolvedValue([node]);
+  vi.spyOn(center,'accounts').mockResolvedValue([limitedAccount('A'),limitedAccount('B')]);
+  vi.spyOn(center,'overview').mockResolvedValue({models:[],readyAccounts:0,onlineNodes:1,knownCredits:'0',unknownBalances:2,
+    asOf:new Date().toISOString(),pendingCount:0,requestCount:0,inputTokens:0,outputTokens:0,confirmedCredits:'0'});
+  vi.spyOn(center,'trend').mockResolvedValue({points:[],limits:[]});
+  render(<Home/>);
+  expect(await screen.findAllByText('embedding-demo')).toHaveLength(2);
+  const links=screen.getAllByText('embedding-demo').map(el=>el.closest('a')!);
+  for (const ref of ['A','B']) {
+    const row=links.find(el=>el.textContent?.includes('测试用户'+ref));
+    expect(row?.getAttribute('href')).toBe('#logs?model=embedding-demo&account='+ref);
+    for(const text of ['测试用户'+ref,'测试节点','模型不可用','共 1小时','剩余','恢复']) expect(row?.textContent).toContain(text);
+  }
+});
+it('同一限制的快照和回执只显示一次，倒计时结束自动消失', async()=>{
+  vi.useFakeTimers();
+  const a=limitedAccount('A');
+  const receipt={accountRef:'A',nodeId:node.nodeId,model:'cn:embedding-demo',until:a.account.modelLimits!['embedding-demo']!};
+  render(<ModelLimits rows={[a]} receipts={[receipt]}/>);
+  expect(screen.getAllByText('embedding-demo')).toHaveLength(1);
+  await advance(59000);
+  expect(screen.getByText('剩余 1秒')).toBeTruthy();
+  await advance(1000);
+  expect(screen.queryByText('embedding-demo')).toBeNull();
+});
+it('账号行显示具体限制；一键签到只提交筛选结果中未签的账号',async()=>{
+  const a=limitedAccount('A'),b=limitedAccount('B'),c=limitedAccount('C');
+  b.checkin={accountRef:'B',source:'login',state:'already',at:new Date().toISOString()};
+  vi.spyOn(center,'accounts').mockResolvedValue([a,b,c]);
+  vi.spyOn(center,'nodes').mockResolvedValue([node]);
+  const submit=vi.spyOn(center,'checkin').mockResolvedValue({queued:1,skipped:0});
+  render(<Accounts/>);
+  await screen.findByText('一键签到 · 2');
+  expect(button('已签').hasAttribute('disabled')).toBe(true);
+  fireEvent.change(screen.getByLabelText('搜索账号'),{target:{value:'测试用户A'}});
+  expect(screen.getByText('embedding-demo')).toBeTruthy();
+  await click('一键签到 · 1');
+  expect(submit).toHaveBeenCalledWith(['A']);
 });
 it('积分保留完整精度，未知排最后，备注修改后可搜索并按状态过滤', async () => {
   const asset = (accountRef: string, availableCredits: string | null) =>

@@ -237,7 +237,9 @@ func Run(ctx context.Context, cfg Config) error {
 			}
 		}
 	}()
-	defer func() { cancelRun(); <-samplesDone; <-reconciled; <-catalogDone }()
+	checkinsDone := make(chan struct{})
+	go func() { defer close(checkinsDone); s.checkinLoop(runCtx) }()
+	defer func() { cancelRun(); <-samplesDone; <-reconciled; <-catalogDone; <-checkinsDone }()
 	done := make(chan error, 4)
 	if direct != nil {
 		direct.BaseContext = admin.BaseContext

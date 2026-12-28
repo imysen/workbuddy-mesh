@@ -113,6 +113,7 @@ paths:
       operationId: executeRequest
       parameters:
         - {in: header, name: X-Mesh-Options, description: mTLS 中控随单传递的并发、冷却与出站执行参数 JSON，不含映射或价目，旧中控省略, schema: {type: string, maxLength: 4096}}
+        - {in: header, name: X-Mesh-Renew-Execution, description: 新中控按原执行进度续期，允许持续生成超过初始期限。, schema: {type: string, const: "1"}}
         - {in: header, name: X-Mesh-Client-IP, description: 仅在开启透传时使用的直连地址, schema: {type: string}}
       x-status: implemented
       summary: 严格使用中控指定的一个账号执行一次请求
@@ -124,7 +125,7 @@ paths:
         本地明确拒绝时也要持久化 rejected、before_send、actualAccountRef=null 和 usage=null 并补传。不可另选账号。
         实际发出前再次校验有效租约、账号状态和截止时间。去重记录至少保留至 deadline 加容差且不短于 24 小时，未确认的回执不得淘汰。
         在可能向上游发送首字节前将阶段持久化为 sent；崩溃后不能证明未发送时记 unknown。
-        连接中断或到达 deadline 时向上游传播取消，释放本地并发槽，记录已知用量和结果。
+        连接中断时向上游传播取消；未协商续期的旧中控仍按初始 deadline 取消，释放本地并发槽，记录已知用量和结果。
         失联、超时、断流和状态不明时只查原 executionId，不补发、换号或跨节点重试。
         retryAfterSeconds 仅指后续可接受新请求的等待时间，不授权自动重放当前请求。
       requestBody:
@@ -178,7 +179,7 @@ paths:
                 phase: before_send
                 message: 账号归属已变化，请同步状态。
         '413':
-          description: 请求超出本节点允许的大小，未提交上游。
+          description: WorkBuddy 上游拒绝过大的请求体（upstreamRequestTooLarge）。旧版 Worker 不支持超过 4 MiB 的请求。新版 Worker 不再单独设置固定的推理请求体上限。
           content:
             application/json:
               schema:
@@ -404,7 +405,7 @@ components:
         deadline:
           type: string
           format: date-time
-          description: RFC 3339 绝对截止时间。收到时已过期则在本地拒绝。
+          description: RFC 3339 初始派单期限。收到时已过期则在本地拒绝。协商续期后，运行中的任务按首帧和读空闲超时处理。
         operation:
           type: string
           enum: [chat.completions, responses]

@@ -23,18 +23,31 @@ func instruction(text string) promptFields {
 // converting Responses instructions to a normal system message.
 func parseClientRequest(op string, raw []byte) (p.Request, []byte, error) {
 	req, err := p.ValidateRequest(op, raw)
-	if err == nil || op != p.Responses || len(raw) > p.MaxRequestBytes {
+	if err == nil || op != p.Responses {
 		return req, raw, err
 	}
 	var body promptFields
-	if p.Decode(raw, &body) != nil || len(body["instructions"]) == 0 || body["instructions"][0] != '"' {
+	if p.Decode(raw, &body) != nil || len(body["instructions"]) == 0 {
 		return req, raw, err
+	}
+	// 2API instructionsText also accepts an array of text parts.
+	var text string
+	if json.Unmarshal(body["instructions"], &text) != nil {
+		var parts []struct{ Text string }
+		if json.Unmarshal(body["instructions"], &parts) != nil {
+			return req, raw, err
+		}
+		var joined strings.Builder
+		for _, part := range parts {
+			joined.WriteString(part.Text)
+		}
+		text = joined.String()
 	}
 	items, ok := promptItems(body["input"])
 	if !ok {
 		return req, raw, err
 	}
-	if text := promptText(body["instructions"]); text != "" {
+	if text = strings.TrimSpace(text); text != "" {
 		body["input"] = json.RawMessage(jsonText(append([]promptFields{instruction(text)}, items...)))
 	}
 	delete(body, "instructions")
@@ -45,6 +58,13 @@ func parseClientRequest(op string, raw []byte) (p.Request, []byte, error) {
 func promptItems(raw json.RawMessage) ([]promptFields, bool) {
 	if len(raw) > 0 && raw[0] == '"' && promptText(raw) != "" {
 		return []promptFields{{"role": json.RawMessage(`"user"`), "content": raw}}, true
+	}
+	if len(raw) > 0 && raw[0] == '{' {
+		var item promptFields
+		if json.Unmarshal(raw, &item) != nil || len(item) == 0 {
+			return nil, false
+		}
+		return []promptFields{item}, true
 	}
 	var items []promptFields
 	err := json.Unmarshal(raw, &items)
@@ -67,14 +87,22 @@ func replaceOpening(m promptFields, line string) {
 		return json.RawMessage(jsonText(text[:loc[3]] + line + text[end:]))
 	}
 	content := m["content"]
+	if len(content) == 0 {
+		return
+	}
 	if content[0] == '"' {
 		m["content"] = replace(content)
 		return
 	}
 	var parts []promptFields
-	if json.Unmarshal(content, &parts) == nil && len(parts) > 0 {
-		parts[0]["text"] = replace(parts[0]["text"])
-		m["content"] = json.RawMessage(jsonText(parts))
+	if json.Unmarshal(content, &parts) == nil {
+		for _, part := range parts {
+			if text := part["text"]; len(text) > 0 && text[0] == '"' {
+				part["text"] = replace(text)
+				m["content"] = json.RawMessage(jsonText(parts))
+				break
+			}
+		}
 	}
 }
 
@@ -86,7 +114,8 @@ func historyCut(items []promptFields, turns int) int {
 	}
 	cut := 0
 	for i := len(items) - 1; i >= 0; i-- {
-		if promptText(items[i]["role"]) == "user" {
+		role, kind := promptText(items[i]["role"]), promptText(items[i]["type"])
+		if role == "user" || role == "" && (kind == "" || kind == "message") {
 			turns--
 			if turns == 0 {
 				cut = i
@@ -97,7 +126,7 @@ func historyCut(items []promptFields, turns int) int {
 	return cut
 }
 func (v requestPolicy) apply(op string, raw []byte) ([]byte, error) {
-	if v.Mode == "passthrough" && !v.ReplaceIdentity && !v.StripNames && v.History == 0 {
+	if v.Mode == "passthrough" && !v.ReplaceIdentity && !(v.StripNames && op == p.ChatCompletions) && v.History == 0 {
 		return raw, nil
 	}
 	var body promptFields

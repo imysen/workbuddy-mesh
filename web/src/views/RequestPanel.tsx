@@ -51,7 +51,7 @@ export function RequestPanel() {
     }}>
       <header><div><h3>系统提示词</h3><p>适用于所有密钥的 Chat Completions 和 Responses 请求。</p></div>
         {dirty && <button type="button" disabled={locked} onClick={() => {set(formData(saved)); a.clear();}}><RotateCcw size={14}/>撤销</button>}
-        <button className={dirty?'primary':''} aria-label="保存请求配置" disabled={locked || !dirty || size > 16384 || (custom && !draft.prompt.trim()) || (identity && !draft.identity.trim())}>
+        <button className={dirty?'primary':''} aria-label="保存请求配置" disabled={locked || !dirty || (custom && !draft.prompt.trim()) || (identity && !draft.identity.trim())}>
           <Save size={14}/>保存
         </button>
       </header>
@@ -70,7 +70,7 @@ export function RequestPanel() {
             </label>
             <label className="fld">
               <span className="lb">历史裁剪轮数</span>
-              <input type="number" aria-label="历史裁剪轮数" required min={0} max={1000}
+              <input type="number" aria-label="历史裁剪轮数" required min={0}
                 value={Number.isNaN(draft.historyTurns) ? '' : draft.historyTurns}
                 onChange={(e) => set({...draft, historyTurns: e.target.valueAsNumber})} />
               <span className="hint">0 不裁剪。按用户消息计轮，包含当前轮，保留所有系统和开发者指令。</span>
@@ -78,7 +78,7 @@ export function RequestPanel() {
           </div>
           {custom && <>
             <label className="fld">
-              <span className="lb">中控系统提示词 · {size} / 16384 字节</span>
+              <span className="lb">中控系统提示词 · {size} 字节</span>
               <textarea aria-label="中控系统提示词" rows={6} required value={draft.prompt}
                 placeholder="例如：请优先使用简体中文，代码示例附上必要注释。"
                 onChange={(e) => set({...draft, prompt: e.target.value})} />
@@ -90,13 +90,12 @@ export function RequestPanel() {
                 e.target.value = '';
                 if (!file) return;
                 void a.run(async () => {
-                  if (file.size > 16384) throw new Error('文件超过 16 KiB');
                   const prompt = await file.text();
                   if (/[\u0000\uFFFD]/.test(prompt)) throw new Error('请使用 UTF-8 纯文本文件');
                   set({...draft, prompt});
                 });
               }} />
-              <span className="hint">导入只更新草稿。保存后提示词存入中控，并随请求发往上游。</span>
+              <span className="hint">导入只更新草稿。保存后提示词存入中控，并随请求发往上游。本页保存的整份配置（JSON）上限为 128 KiB。</span>
             </label>
           </>}
           {draft.mode !== 'replace' && <label className="cfg-row switch">

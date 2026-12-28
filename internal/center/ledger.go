@@ -309,6 +309,9 @@ func (s *server) maintain() error {
 	}
 	// Preserve open, disputed and manually settled records. Times use different units.
 	cutoff := now.AddDate(0, 0, -90)
+	if _, err = tx.Exec(`DELETE FROM checkins WHERE day<?`, cutoff.In(beijingTime).Format(time.DateOnly)); err != nil {
+		return err
+	}
 	// Group exact decimal amounts as text. Both statements use the same ordered
 	// batch inside the same write transaction, so retries cannot count rows twice.
 	const batch = `SELECT rowid FROM executions WHERE created<? AND released IS NOT NULL AND conflict=0 AND settlement!='pending' AND evidence IS NULL ORDER BY created,rowid LIMIT 500`
@@ -332,6 +335,55 @@ func (s *server) maintain() error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// A reservation expires if the Worker disappears, not because an answer
+// takes a long time. Probe the original execution, never resend its payload.
+func (s *server) watchExecution(ctx context.Context, cancel context.CancelCauseFunc, n node, id string, deadline time.Time) {
+	timer := time.NewTimer(time.Until(deadline.Add(-time.Minute)))
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		if !deadline.After(time.Now()) {
+			cancel(context.DeadlineExceeded)
+			return
+		}
+		// Reconciliation may already have renewed this lease. If a status
+		// check fails, retry during the remaining minute of the old lease.
+		var until int64
+		for attempt := 0; attempt < 2; attempt++ {
+			err := s.db.QueryRowContext(ctx, "SELECT deadline FROM executions WHERE id=? AND released IS NULL AND receipt IS NULL", id).Scan(&until)
+			if err == sql.ErrNoRows {
+				return
+			}
+			if err == nil && until > deadline.UnixMilli() {
+				deadline = time.UnixMilli(until)
+				break
+			}
+			if attempt == 0 {
+				s.recoverReceipt(ctx, n, id)
+			}
+		}
+		left := time.Until(deadline)
+		if left > time.Minute {
+			timer.Reset(left - time.Minute)
+		} else {
+			timer.Reset(min(10*time.Second, left))
+		}
+	}
+}
+
+func (s *server) renewExecution(ctx context.Context, v p.ExecutionProgress, now time.Time) {
+	if v.Phase != "sent" && v.Phase != "streaming" {
+		return
+	}
+	_, _ = s.db.ExecContext(ctx, `UPDATE executions SET deadline=? WHERE id=? AND request=? AND node=? AND epoch=? AND account=? AND owner=?
+		AND released IS NULL AND receipt IS NULL AND deadline>? AND deadline<=?`,
+		now.Add(5*time.Minute).UnixMilli(), v.ExecutionID, v.RequestID, v.NodeID, v.Epoch, v.AccountRef, v.OwnerEpoch, now.UnixMilli(), now.Add(90*time.Second).UnixMilli())
 }
 
 // Reconciliation only queries the original execution. The worker also
@@ -380,6 +432,14 @@ func (s *server) recoverReceipt(ctx context.Context, n node, id string) {
 		return
 	}
 	defer res.Body.Close()
+	if res.StatusCode == http.StatusAccepted {
+		data, err := io.ReadAll(io.LimitReader(res.Body, 32<<10))
+		var progress p.ExecutionProgress
+		if err == nil && p.Decode(data, &progress) == nil && progress.NodeID == n.ID && progress.ExecutionID == id {
+			s.renewExecution(ctx, progress, time.Now())
+		}
+		return
+	}
 	if res.StatusCode != 200 {
 		return
 	}

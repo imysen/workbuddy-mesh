@@ -1,0 +1,13 @@
+.sign-plan {display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:13px}
+.sign-plan label {display:flex;align-items:center;gap:6px}
+.sign-plan .primary {margin-left:auto}
+.sign-hours {width:100%;display:grid;gap:5px;grid-template-columns:repeat(auto-fit,minmax(60px,1fr))}
+.sign-hours button {width:100%}
+.sign-logs > div {display:grid;align-items:center;grid-template-columns:125px minmax(0,1fr) 36px max-content;gap:8px;padding:10px 0;font-size:12px;border-top:1px solid var(--line-soft);overflow-wrap:anywhere}
+.sign-logs > div > :first-child {color:var(--ink-2)}
+.sign-action.checked:disabled {color:var(--ok);opacity:1}
+@media(max-width:540px){
+  .sign-logs > div {grid-template-columns:1fr auto}
+  .sign-logs b {grid-row:1}
+  .sign-logs .tag {grid-column:2;grid-row:1}
+}

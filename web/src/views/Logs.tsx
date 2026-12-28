@@ -14,6 +14,7 @@ const reasons: Record<string,[string,string]> = {
   gatewayAuth:['review','网关鉴权异常'], networkError:['review','网络异常'], upstreamError:['review','上游异常'],
   firstFrameTimeout:['review','首帧等待超时'], incompleteResponse:['review','响应中断'],
   badParams:['review','请求参数错误'], promptTooLong:['review','上下文过长'], invalidImage:['review','图片无效'],
+  upstreamRequestTooLarge:['review','上游拒绝过大的请求体（413）'],
   toolMismatch:['review','工具结果不匹配'], emptyContent:['review','消息为空'], emptyReasoningOnly:['review','只有思考内容'],
   upstreamBusy:['waiting','上游繁忙'], modelBusy:['waiting','模型繁忙'], modelMissing:['review','模型不存在'], modelUnavailable:['review','账号无此模型权限'],
   modelLimited:['waiting','模型限流'], upstreamQueued:['waiting','请求限流'], quotaExhausted:['neutral','积分耗尽'],

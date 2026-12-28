@@ -104,7 +104,8 @@ func (s *server) heartbeat(w http.ResponseWriter, r *http.Request) {
 		proto = int(v)
 	}
 	// 在写入时重验当前绑定，避免复用旧 TLS 连接时误更新重建后的节点。
-	res, err := s.db.ExecContext(r.Context(), `UPDATE nodes SET version=?,protocol=?,arch=?,uptime=?,seen=? WHERE id=? AND ip=? AND pin=?`, h.Version, proto, h.Arch, *h.Uptime, time.Now().Unix(), h.ID, leaf.IPAddresses[0].String(), fingerprint(leaf.Raw))
+	largeRequests := r.Header.Get("X-Mesh-Large-Requests") == "1"
+	res, err := s.db.ExecContext(r.Context(), `UPDATE nodes SET version=?,protocol=?,arch=?,uptime=?,seen=?,large_requests=? WHERE id=? AND ip=? AND pin=?`, h.Version, proto, h.Arch, *h.Uptime, time.Now().Unix(), largeRequests, h.ID, leaf.IPAddresses[0].String(), fingerprint(leaf.Raw))
 	if err != nil {
 		dbError(w, err)
 		return

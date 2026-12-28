@@ -12,7 +12,7 @@ const builtins: Record<string, Price> = {
 function parsePrices(text: string): Record<string, Price> | null {
   try {
     const data = JSON.parse(text);
-    if (!data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).length > 256) return null;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
     for (const [name, price] of Object.entries(data as Record<string, Price>)) {
       if (!name.trim() || Object.keys(price).length !== 2) return null;
       for (const rate of [price.peak, price.offPeak]) {
@@ -80,7 +80,6 @@ export function Mapping({
             <input
               aria-label={`别名 ${i + 1}`}
               required
-              maxLength={160}
               value={a}
               placeholder="客户端模型名或 *"
               onChange={(e) => patch(i, e.target.value, b)}
@@ -89,7 +88,6 @@ export function Mapping({
             <input
               aria-label={`目标模型 ${i + 1}`}
               required
-              maxLength={160}
               value={b}
               list="actual-models"
               placeholder="选择或输入上游模型"
@@ -110,7 +108,7 @@ export function Mapping({
           <span>
             兜底模型<small>用 * 匹配没有显式别名且不在密钥直连列表中的名称。黑名单始终生效。</small>
           </span>
-          <button type="button" disabled={rows.length >= 256} onClick={() => set([...rows, ['', '']])}>
+          <button type="button" onClick={() => set([...rows, ['', '']])}>
             <Plus size={15} />
             添加映射
           </button>

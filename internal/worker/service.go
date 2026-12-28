@@ -86,6 +86,7 @@ func (s *service) heartbeat(ctx context.Context) error {
 	req.Header.Set("Content-Type", "application/json")
 	// Protocol 1 receivers reject unknown JSON fields; keep the heartbeat body stable.
 	req.Header.Set("X-Mesh-Protocol", strconv.Itoa(workerProtocol))
+	req.Header.Set("X-Mesh-Large-Requests", "1")
 	req.Header.Set("X-Mesh-Machine", machineHeader(s.egress.Load()))
 	resp, err := s.client.Do(req)
 	if err != nil {

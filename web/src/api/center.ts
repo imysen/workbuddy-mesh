@@ -1,6 +1,8 @@
 import type {
   Trend,
   AccountRow,
+  CheckinPlan,
+  CheckinEntry,
   ApiKey,
   Authorization,
   CreditPackage,
@@ -279,6 +281,9 @@ export const center = {
   refreshModels: () => request<ModelCatalog>('/models/refresh', 'POST', {}),
   overview: () => request<Overview>('/overview'),
   accounts: () => request<AccountRow[]>('/accounts'),
+  checkin: (accountRefs: string[]) => request<{queued:number; skipped:number}>('/checkins','POST',{accountRefs}),
+  checkins: (ref='') => request<{plan:CheckinPlan; logs:CheckinEntry[]}>('/checkins'+(ref?'?accountRef='+encodeURIComponent(ref):'')),
+  saveCheckinPlan: (plan:CheckinPlan) => request<CheckinPlan>('/settings/checkin','PUT',plan),
   syncProfile: (ref: string) => request<void>(`/accounts/${encodeURIComponent(ref)}/profile`, 'POST'),
   labelAccount: (ref: string, label: string) =>
     request<void>(`/accounts/${encodeURIComponent(ref)}/label`, 'PUT', {label}),

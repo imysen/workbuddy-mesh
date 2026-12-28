@@ -101,8 +101,33 @@ func openDB(dir string) (*sql.DB, error) {
 		db.Close()
 		return nil, err
 	}
+	if err = migrateRequestSize(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return db, nil
 }
+
+// Older Centers persisted their fixed 4 MiB default on every policy save.
+// Migrate it once, atomically with the Worker capability column. A subsequent
+// explicit choice of 4 (or any other positive limit) must survive restarts.
+func migrateRequestSize(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var migrated bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('nodes') WHERE name='large_requests')`).Scan(&migrated); err != nil || migrated {
+		return err
+	}
+	if _, err := tx.Exec(`ALTER TABLE nodes ADD COLUMN large_requests INTEGER NOT NULL DEFAULT 0;
+UPDATE policy_options SET data=json_remove(data,'$.bodyMiB') WHERE json_extract(data,'$.bodyMiB')=4;`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func InitAdmin(dir string, password []byte) error {
 	db, err := openDB(dir)
 	if err != nil {

@@ -2,7 +2,8 @@ import {Server, Users, Wallet, Boxes, RefreshCw} from 'lucide-react';
 import {StatCard, PageHeader} from '@/components/shared';
 import {useState} from 'react';
 import {center} from '@/api/center';
-import type {TrendPoint, CreditFlow} from '@/api/contracts';
+import type {TrendPoint, CreditFlow, AccountRow} from '@/api/contracts';
+import {ModelLimits} from '@/components/ModelLimits';
 import {FlowChart} from './FlowChart';
 import {Notice, useResource} from '@/components/shared';
 import {accountName, accountState, healthClass} from '@/labels';
@@ -137,8 +138,8 @@ function HistoryChart({points, metric}: {points: TrendPoint[]; metric: Exclude<M
     </div>
   );
 }
-function Details({range, set, metric, choose, names}: {
-  names: Map<string, string>;
+function Details({range, set, metric, choose, names, accounts}: {
+  names: Map<string, string>; accounts: AccountRow[];
   range: string; set: (range: string) => void; metric: Metric; choose: (metric: Metric) => void;
 }) {
   const t = useResource(() => center.trend(range));
@@ -157,27 +158,7 @@ function Details({range, set, metric, choose, names}: {
         <Notice {...t} loading={!t.data && t.loading} />
         {t.data && (t.data.points.length ? <Chart points={t.data.points} flow={t.data.flow} metric={metric} choose={choose} /> : <div className="empty">暂无积分记录</div>)}
       </div>
-      <div className="box limits">
-        {t.data ? (<>
-          <div className="issue-title">
-            限流中的请求模型 <span className="tag warn">{t.data.limits.length}</span>
-          </div>
-          {t.data.limits.map((l) => (
-            <a
-              className="issue"
-              key={JSON.stringify(l)}
-              href={`#logs?model=${encodeURIComponent(l.model)}&account=${encodeURIComponent(l.accountRef)}`}
-            >
-              <strong>{l.model}</strong>
-              <span>
-                {l.nodeId} / {names.get(l.accountRef) || l.accountRef}
-              </span>
-              <span className="tag warn">冷却至 {formatTime(l.until)}</span>
-            </a>
-          ))}
-          {!t.data.limits.length && <div className="issue hint">暂无处于冷却期的限流回执</div>}
-        </>) : <div className="empty">{t.error ? '限流信息不可用' : '正在获取限流信息…'}</div>}
-      </div>
+      <ModelLimits rows={accounts} names={names} receipts={t.data?.limits} waiting={!t.data && t.loading} error={t.error} />
     </div>
   );
 }
@@ -202,7 +183,7 @@ export default function Overview() {
         <StatCard href="#models" icon={Boxes} label="可用模型" tone="accent" value={o.models.length} hint="国内版模型目录" />
       </div>
       <Details key={range} range={range} set={set} metric={metric} choose={choose}
-        names={new Map(accounts.map(a => [a.account.accountRef, accountName(a)]))} />
+        accounts={accounts} names={new Map([...nodes.map(n => [n.nodeId,n.name] as const), ...accounts.map(a => [a.account.accountRef, accountName(a)] as const)])} />
       <div className="issues">
         <div className="box">
           <header>

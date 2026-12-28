@@ -1,6 +1,16 @@
 package protocol
 
-import "regexp"
+import (
+	"math"
+	"regexp"
+)
+
+const (
+	MaxAccountConcurrency = 64
+	// Protocol 1 Center versions interpret a zero snapshot capacity as busy.
+	// Use the largest portable counter instead, also valid on ARMv7 Workers.
+	UnboundedCapacity = math.MaxInt32
+)
 
 // ExecutionOptions is sent only over the authenticated execution channel.
 // Keeping it out of the JSON envelope allows rolling upgrades of protocol v1.
@@ -26,5 +36,5 @@ type ExecutionOptions struct {
 var printable = regexp.MustCompile(`^[ -~]{0,128}$`)
 
 func (o ExecutionOptions) Valid() bool {
-	return o.Concurrency >= 0 && o.Concurrency <= 32 && o.SoftSeconds >= 1 && o.BackoffSeconds >= o.SoftSeconds && o.BackoffSeconds <= 604800 && o.EmptySeconds >= 0 && o.EmptySeconds <= 604800 && o.Failures >= 1 && o.Failures <= 100 && o.BreakSeconds >= 1 && o.BreakMaxSeconds >= o.BreakSeconds && o.BreakMaxSeconds <= 604800 && o.FirstSeconds >= 30 && o.FirstSeconds <= 600 && printable.MatchString(o.UserAgent) && printable.MatchString(o.ClientName) && printable.MatchString(o.ClientVersion) && printable.MatchString(o.CLIVersion)
+	return o.Concurrency >= 0 && o.Concurrency <= MaxAccountConcurrency && o.SoftSeconds >= 1 && o.BackoffSeconds >= o.SoftSeconds && o.BackoffSeconds <= 604800 && o.EmptySeconds >= 0 && o.EmptySeconds <= 604800 && o.Failures >= 1 && o.Failures <= 100 && o.BreakSeconds >= 1 && o.BreakMaxSeconds >= o.BreakSeconds && o.BreakMaxSeconds <= 604800 && o.FirstSeconds >= 30 && o.FirstSeconds <= 600 && printable.MatchString(o.UserAgent) && printable.MatchString(o.ClientName) && printable.MatchString(o.ClientVersion) && printable.MatchString(o.CLIVersion)
 }

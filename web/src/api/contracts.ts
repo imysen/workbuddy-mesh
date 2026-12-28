@@ -50,7 +50,31 @@ export type Availability =
   | 'draining'
   | 'no_model';
 
+export interface CheckinEntry {
+  due?: string;
+  verify?: boolean;
+  accountRef: string;
+  source: 'manual' | 'login' | 'scheduled';
+  state: string;
+  at: string;
+}
+export interface CheckinPlan {
+  enabled: boolean;
+  login: boolean;
+  hours: number[];
+}
+export interface LimitInfo {
+  startedAt?: string;
+  reason?: 'modelLimited' | 'modelBusy' | 'modelUnavailable' | 'upstreamQueued';
+}
+export interface ModelLimit extends LimitInfo {
+  model: string;
+  accountRef: string;
+  nodeId: string;
+  until: string;
+}
 export interface AccountRow {
+  checkin?: CheckinEntry;
   label: string;
   nodeId: string;
   isEnabled: boolean;
@@ -67,6 +91,7 @@ export interface AccountRow {
     credentialExpiresAt?: string;
     nickname?: string;
     modelLimits?: Record<string, string>;
+    modelLimitInfo?: Record<string, LimitInfo>;
     models: string[];
     capacity: number;
     inFlight: number;
@@ -157,7 +182,7 @@ export interface CreditFlow {
 export interface Trend {
   flow?: CreditFlow;
   points: TrendPoint[];
-  limits: {model: string; nodeId: string; accountRef: string; until: string}[];
+  limits: ModelLimit[];
 }
 export interface Execution extends Assignment {
   estimatedCny?:number;

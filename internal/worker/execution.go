@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -191,9 +192,6 @@ func (e *engine) take(in p.ExecutionRequest, model string, v *p.ExecutionProgres
 	timeout := 6 * time.Minute
 	if in.Options != nil {
 		limit = in.Options.Concurrency
-		if limit == 0 {
-			limit = nodeCapacity
-		}
 		timeout = max(timeout, time.Duration(in.Options.FirstSeconds+180)*time.Second)
 	}
 	if !in.Deadline.After(now) || in.Deadline.After(now.Add(timeout)) {
@@ -202,7 +200,8 @@ func (e *engine) take(in p.ExecutionRequest, model string, v *p.ExecutionProgres
 	if !e.activeLocked() || in.Epoch != e.state.Epoch || a == nil || a.Ref != in.AccountRef || in.OwnerEpoch != a.Owner || !a.leased(now) {
 		return fail("staleOwner", 409)
 	}
-	if e.total >= nodeCapacity || a.inFlight >= limit || a.refreshing {
+	// Protect the snapshot counters from overflow, even on 32-bit Workers.
+	if e.total == math.MaxInt || a.inFlight == math.MaxInt || (limit > 0 && a.inFlight >= limit) || a.refreshing {
 		return fail("capacity", 429)
 	}
 	if a.Limited[model].After(now) || a.Limited["cn:"+model].After(now) {
@@ -222,8 +221,12 @@ func (e *engine) take(in p.ExecutionRequest, model string, v *p.ExecutionProgres
 	return a, a.Secret, failure{}
 }
 func (e *engine) execute(w http.ResponseWriter, r *http.Request) {
+	controller := http.NewResponseController(w)
+	_ = controller.SetReadDeadline(time.Now().Add(5 * time.Minute))
 	var in p.ExecutionRequest
-	if !readJSON(w, r, 6*p.MaxRequestBytes+16384, &in) {
+	// The authenticated Center applies the configured limit to the inference
+	// payload before adding this internal execution envelope.
+	if !readJSON(w, r, 0, &in) {
 		return
 	}
 	if raw := r.Header.Get("X-Mesh-Options"); raw != "" {
@@ -260,10 +263,14 @@ func (e *engine) execute(w http.ResponseWriter, r *http.Request) {
 		reject(w, f, v.Phase)
 		return
 	}
-	ctx, cancel := context.WithDeadline(r.Context(), in.Deadline)
-	defer cancel()
-	controller := http.NewResponseController(w)
-	_ = controller.SetWriteDeadline(in.Deadline.Add(5 * time.Second))
+	ctx := r.Context()
+	// Older Centers use the initial deadline as a hard stop. New Centers
+	// renew the reservation while this execution is still in progress.
+	if r.Header.Get("X-Mesh-Renew-Execution") != "1" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, in.Deadline)
+		defer cancel()
+	}
 	var usage *p.Usage
 	outcome := "unknown"
 	f = failure{"outcomeUnknown", 502, 0}
@@ -323,10 +330,13 @@ func (e *engine) execute(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("X-Accel-Buffering", "no")
 				started = true
 			}
+			_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Minute))
 			if _, err := w.Write(frame); err != nil {
 				return err
 			}
-			return controller.Flush()
+			err := controller.Flush()
+			_ = controller.SetWriteDeadline(time.Time{})
+			return err
 		})
 		if errors.Is(err, p.ErrEmptyReasoning) {
 			outcome = "failed"
@@ -354,7 +364,7 @@ func (e *engine) execute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if !meta.Stream && typ == "application/json" {
-		data, err := io.ReadAll(io.LimitReader(res.Body, p.MaxResponseBytes+1))
+		data, err := io.ReadAll(res.Body)
 		if err == nil {
 			usage, err = p.ParseResponse(in.Operation, data)
 			if errors.Is(err, p.ErrEmptyReasoning) {
@@ -367,6 +377,7 @@ func (e *engine) execute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Minute))
 		if _, err = w.Write(data); err != nil {
 			return
 		}

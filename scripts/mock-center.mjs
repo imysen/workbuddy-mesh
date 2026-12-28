@@ -28,6 +28,8 @@ const MODELS = [
 ];
 
 let authenticated = true;
+let checkinPlan = {enabled:true,login:true,hours:[9,21]};
+const checkinLogs = [];
 let rules = {version:1,mode:'passthrough',prompt:'',replaceIdentity:true,identity:'You are CodeBuddy Code.',historyTurns:0,stripNames:false,blockedModels:[]};
 let assets = {version:1,mode:'local',baseUrl:'',effectiveUrl:''};
 const enrollments = new Map();
@@ -117,6 +119,11 @@ const accounts = [
     nextExpiry: iso(18 * HOUR),
     account: {
       accountRef: 'demo-cn-acct-01',
+      modelLimits:{'glm-5.3':iso(HOUR),'deepseek-v4.1-flash':iso(4*HOUR)},
+      modelLimitInfo:{
+        'glm-5.3':{startedAt:iso(-HOUR),reason:'modelLimited'},
+        'deepseek-v4.1-flash':{startedAt:iso(-2*HOUR),reason:'modelUnavailable'},
+      },
       ownerEpoch: 3,
       state: 'ready',
       models: MODELS,
@@ -262,7 +269,7 @@ let policy = {
     reasoningFallback:true, gzip:true, http2:false, forwardIp:false,
     userAgent:'WorkBuddyMesh/0.2', clientName:'WorkBuddyMesh', clientVersion:'', cliVersion:'',
     cleanupSeconds:300, creditFloor:0, idleWeight:0.5, idleMax:5, expiryHours:168,
-    exploreSeconds:1800, bodyMiB:4, aliases:{},prices:{},
+    exploreSeconds:1800, bodyMiB:0, aliases:{},prices:{},
   },
   version: 3,
   strategy: 'earliest_expiry',
@@ -640,6 +647,26 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    if (path === '/api/v1/checkins') {
+      if (method==='POST') {
+        const {accountRefs}=await readJson(req);
+        let queued=0;
+        for (const a of accounts) {
+          const {accountRef}=a.account;
+          if (!accountRefs.includes(accountRef) || a.checkin) continue;
+          a.checkin={accountRef,source:'manual',state:'success',at:new Date().toISOString()};
+          checkinLogs.unshift(a.checkin);
+          queued++;
+        }
+        return send(res,202,{queued,skipped:accountRefs.length-queued});
+      }
+      const ref=url.searchParams.get('accountRef');
+      return send(res,200,{plan:checkinPlan,logs:checkinLogs.filter(l=>!ref||l.accountRef===ref)});
+    }
+    if (path === '/api/v1/settings/checkin' && method==='PUT') {
+      checkinPlan=await readJson(req);
+      return send(res,200,checkinPlan);
+    }
     if (path === '/api/v1/accounts' && method === 'GET') {
       return send(res, 200, accounts);
     }
@@ -673,6 +700,10 @@ const server = http.createServer(async (req, res) => {
       if (method === 'PUT') {
         const body = await readJson(req);
         if (body.version !== policy.version) return send(res,409,{error:{code:'conflict',message:'策略已更改'}});
+        const bodyMiB = body.advanced?.bodyMiB;
+        if (body.advanced && (!Number.isInteger(bodyMiB) || bodyMiB < 0 || bodyMiB > 2 ** 43 - 1)) {
+          return send(res,400,{error:{code:'invalid_body',message:'请求体上限须为 0 或可换算为 64 位字节数的正整数'}});
+        }
         policy = {...policy,...body, version: policy.version + 1};
         auditEvents.unshift({time: new Date().toISOString(), action: 'policy.update', nodeId: '', result: 'success'});
         return send(res, 200, policy);

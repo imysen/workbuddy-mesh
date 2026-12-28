@@ -22,14 +22,7 @@ func FirstChatFrame(src io.Reader) (io.Reader, error) {
 		if _, _, err := parseEvent(ChatCompletions, frame); err != nil {
 			return nil, err
 		}
-		hasData := false
-		for line := range bytes.SplitSeq(bytes.ReplaceAll(frame, []byte("\r"), []byte("\n")), []byte("\n")) {
-			if v, ok := bytes.CutPrefix(line, []byte("data:")); ok && len(bytes.TrimSpace(v)) > 0 {
-				hasData = true
-				break
-			}
-		}
-		if !hasData {
+		if _, data := eventFields(frame); len(data) == 0 {
 			continue
 		}
 		return io.MultiReader(bytes.NewReader(frame), r), nil
@@ -88,9 +81,6 @@ func readEvent(r *bufio.Reader) ([]byte, error) {
 			}
 			return nil, ErrIncomplete
 		}
-		if len(frame) >= MaxEventBytes {
-			return nil, ErrTooLarge
-		}
 		frame = append(frame, c)
 		if c != '\n' && c != '\r' {
 			continue
@@ -98,9 +88,6 @@ func readEvent(r *bufio.Reader) ([]byte, error) {
 		blank := len(frame)-1 == lineStart
 		if c == '\r' {
 			if next, _ := r.Peek(1); len(next) > 0 && next[0] == '\n' {
-				if len(frame) >= MaxEventBytes {
-					return nil, ErrTooLarge
-				}
 				_, _ = r.Discard(1)
 				frame = append(frame, '\n')
 			}
@@ -112,27 +99,41 @@ func readEvent(r *bufio.Reader) ([]byte, error) {
 	}
 }
 
-func parseEvent(op string, frame []byte) (bool, *Usage, error) {
-	if !utf8.Valid(frame) {
-		return false, nil, ErrInvalidResponse
-	}
-	frame = bytes.ReplaceAll(frame, []byte("\r\n"), []byte("\n"))
-	frame = bytes.ReplaceAll(frame, []byte("\r"), []byte("\n"))
-	var event string
-	var data []byte
-	for line := range bytes.SplitSeq(frame, []byte("\n")) {
+// A single data line is normally the whole payload (including large
+// response.completed events). Borrow those bytes without copying the frame.
+func eventFields(frame []byte) (event string, data []byte) {
+	for len(frame) > 0 {
+		n := bytes.IndexAny(frame, "\r\n")
+		if n < 0 {
+			n = len(frame)
+		}
+		line := frame[:n]
+		frame = frame[n:]
+		if len(frame) > 0 {
+			frame = frame[1:]
+		}
 		field, value, _ := bytes.Cut(line, []byte(":"))
 		value = bytes.TrimPrefix(value, []byte(" "))
 		switch string(field) {
 		case "event":
 			event = string(value)
 		case "data":
-			data = append(data, value...)
-			data = append(data, '\n')
+			if data == nil {
+				data = value[:len(value):len(value)]
+			} else {
+				data = append(append(data, '\n'), value...)
+			}
 		}
 	}
+	return event, bytes.TrimSpace(data)
+}
+
+func parseEvent(op string, frame []byte) (bool, *Usage, error) {
+	if !utf8.Valid(frame) {
+		return false, nil, ErrInvalidResponse
+	}
+	event, data := eventFields(frame)
 	eventError := member(event, "error", "response.failed", "response.incomplete", "response.cancelled")
-	data = bytes.TrimSpace(data)
 	if len(data) == 0 {
 		if eventError {
 			return false, nil, ErrUpstream

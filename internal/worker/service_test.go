@@ -81,6 +81,9 @@ func TestHeartbeatAndHealthRequirePinBothWays(t *testing.T) {
 		if r.Header.Get("X-Mesh-Machine") == "" {
 			t.Error("missing machine metadata")
 		}
+		if r.Header.Get("X-Mesh-Large-Requests") != "1" {
+			t.Error("missing large request capability")
+		}
 		var msg health
 		if err := json.NewDecoder(r.Body).Decode(&msg); err != nil || msg.NodeID != "node-a" || msg.Version != "v1.2.3" || msg.Arch != workerArch || msg.UptimeSeconds < 0 {
 			t.Errorf("bad heartbeat %+v %v", msg, err)

@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -32,8 +34,8 @@ func ChatPayloadWithEfforts(op string, payload []byte, catalog map[string]Effort
 	if err := d.Decode(&req); err != nil {
 		return nil, err
 	}
-	for k := range req {
-		if !wireOption(k) {
+	for k, v := range req {
+		if !wireOption(op, k) || v == nil {
 			delete(req, k)
 		}
 	}
@@ -41,15 +43,20 @@ func ChatPayloadWithEfforts(op string, payload []byte, catalog map[string]Effort
 	if req["prompt_cache_key"] == nil || req["prompt_cache_key"] == "" {
 		delete(req, "prompt_cache_key")
 	}
-	if _, ok := req["stream_options"]; !ok {
+	if opts, ok := req["stream_options"].(fields); ok {
+		if opts["include_usage"] == nil {
+			opts["include_usage"] = true
+		}
+	} else {
 		req["stream_options"] = fields{"include_usage": true}
 	}
-	if limit, ok := req["max_completion_tokens"]; ok {
-		if _, explicit := req["max_tokens"]; !explicit {
-			req["max_tokens"] = limit
+	normalizeTokenBudget(req)
+	if reasoning, ok := req["reasoning"].(fields); ok {
+		if effort, ok := reasoning["effort"].(string); ok && effort != "" {
+			req["reasoning_effort"] = effort
 		}
-		delete(req, "max_completion_tokens")
 	}
+	delete(req, "reasoning")
 	if op == Responses {
 		if prefs, ok := req["text"].(fields); ok {
 			if format, ok := prefs["format"].(fields); ok {
@@ -62,19 +69,10 @@ func ChatPayloadWithEfforts(op string, payload []byte, catalog map[string]Effort
 			}
 		}
 		delete(req, "text")
-		delete(req, "include")
-		delete(req, "client_metadata")
-		if reasoning, ok := req["reasoning"].(fields); ok {
-			if effort, ok := reasoning["effort"].(string); ok {
-				req["reasoning_effort"] = effort
-			}
-		}
-		delete(req, "reasoning")
-		if v, ok := req["max_output_tokens"]; ok {
-			req["max_tokens"] = v
-			delete(req, "max_output_tokens")
-		}
 		var messages []any
+		if item, ok := req["input"].(fields); ok {
+			req["input"] = []any{item}
+		}
 		switch items := req["input"].(type) {
 		case string:
 			messages = []any{fields{"role": "user", "content": items}}
@@ -91,11 +89,12 @@ func ChatPayloadWithEfforts(op string, payload []byte, catalog map[string]Effort
 					}
 					if v["type"] == "tool_search_call" {
 						name = bridge.search
-						if _, ok := args.(string); !ok {
-							args = jsonString(args)
-						}
 					}
-					call := fields{"type": "function", "id": v["call_id"], "function": fields{"name": name, "arguments": args}}
+					id, _ := v["call_id"].(string)
+					if id == "" {
+						id, _ = v["id"].(string)
+					}
+					call := fields{"type": "function", "id": id, "function": fields{"name": name, "arguments": args}}
 					if n := len(messages); n > 0 && messages[n-1].(fields)["tool_calls"] != nil {
 						last := messages[n-1].(fields)
 						last["tool_calls"] = append(last["tool_calls"].([]any), call)
@@ -108,15 +107,14 @@ func ChatPayloadWithEfforts(op string, payload []byte, catalog map[string]Effort
 					}
 					messages = append(messages, fields{"role": "tool", "content": v["output"], "tool_call_id": v["call_id"]})
 				default:
-					if parts, ok := v["content"].([]any); ok {
-						for i, part := range parts {
-							p := part.(fields)
-							if p["type"] != "input_image" && p["type"] != "image_url" && p["type"] != "image" {
-								parts[i] = fields{"type": "text", "text": p["text"]}
-							}
-						}
+					role, _ := v["role"].(string)
+					if role == "" {
+						role = "user"
 					}
-					messages = append(messages, fields{"role": v["role"], "content": v["content"]})
+					if v["content"] == nil {
+						v["content"] = ""
+					}
+					messages = append(messages, fields{"role": role, "content": v["content"]})
 				}
 			}
 		}
@@ -126,8 +124,18 @@ func ChatPayloadWithEfforts(op string, payload []byte, catalog map[string]Effort
 		}
 		req["messages"] = messages
 		delete(req, "input")
-		delete(req, "background")
-		delete(req, "store")
+	} else {
+		// Chat clients may reuse Responses-style flat function declarations.
+		tools, _ := req["tools"].([]any)
+		for i, raw := range tools {
+			tool := raw.(fields)
+			if tool["function"] == nil {
+				delete(tool, "type")
+				tools[i] = fields{"type": "function", "function": tool}
+			} else {
+				tool["type"] = "function"
+			}
+		}
 	}
 	if err := bridge.applyChoice(req, op); err != nil {
 		return nil, err
@@ -137,8 +145,24 @@ func ChatPayloadWithEfforts(op string, payload []byte, catalog map[string]Effort
 	normalizeImageURL(req)
 	for _, raw := range req["messages"].([]any) {
 		msg := raw.(fields)
-		if calls, ok := msg["tool_calls"].([]any); ok && len(calls) == 0 {
+		calls, _ := msg["tool_calls"].([]any)
+		if len(calls) == 0 {
 			delete(msg, "tool_calls")
+		}
+		for _, rawCall := range calls {
+			call := rawCall.(fields)
+			call["type"] = "function"
+			fn := call["function"].(fields)
+			switch a := fn["arguments"].(type) {
+			case nil:
+				fn["arguments"] = "{}"
+			case fields:
+				fn["arguments"] = jsonString(a)
+			}
+		}
+		// Tool outputs have a separate multimodal normalizer in liftToolImages.
+		if msg["role"] != "tool" {
+			normalizeTextParts(msg)
 		}
 	}
 	dropReasoningContentParts(req)
@@ -166,8 +190,12 @@ type functionCall struct {
 	} `json:"function"`
 }
 type fragment struct {
-	Index int `json:"index"`
+	Index *int `json:"index"`
 	functionCall
+}
+type callParts struct {
+	id, name  string
+	arguments strings.Builder
 }
 type chatDelta struct {
 	Content   string     `json:"content,omitempty"`
@@ -182,26 +210,65 @@ type chatChoice struct {
 	Message *chatDelta `json:"message,omitempty"`
 }
 type gathered struct {
-	bridge             responseTools
-	fallback           bool
-	id, model, finish  string
-	created            int64
-	text, reasoning    strings.Builder
-	calls              []functionCall
-	size               int
-	seen, usedFallback bool
+	bridge               responseTools
+	fallback             bool
+	id, model, finish    string
+	created              int64
+	text, reasoning      strings.Builder
+	parts                map[int]*callParts
+	byID                 map[string]int
+	nextIndex, lastIndex int
+	calls                []functionCall
+	seen, usedFallback   bool
+}
+
+// Match 2API's sparse index and missing-index handling. Only allocate for
+// actual calls, never in proportion to a provider-supplied index.
+func (g *gathered) mergeCall(f *fragment) error {
+	if g.parts == nil {
+		g.parts = make(map[int]*callParts)
+		g.byID = make(map[string]int)
+	}
+	if f.Index == nil {
+		idx, known := g.byID[f.ID]
+		if f.ID == "" && len(g.parts) != 0 {
+			idx = g.lastIndex
+		} else if !known {
+			for g.parts[g.nextIndex] != nil {
+				g.nextIndex++
+			}
+			idx = g.nextIndex
+		}
+		f.Index = &idx
+	}
+	idx := *f.Index
+	if idx < 0 {
+		return ErrInvalidResponse
+	}
+	g.lastIndex = idx
+	parts := g.parts[idx]
+	if parts == nil {
+		parts = &callParts{}
+		g.parts[idx] = parts
+	}
+	if f.ID != "" {
+		g.byID[f.ID] = idx
+		parts.id = f.ID
+	}
+	if f.Function.Name != "" {
+		if parts.name == f.Function.Name {
+			f.Function.Name = "" // Streaming clients append each name fragment.
+		} else {
+			parts.name += f.Function.Name
+		}
+	}
+	parts.arguments.WriteString(f.Function.Arguments)
+	return nil
 }
 
 func (g *gathered) absorb(frame []byte) ([]chatChoice, error) {
 	frame = bytes.TrimPrefix(frame, []byte{0xef, 0xbb, 0xbf})
-	var data []byte
-	for line := range bytes.SplitSeq(bytes.ReplaceAll(frame, []byte("\r"), []byte("\n")), []byte("\n")) {
-		if x, ok := bytes.CutPrefix(line, []byte("data:")); ok {
-			data = append(data, x...)
-			data = append(data, '\n')
-		}
-	}
-	data = bytes.TrimSpace(data)
+	_, data := eventFields(frame)
 	if len(data) == 0 || string(data) == "[DONE]" {
 		return nil, nil
 	}
@@ -220,10 +287,12 @@ func (g *gathered) absorb(frame []byte) ([]chatChoice, error) {
 			if v.Delta.Reasoning == "" && g.reasoning.Len() == 0 {
 				v.Delta.Reasoning = v.Message.Reasoning
 			}
-			if len(v.Delta.Calls) == 0 && len(g.calls) == 0 {
+			if len(v.Delta.Calls) == 0 && len(g.parts) == 0 {
 				v.Delta.Calls = v.Message.Calls
 				for j := range v.Delta.Calls {
-					v.Delta.Calls[j].Index = j
+					if v.Delta.Calls[j].Index == nil {
+						v.Delta.Calls[j].Index = &j
+					}
 				}
 			}
 			if v.Delta.Role == "" {
@@ -240,28 +309,10 @@ func (g *gathered) absorb(frame []byte) ([]chatChoice, error) {
 		}
 		g.text.WriteString(v.Delta.Content)
 		g.reasoning.WriteString(v.Delta.Reasoning)
-		g.size += len(v.Delta.Content) + len(v.Delta.Reasoning)
-		for _, f := range v.Delta.Calls {
-			if f.Index < 0 || f.Index > len(g.calls) || f.Index >= 128 {
-				return nil, ErrInvalidResponse
+		for j := range v.Delta.Calls {
+			if err := g.mergeCall(&v.Delta.Calls[j]); err != nil {
+				return nil, err
 			}
-			if f.Index == len(g.calls) {
-				g.calls = append(g.calls, functionCall{Type: "function"})
-			}
-			dst := &g.calls[f.Index]
-			if f.ID != "" {
-				dst.ID = f.ID
-			}
-			if f.Function.Name != "" {
-				if dst.Function.Name != f.Function.Name {
-					dst.Function.Name += f.Function.Name
-				}
-			}
-			dst.Function.Arguments += f.Function.Arguments
-			g.size += len(f.Function.Arguments) + len(f.Function.Name) + len(f.ID)
-		}
-		if g.size > MaxResponseBytes {
-			return nil, ErrTooLarge
 		}
 	}
 	return body.Choices, nil
@@ -368,6 +419,13 @@ func (g *gathered) truncated() string {
 	return ""
 }
 func (g *gathered) complete() error {
+	for _, idx := range slices.Sorted(maps.Keys(g.parts)) {
+		parts := g.parts[idx]
+		c := functionCall{ID: parts.id, Type: "function"}
+		c.Function.Name, c.Function.Arguments = parts.name, parts.arguments.String()
+		g.calls = append(g.calls, c)
+	}
+	g.parts, g.byID = nil, nil
 	if g.seen && g.truncated() != "" { // Never issue an executable call with partial arguments.
 		g.calls = nil
 		return nil
@@ -387,7 +445,7 @@ func (g *gathered) complete() error {
 		} else if alias != "" && alias == g.bridge.search && !validSearchArguments([]byte(c.Function.Arguments)) {
 			return ErrIncomplete
 		}
-		if c.ID == "" || c.Function.Name == "" || !json.Valid([]byte(c.Function.Arguments)) {
+		if c.ID == "" || c.Function.Name == "" || (strings.TrimSpace(c.Function.Arguments) != "" && !json.Valid([]byte(c.Function.Arguments))) {
 			return ErrIncomplete
 		}
 	}
@@ -410,10 +468,6 @@ func (e *eventWriter) emit(kind string, v fields) {
 	b, err := json.Marshal(v)
 	if err != nil {
 		e.err = err
-		return
-	}
-	if len(b)+len(kind)+16 > MaxEventBytes {
-		e.err = ErrTooLarge
 		return
 	}
 	_, e.err = fmt.Fprintf(e.w, "event: %s\ndata: %s\n\n", kind, b)
@@ -519,9 +573,6 @@ func (g *gathered) chatStream(ctx context.Context, in io.Reader, out io.Writer) 
 		if err != nil {
 			return err
 		}
-		if len(b)+8 > MaxEventBytes {
-			return ErrTooLarge
-		}
 		_, err = fmt.Fprintf(out, "data: %s\n\n", b)
 		return err
 	}
@@ -611,9 +662,6 @@ func ConvertChat(ctx context.Context, res *http.Response, in ExecutionRequest) (
 	b, err := json.Marshal(g.result(in.Operation, u))
 	if err != nil {
 		return nil, err
-	}
-	if len(b) > MaxResponseBytes {
-		return nil, ErrTooLarge
 	}
 	reply.Header.Set("Content-Type", "application/json")
 	reply.Body = io.NopCloser(bytes.NewReader(b))

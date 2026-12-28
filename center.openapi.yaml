@@ -884,6 +884,11 @@ paths:
       security: [{workerIdentity: []}]
       parameters:
         - in: header
+          name: X-Mesh-Large-Requests
+          required: false
+          description: 值为 1 表示执行端不再固定限制推理请求大小。旧节点省略此头，中控仍可调度不超过 4 MiB 的请求。
+          schema: {type: string, enum: ['1']}
+        - in: header
           name: X-Mesh-Machine
           required: false
           description: 可选的 NodeMachine JSON，使用无填充 Base64URL 编码。缺失或无效时忽略，不影响心跳。
@@ -1226,7 +1231,7 @@ components:
     Models:
       type: array
       uniqueItems: true
-      items: {type: string, minLength: 1, maxLength: 160}
+      items: {type: string, minLength: 1}
     SshUser: {type: string, pattern: '^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$'}
     SshPort: {type: integer, minimum: 1, maximum: 65535}
     SshHostKey:
@@ -1354,7 +1359,7 @@ components:
         generatedAt: {$ref: '#/components/schemas/Time'}
         state: {type: string, enum: [ready, degraded, draining]}
         models: {$ref: '#/components/schemas/Models'}
-        capacity: {$ref: '#/components/schemas/Count', description: 节点最大并发数}
+        capacity: {$ref: '#/components/schemas/Count', description: 节点并发容量；新版使用 2147483647 表示不设固定上限}
         inFlight: {$ref: '#/components/schemas/Count'}
         accounts: {type: array, items: {$ref: '#/components/schemas/Account'}}
     Account:
@@ -1435,7 +1440,7 @@ components:
       properties:
         accountLimit: {type: integer, minimum: 0, maximum: 1000, default: 5, description: 每台设备最大账号数，0 不限制}
         limitAction: {type: string, enum: [warn, block], default: warn}
-        concurrency: {type: integer, minimum: 0, maximum: 32}
+        concurrency: {type: integer, minimum: 0, maximum: 64, default: 3, description: 新 Worker 单账号并发；0 表示不限。旧版仍受其容量限制。}
         softSeconds: {type: integer, minimum: 1, maximum: 604800}
         backoffSeconds: {type: integer, minimum: 1, maximum: 604800}
         emptySeconds: {type: integer, minimum: 0, maximum: 604800}
@@ -1449,7 +1454,13 @@ components:
         idleMax: {type: number, minimum: 0, maximum: 100}
         expiryHours: {type: integer, minimum: 0, maximum: 8760}
         exploreSeconds: {type: integer, minimum: 0, maximum: 604800}
-        bodyMiB: {type: integer, minimum: 1, maximum: 4}
+        bodyMiB:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 8796093022207
+          default: 0
+          description: 推理请求体上限（MiB），0 表示 Mesh 不设上限。正整数换算为字节后须在 int64 范围内，限制包含中控追加的提示词。
         gzip: {type: boolean}
         http2: {type: boolean}
         forwardIp: {type: boolean}
@@ -1458,8 +1469,8 @@ components:
         clientName: {type: string, maxLength: 128, pattern: '^[ -~]*$'}
         clientVersion: {type: string, maxLength: 128, pattern: '^[ -~]*$'}
         cliVersion: {type: string, maxLength: 128, pattern: '^[ -~]*$'}
-        aliases: {type: object, maxProperties: 256, additionalProperties: {type: string}}
-        prices: {type: object, maxProperties: 256, additionalProperties: {$ref: '#/components/schemas/ModelPrice'}}
+        aliases: {type: object, additionalProperties: {type: string}}
+        prices: {type: object, additionalProperties: {$ref: '#/components/schemas/ModelPrice'}}
     Policy:
       type: object
       additionalProperties: false

@@ -15,7 +15,6 @@ import (
 var (
 	ErrInvalid        = errors.New("无效的内部协议数据")
 	ErrInvalidRequest = errors.New("请求字段或模型参数不受支持")
-	ErrTooLarge       = errors.New("超过协议大小上限")
 	ErrIncomplete     = errors.New("未收到完整的推理终止信号")
 	ErrUpstream       = errors.New("上游返回失败事件")
 )
@@ -47,12 +46,14 @@ func Decode(data []byte, dst any) error {
 // encoding/json 默认允许重复键、大小写别名、null 覆盖非指针值等。
 // 逐层核对结构，确保同一个请求在中控和执行内核中不会有两种解释。
 func strictJSON(data []byte, typ reflect.Type) bool {
-	if !utf8.Valid(data) {
+	// Validate once using the same nesting rules as json.Unmarshal before
+	// walking tokens for duplicate keys and internal envelope fields.
+	if !utf8.Valid(data) || !json.Valid(data) {
 		return false
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	if !checkValue(dec, typ, 0) {
+	if !checkValue(dec, typ) {
 		return false
 	}
 	_, err := dec.Token()
@@ -83,10 +84,7 @@ func fieldsOf(typ reflect.Type) map[string]jsonField {
 	return fields
 }
 
-func checkValue(dec *json.Decoder, typ reflect.Type, depth int) bool {
-	if depth > 64 {
-		return false
-	}
+func checkValue(dec *json.Decoder, typ reflect.Type) bool {
 	tok, err := dec.Token()
 	if err != nil {
 		return false
@@ -120,7 +118,7 @@ func checkValue(dec *json.Decoder, typ reflect.Type, depth int) bool {
 			if fields != nil && !known {
 				return false
 			}
-			if !checkValue(dec, field.typ, depth+1) {
+			if !checkValue(dec, field.typ) {
 				return false
 			}
 		}
@@ -137,7 +135,7 @@ func checkValue(dec *json.Decoder, typ reflect.Type, depth int) bool {
 			child = typ.Elem()
 		}
 		for dec.More() {
-			if !checkValue(dec, child, depth+1) {
+			if !checkValue(dec, child) {
 				return false
 			}
 		}

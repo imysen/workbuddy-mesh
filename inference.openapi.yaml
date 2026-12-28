@@ -5,6 +5,7 @@ info:
   description: |
     由 NAS 的 Center 独立提供。兼容 Chat Completions 和 Responses 的有界子集；不要求一门、New API 或 CLIProxyAPI 在线。
     只接受本系统签发的推理密钥。禁止客户端指定账号、节点、上游地址或上游凭据。仅转发模型请求字段，过滤内部请求头。
+    Mesh 默认不限制推理请求体大小。中控可通过 advanced.bodyMiB 设定正整数 MiB 上限；超过 4 MiB 的请求需要新版 Worker。
     响应均为 Cache-Control: no-store。服务端生成 X-Request-ID，日志不含请求正文、输出、认证头或原始会话标识。
 security:
   - inferenceKey: []
@@ -98,34 +99,32 @@ components:
       name: X-Session-ID
       in: header
       description: 可选的会话亲和提示。按密钥、模型及其摘要隔离，不作为账号选择指令，也不代表保存会话内容。
-      schema: {type: string, minLength: 1, maxLength: 128}
+      schema: {type: string, minLength: 1}
     Idempotency:
       name: Idempotency-Key
       in: header
       description: 同一推理密钥下 24 小时内不重复执行；幂等键摘要、名额和派单在同一事务落盘。重用返回 409 和原请求 ID，不重放正文。未提供时不能去重客户端独立重试。
-      schema: {type: string, minLength: 1, maxLength: 128}
+      schema: {type: string, minLength: 1}
   schemas:
     ChatRequest:
       type: object
-      unevaluatedProperties: false
       allOf:
         - {$ref: '#/components/schemas/Generation'}
         - type: object
           required: [messages]
           properties:
             prompt_cache_key: {type: string, description: 非空时原值转发给上游。}
-            max_tokens: {type: integer, minimum: 1, maximum: 2147483647}
-            max_completion_tokens: {type: integer, minimum: 1, maximum: 2147483647, description: 转为 max_tokens；两者同时出现时优先显式 max_tokens。}
+            max_tokens: {type: [number, 'null']}
+            max_completion_tokens: {type: [number, 'null'], description: 转为 max_tokens；两者同时出现时优先显式 max_tokens。}
             stop:
               oneOf:
-                - {type: string, minLength: 1, maxLength: 4096}
-                - {type: array, minItems: 1, maxItems: 4, items: {type: string, minLength: 1, maxLength: 4096}}
+                - {type: [string, 'null']}
+                - {type: array, items: {type: string}}
             response_format:
               type: object
-              additionalProperties: false
               required: [type]
               properties:
-                type: {enum: [text, json_object]}
+                type: {enum: [text, json_object, json_schema]}
             messages:
               type: array
               minItems: 1
@@ -136,14 +135,13 @@ components:
                   role: {type: string, enum: [system, developer, user, assistant, tool]}
     ResponsesRequest:
       type: object
-      unevaluatedProperties: false
       allOf:
         - {$ref: '#/components/schemas/Generation'}
         - type: object
           required: [input]
           properties:
-            max_output_tokens: {type: integer, minimum: 1, maximum: 2147483647}
-            instructions: {type: string}
+            max_output_tokens: {type: [number, 'null']}
+            instructions: {type: [string, array, 'null'], description: 文本或文本片段数组。}
             include: {description: 接受客户端选项，不转发至上游。}
             client_metadata: {description: 接受客户端元数据，不转发至上游。}
             prompt_cache_key: {type: [string, 'null'], description: 非空时原值转发给上游。}
@@ -155,20 +153,20 @@ components:
             input:
               oneOf:
                 - {type: string, minLength: 1}
+                - {type: object}
                 - {type: array, minItems: 1, items: {type: object}}
-            store: {const: false, default: false}
-            background: {const: false, default: false}
-            previous_response_id: false
+            store: {type: [boolean, 'null'], description: 接收此偏好但不保存会话。}
+            background: {enum: [false, null]}
+            previous_response_id: {enum: ['', null]}
     Generation:
       type: object
       required: [model]
-      description: 未支持参数在分配执行资源前拒绝；Worker 只接收校验后的模型字段。
+      description: 忽略无关扩展，仅转换支持的模型选项。禁止指定内部路由和鉴权字段。
       properties:
-        model: {type: string, minLength: 1, maxLength: 160}
-        stream: {type: boolean, default: false}
+        model: {type: string, minLength: 1}
+        stream: {type: [boolean, 'null'], default: false}
         stream_options:
           type: object
-          additionalProperties: false
           properties:
             include_usage: {type: boolean}
             include_obfuscation: {type: boolean}
@@ -183,13 +181,12 @@ components:
         reasoningEffort: {type: string}
         thinking:
           type: object
-          additionalProperties: false
           required: [type]
           properties:
             type: {enum: [enabled, disabled]}
         tools: {type: array, items: {type: object}}
-        temperature: {type: number, minimum: 0, maximum: 2}
-        top_p: {type: number, minimum: 0, maximum: 1}
+        temperature: {type: [number, 'null']}
+        top_p: {type: [number, 'null']}
         nodeId: false
         accountRef: false
         ownerEpoch: false
@@ -210,7 +207,9 @@ components:
           schema: {type: string}
     Error:
       description: |
-        400 参数不支持；401 密钥无效；403 无模型权限；409 重复键；413 超过请求体上限；
+        400 请求格式错误或指定了不支持的操作；401 密钥无效；403 无模型权限；409 重复键；
+        413 可由中控自定义上限（request_too_large）或 WorkBuddy 上游（upstreamRequestTooLarge）返回。
+        大请求只有旧版可用节点时返回 503 worker_upgrade_required。
         429 排队或限流；502 上游错误；503 无可用资源；504 超时。结果不明只查账，不自动重试。
       headers:
         X-Request-ID: {required: true, schema: {type: string}}

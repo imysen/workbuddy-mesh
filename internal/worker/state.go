@@ -35,10 +35,7 @@ CREATE TABLE IF NOT EXISTS executions(
 CREATE INDEX IF NOT EXISTS to_upload ON executions(acknowledged,retry_at) WHERE receipt IS NOT NULL;
 COMMIT;`
 
-const (
-	leaseMargin  = 5 * time.Second
-	nodeCapacity = 8
-)
+const leaseMargin = 5 * time.Second
 
 type localAccount struct {
 	Ref            string
@@ -54,7 +51,10 @@ type localAccount struct {
 	CheckScope     string
 	ReviewResult   string `json:"reviewResult,omitempty"`
 	Limited        map[string]time.Time
+	LimitInfo      map[string]protocol.LimitInfo `json:",omitempty"`
 	NeedsBalance   bool
+	CheckedDay     string `json:",omitempty"`
+	UncertainDay   string `json:",omitempty"`
 	Failures       int
 	Queues         int
 	Limits         map[string]int // legacy vault field
@@ -100,6 +100,7 @@ type engine struct {
 	accountCapacity int
 	reportNames     bool
 	reportReview    bool
+	reportLimits    bool
 	emptySeconds    *int
 	broken          bool
 	adapter         officialAdapter

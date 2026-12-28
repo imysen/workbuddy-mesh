@@ -19,6 +19,7 @@ func TestChatErrorScopes(t *testing.T) {
 		want              int
 		limited           bool
 	}{
+		{413, `{"code":11140,"msg":"request illegal"}`, "upstreamRequestTooLarge", "ready", 413, false},
 		{400, `{"code":11101}`, "badParams", "ready", 400, false},
 		{404, `{"code":"11102"}`, "modelMissing", "ready", 400, false},
 		{400, `{"error":{"code":11158}}`, "modelUnavailable", "ready", 400, true},
@@ -115,6 +116,38 @@ func TestChatFailureEnvelopeAndFirstEvent(t *testing.T) {
 		if a := e.state.Accounts["A"]; a.State != "ready" || a.Failures > 0 || len(a.Limited) > 0 && tc.code != "modelLimited" {
 			t.Fatal(tc.code, a.State)
 		}
+	}
+}
+
+func TestUpstreamPayloadTooLarge(t *testing.T) {
+	e, _, _ := workerFixture(t)
+	calls := 0
+	e.adapter = &workBuddy{client: &http.Client{Transport: lookupFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: 413, Header: http.Header{"Content-Type": {"text/html"}, "Retry-After": {"60"}}, Body: io.NopCloser(strings.NewReader("<html>private-echo</html>"))}, nil
+	})}}
+	in := testOrder("provider413")
+	in.Operation = p.Responses
+	in.Payload = []byte(`{"model":"m","input":"private-input"}`)
+	payload, _ := json.Marshal(in)
+	req := httptest.NewRequest("POST", "/internal/v1/executions", strings.NewReader(string(payload)))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	e.svc.handler().ServeHTTP(rec, req)
+	var out p.WorkerError
+	if rec.Code != 413 || p.Decode(rec.Body.Bytes(), &out) != nil || out.ErrorCode != "upstreamRequestTooLarge" || out.RetryAfterSeconds != 0 || out.Phase != "sent" || strings.Contains(rec.Body.String(), "private-") {
+		t.Fatal(rec.Code, rec.Body.String())
+	}
+	if a := e.state.Accounts["A"]; calls != 1 || a.State != "ready" || a.Failures != 0 || !a.RetryAt.IsZero() || len(a.Limited) != 0 {
+		t.Fatal("request size rejection caused retry or account cooldown", calls, a.State)
+	}
+	var raw []byte
+	var receipt p.ExecutionReceipt
+	if err := e.db.QueryRow("SELECT receipt FROM executions WHERE id=?", in.ExecutionID).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if p.Decode(raw, &receipt) != nil || receipt.Outcome != "failed" || receipt.ErrorCode == nil || *receipt.ErrorCode != out.ErrorCode || receipt.RetryAfterSeconds != 0 || strings.Contains(string(raw), "private-") {
+		t.Fatal("invalid or unsanitized receipt")
 	}
 }
 

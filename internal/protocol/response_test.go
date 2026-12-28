@@ -68,7 +68,6 @@ func TestSSEInterruptAndErrors(t *testing.T) {
 		{"conflicting-event", Responses, "event: response.completed\ndata: {\"type\":\"response.output_text.delta\"}\n\n", ErrInvalidResponse},
 		{"wrong-terminal", Responses, "data: [DONE]\n\n", ErrInvalidResponse},
 		{"invalid-json", ChatCompletions, "data: {\n\n", ErrInvalidResponse},
-		{"oversize", ChatCompletions, "data: " + strings.Repeat("x", MaxEventBytes) + "\n\n", ErrTooLarge},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var out strings.Builder

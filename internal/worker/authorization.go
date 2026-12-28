@@ -26,7 +26,11 @@ func bad(w http.ResponseWriter, status int, code string) {
 }
 func readJSON(w http.ResponseWriter, r *http.Request, limit int64, dst any) bool {
 	typ, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	var body io.Reader = r.Body
+	if limit > 0 {
+		body = http.MaxBytesReader(w, r.Body, limit)
+	}
+	b, err := io.ReadAll(body)
 	var large *http.MaxBytesError
 	if errors.As(err, &large) {
 		bad(w, 413, "requestTooLarge")
@@ -41,6 +45,7 @@ func readJSON(w http.ResponseWriter, r *http.Request, limit int64, dst any) bool
 func (e *engine) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /internal/v1/accounts/balance", e.balance)
 	mux.HandleFunc("POST /internal/v1/accounts/profile", e.syncProfile)
+	mux.HandleFunc("POST /internal/v1/accounts/checkin", e.checkin)
 	mux.HandleFunc("POST /internal/v1/accounts/purge", e.purgeAccount)
 	mux.HandleFunc("POST /internal/v1/models/refresh", e.refreshModels)
 	mux.HandleFunc("POST /internal/v1/authorizations", e.authorize)

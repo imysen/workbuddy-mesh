@@ -64,6 +64,7 @@ func (s *server) callMethod(ctx context.Context, n node, method, path string, bo
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if in, ok := body.(p.ExecutionRequest); ok && path == "executions" && in.Options != nil {
+		req.Header.Set("X-Mesh-Renew-Execution", "1")
 		req.Header.Set("X-Mesh-Options", jsonText(in.Options))
 		if in.ClientIP != "" {
 			req.Header.Set("X-Mesh-Client-IP", in.ClientIP)

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"unicode/utf8"
+	p "workbuddymesh/internal/protocol"
 )
 
 type policy struct {
@@ -145,11 +146,11 @@ func (s *server) createKey(w http.ResponseWriter, r *http.Request) {
 		Name   string   `json:"name"`
 		Models []string `json:"models"`
 	}
-	if !decode(w, r, &req) {
+	if !decodeLimited(w, r, &req, 128<<10) {
 		return
 	}
 	req.Name = strings.TrimSpace(req.Name)
-	if req.Name == "" || utf8.RuneCountInString(req.Name) > 80 || len(req.Models) == 0 || len(req.Models) > 256 {
+	if req.Name == "" || utf8.RuneCountInString(req.Name) > 80 || len(req.Models) == 0 {
 		report(w, invalid("请填写密钥名称和允许使用的模型"))
 		return
 	}
@@ -157,7 +158,7 @@ func (s *server) createKey(w http.ResponseWriter, r *http.Request) {
 	for i, m := range req.Models {
 		m = strings.TrimPrefix(m, "cn:")
 		req.Models[i] = m
-		if strings.TrimSpace(m) != m || m == "" || m == "*" || strings.ContainsAny(m, "\r\n\x00") || utf8.RuneCountInString(m) > 160 || seen[m] {
+		if !p.ValidModel(m) || m == "*" || seen[m] {
 			report(w, invalid("模型名称无效或重复"))
 			return
 		}

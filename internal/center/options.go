@@ -2,6 +2,7 @@ package center
 
 import (
 	"encoding/json"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -18,7 +19,7 @@ type options struct {
 	IdleCap      float64           `json:"idleMax"`
 	ExpiryHours  int               `json:"expiryHours"`
 	Explore      int               `json:"exploreSeconds"`
-	BodyMB       int               `json:"bodyMiB"`
+	BodyMB       int64             `json:"bodyMiB"` // 0: no Mesh-imposed inference body limit
 	Aliases      map[string]string `json:"aliases"`
 	Prices       map[string]price  `json:"prices"`
 }
@@ -50,6 +51,17 @@ func (pr *price) UnmarshalJSON(data []byte) error {
 	}
 	return nil
 }
+
+// Protocol 1 Workers with fixed node slots also reject concurrency options
+// above 32. Honor their advertised capacity and keep both wire values valid
+// during upgrades, without changing the saved policy for other Workers.
+func workerConcurrency(limit, nodeCapacity int) int {
+	if nodeCapacity != p.UnboundedCapacity {
+		return min(limit, 32)
+	}
+	return limit
+}
+
 func defaultOptions() *options {
 	return &options{AccountLimit: 5, LimitAction: "warn",
 		ExecutionOptions: p.ExecutionOptions{
@@ -58,7 +70,7 @@ func defaultOptions() *options {
 			Fallback: true, Gzip: true, UserAgent: "WorkBuddyMesh/0.2", ClientName: "WorkBuddyMesh",
 		},
 		Cleanup: 300, Idle: 0.5, IdleCap: 5, ExpiryHours: 168, Explore: 1800,
-		BodyMB: p.MaxRequestBytes >> 20, Aliases: map[string]string{}, Prices: map[string]price{},
+		Aliases: map[string]string{}, Prices: map[string]price{},
 	}
 }
 
@@ -89,11 +101,14 @@ func (o options) validate() error {
 	if !o.ExecutionOptions.Valid() {
 		return invalid("请检查并发、超时、客户端标识与冷却范围，退避上限不得小于基础时间")
 	}
-	if o.Cleanup < 60 || o.Cleanup > 86400 || o.Floor < 0 || o.Floor > 1000000 || o.Idle < 0 || o.Idle > 10 || o.IdleCap < 0 || o.IdleCap > 100 || o.ExpiryHours < 0 || o.ExpiryHours > 8760 || o.Explore < 0 || o.Explore > 604800 || o.BodyMB < 1 || o.BodyMB > p.MaxRequestBytes>>20 {
-		return invalid("调度参数或请求体大小越界")
+	if o.BodyMB < 0 || o.BodyMB > math.MaxInt64>>20 {
+		return invalid("请求体上限须为非负整数 MiB，0 表示不限")
 	}
-	if o.Aliases == nil || o.Prices == nil || len(o.Aliases) > 256 || len(o.Prices) > 256 {
-		return invalid("模型映射和自定义价目各支持最多 256 项")
+	if o.Cleanup < 60 || o.Cleanup > 86400 || o.Floor < 0 || o.Floor > 1000000 || o.Idle < 0 || o.Idle > 10 || o.IdleCap < 0 || o.IdleCap > 100 || o.ExpiryHours < 0 || o.ExpiryHours > 8760 || o.Explore < 0 || o.Explore > 604800 {
+		return invalid("调度参数越界")
+	}
+	if o.Aliases == nil || o.Prices == nil {
+		return invalid("模型映射和自定义价目必须是 JSON 对象")
 	}
 	valid := func(m string) bool {
 		return p.ValidModel(m) && !strings.Contains(m, "*") && !strings.HasPrefix(strings.ToLower(m), "global:")

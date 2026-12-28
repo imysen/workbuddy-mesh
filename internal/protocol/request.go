@@ -3,14 +3,12 @@ package protocol
 import (
 	"bytes"
 	"encoding/json"
-	"math"
-	"slices"
 	"strings"
 	"unicode/utf8"
 )
 
 func ValidModel(name string) bool {
-	return strings.TrimSpace(name) != "" && strings.TrimSpace(name) == name && utf8.ValidString(name) && utf8.RuneCountInString(name) <= 160 && !strings.ContainsAny(name, "\r\n\x00")
+	return name != "" && strings.TrimSpace(name) == name && utf8.ValidString(name) && !strings.ContainsAny(name, "\r\n\x00")
 }
 
 func ValidModels(models []string) bool {
@@ -57,9 +55,6 @@ func ValidateRequest(operation string, payload []byte) (Request, error) {
 }
 
 func validateRequest(operation string, payload []byte, bridge *responseTools) (Request, error) {
-	if len(payload) > MaxRequestBytes {
-		return Request{}, ErrTooLarge
-	}
 	if operation != ChatCompletions && operation != Responses || !strictJSON(payload, nil) {
 		return Request{}, ErrInvalidRequest
 	}
@@ -73,26 +68,34 @@ func validateRequest(operation string, payload []byte, bridge *responseTools) (R
 	}
 	for k, v := range body {
 		// Ignore client-only preferences, never pass arbitrary fields to Chat.
-		if !wireOption(k) {
+		if !wireOption(operation, k) {
 			switch strings.ToLower(k) {
-			case "nodeid", "accountref", "ownerepoch", "authorization", "api_key", "upstream", "headers", "worker", "endpoint", "instructions", "previous_response_id", "options", "epoch", "executionid", "requestid", "clientip", "payload", "deadline", "operation":
+			case "nodeid", "accountref", "ownerepoch", "authorization", "api_key", "upstream", "headers", "worker", "endpoint", "instructions", "options", "epoch", "executionid", "requestid", "clientip", "payload", "deadline", "operation":
+				return Request{}, ErrInvalidRequest
+			case "previous_response_id":
+				if string(v) != "null" && string(v) != `""` {
+					return Request{}, ErrInvalidRequest
+				}
+			case "background":
+				if !member(string(v), "null", "false") {
+					return Request{}, ErrInvalidRequest
+				}
+			case "store":
+				if !member(string(v), "null", "false", "true") {
+					return Request{}, ErrInvalidRequest
+				}
+			case "messages", "input":
 				return Request{}, ErrInvalidRequest
 			}
 			continue
 		}
-		if string(v) == "null" && k != "tool_choice" {
-			if operation == Responses && member(k, "include", "client_metadata", "prompt_cache_key", "reasoning") {
-				continue
-			}
-			return Request{}, ErrInvalidRequest
+		// SDKs commonly send null for unset options. The projection drops
+		// them; the required model and message payload are checked separately.
+		if string(v) == "null" {
+			continue
 		}
 		switch k {
 		case "model":
-		case "include", "client_metadata":
-			// Responses client preferences, never forwarded to domestic Chat.
-			if operation != Responses {
-				return Request{}, ErrInvalidRequest
-			}
 		case "text":
 			var prefs object
 			if operation != Responses || json.Unmarshal(v, &prefs) != nil || !validOutputFormat(prefs["format"], true) {
@@ -116,7 +119,7 @@ func validateRequest(operation string, payload []byte, bridge *responseTools) (R
 				return Request{}, ErrInvalidRequest
 			}
 			for name, flag := range options {
-				if !member(name, "include_usage", "include_obfuscation") || !member(string(flag), "true", "false") {
+				if member(name, "include_usage", "include_obfuscation") && !member(string(flag), "true", "false", "null") {
 					return Request{}, ErrInvalidRequest
 				}
 			}
@@ -129,7 +132,7 @@ func validateRequest(operation string, payload []byte, bridge *responseTools) (R
 			}
 		case "reasoning":
 			var reasoning object
-			if operation != Responses || json.Unmarshal(v, &reasoning) != nil {
+			if json.Unmarshal(v, &reasoning) != nil {
 				return Request{}, ErrInvalidRequest
 			}
 			if effort := reasoning["effort"]; len(effort) != 0 && effort[0] != '"' && string(effort) != "null" {
@@ -137,38 +140,22 @@ func validateRequest(operation string, payload []byte, bridge *responseTools) (R
 			}
 		case "thinking":
 			var thinking object
-			if json.Unmarshal(v, &thinking) != nil || len(thinking) != 1 || !member(text(thinking["type"]), "enabled", "disabled") {
+			if json.Unmarshal(v, &thinking) != nil {
 				return Request{}, ErrInvalidRequest
 			}
-		case "temperature":
-			var temp float64
-			if json.Unmarshal(v, &temp) != nil || math.IsNaN(temp) || temp < 0 || temp > 2 {
+		case "temperature", "top_p":
+			var number float64
+			if json.Unmarshal(v, &number) != nil {
 				return Request{}, ErrInvalidRequest
 			}
 		case "max_tokens", "max_completion_tokens", "max_output_tokens":
-			var limit int32
-			if (operation == Responses) != (k == "max_output_tokens") || json.Unmarshal(v, &limit) != nil || limit < 1 {
-				return Request{}, ErrInvalidRequest
-			}
-		case "top_p":
-			var top float64
-			if json.Unmarshal(v, &top) != nil || top < 0 || top > 1 {
+			if v[0] != '-' && (v[0] < '0' || v[0] > '9') {
 				return Request{}, ErrInvalidRequest
 			}
 		case "stop":
 			var stops []string
-			if operation != ChatCompletions {
+			if v[0] != '"' && json.Unmarshal(v, &stops) != nil {
 				return Request{}, ErrInvalidRequest
-			}
-			if text(v) != "" {
-				stops = []string{text(v)}
-			} else if json.Unmarshal(v, &stops) != nil || len(stops) == 0 || len(stops) > 4 {
-				return Request{}, ErrInvalidRequest
-			}
-			for _, stop := range stops {
-				if stop == "" || len(stop) > 4096 {
-					return Request{}, ErrInvalidRequest
-				}
 			}
 		case "response_format":
 			if operation != ChatCompletions || !validOutputFormat(v, false) {
@@ -186,12 +173,6 @@ func validateRequest(operation string, payload []byte, bridge *responseTools) (R
 			if operation != Responses {
 				return Request{}, ErrInvalidRequest
 			}
-		case "store", "background":
-			if operation != Responses || string(v) != "false" {
-				return Request{}, ErrInvalidRequest
-			}
-		default:
-			return Request{}, ErrInvalidRequest
 		}
 	}
 	if operation == ChatCompletions {
@@ -200,14 +181,20 @@ func validateRequest(operation string, payload []byte, bridge *responseTools) (R
 			return Request{}, ErrInvalidRequest
 		}
 		for _, msg := range messages {
-			if !slices.Contains([]string{"user", "system", "developer", "assistant", "tool"}, text(msg["role"])) || !validMessage(msg, operation) {
+			if !member(text(msg["role"]), "user", "system", "developer", "assistant", "tool") || !validMessage(msg, operation) {
 				return Request{}, ErrInvalidRequest
 			}
 		}
 	} else {
 		var items []object
 		hasMessage := text(body["input"]) != ""
-		if !hasMessage {
+		if raw := body["input"]; len(raw) > 0 && raw[0] == '{' {
+			var item object
+			if json.Unmarshal(raw, &item) != nil {
+				return Request{}, ErrInvalidRequest
+			}
+			items = []object{item}
+		} else if !hasMessage {
 			var ok bool
 			items, ok = objects(body["input"], false)
 			if !ok {
@@ -221,7 +208,7 @@ func validateRequest(operation string, payload []byte, bridge *responseTools) (R
 				break
 			}
 		}
-		if tools := body["tools"]; tools != nil && !bridge.walk(tools, "", discovery, false) {
+		if tools := body["tools"]; tools != nil && string(tools) != "null" && !bridge.walk(tools, "", discovery, false) {
 			return Request{}, ErrInvalidRequest
 		}
 		if discovery {
@@ -253,19 +240,24 @@ func validChatTools(data json.RawMessage) bool {
 		return false
 	}
 	for _, tool := range tools {
-		if text(tool["type"]) != "function" {
+		if !member(text(tool["type"]), "", "function") {
 			return false
 		}
-		var fn object
-		if len(tool) != 2 || json.Unmarshal(tool["function"], &fn) != nil {
-			return false
+		fn := tool
+		if inner := tool["function"]; inner != nil {
+			fn = nil
+			if json.Unmarshal(inner, &fn) != nil {
+				return false
+			}
 		}
 		if strings.TrimSpace(text(fn["name"])) == "" {
 			return false
 		}
 		for key, val := range fn {
+			if string(val) == "null" {
+				continue
+			}
 			switch key {
-			case "name":
 			case "description":
 				if val[0] != '"' {
 					return false
@@ -278,8 +270,6 @@ func validChatTools(data json.RawMessage) bool {
 				if string(val) != "true" && string(val) != "false" {
 					return false
 				}
-			default:
-				return false
 			}
 		}
 	}
@@ -289,34 +279,24 @@ func validChatTools(data json.RawMessage) bool {
 func validMessage(msg object, op string) bool {
 	role := text(msg["role"])
 	for k, v := range msg {
+		if string(v) == "null" && k != "content" {
+			continue
+		}
 		switch k {
-		case "role":
-		case "id", "status", "phase":
-			if op != Responses {
-				return false
-			}
-		case "type":
-			if op != Responses || text(v) != "message" {
-				return false
-			}
 		case "name":
-			if op != ChatCompletions || text(v) == "" {
-				return false
-			}
-		case "reasoning_content", "reasoning":
-			if role != "assistant" || op != ChatCompletions || (v[0] != '"' && string(v) != "null") {
+			if v[0] != '"' {
 				return false
 			}
 		case "content":
-			if v[0] == '"' || string(v) == "null" && role == "assistant" && msg["tool_calls"] != nil {
+			if v[0] == '"' || string(v) == "null" && (role == "assistant" || op == Responses) {
 				continue
 			}
-			parts, ok := objects(v, false)
+			parts, ok := objects(v, true)
 			if !ok {
 				return false
 			}
 			for _, part := range parts {
-				kind := text(part["type"])
+				kind := strings.TrimSpace(text(part["type"]))
 				if op == ChatCompletions && member(kind, "reasoning", "reasoning_text") {
 					continue
 				}
@@ -326,11 +306,10 @@ func validMessage(msg object, op string) bool {
 					}
 					continue
 				}
-				payload := part["text"]
-				if op == ChatCompletions && len(part) != 2 || len(payload) == 0 || payload[0] != '"' {
+				if !member(kind, "input_text", "text", "output_text", "summary_text", "refusal") {
 					return false
 				}
-				if op == ChatCompletions && kind != "text" || op == Responses && !member(kind, "input_text", "text", "output_text", "summary_text") {
+				if payload := part["text"]; len(payload) != 0 && payload[0] != '"' && string(payload) != "null" {
 					return false
 				}
 			}
@@ -349,36 +328,50 @@ func validMessage(msg object, op string) bool {
 			}
 			for _, call := range calls {
 				var fn object
-				if len(call) != 3 || text(call["id"]) == "" || text(call["type"]) != "function" || json.Unmarshal(call["function"], &fn) != nil || len(fn) != 2 || text(fn["name"]) == "" || text(fn["arguments"]) == "" {
+				if text(call["id"]) == "" || !member(text(call["type"]), "", "function") || json.Unmarshal(call["function"], &fn) != nil || text(fn["name"]) == "" || !validArguments(fn["arguments"]) {
 					return false
 				}
 			}
-		default:
-			return false
 		}
 	}
-	return (msg["content"] != nil || msg["tool_calls"] != nil) && (role != "tool" || msg["tool_call_id"] != nil)
+	return (msg["content"] != nil || msg["tool_calls"] != nil && string(msg["tool_calls"]) != "null") && (role != "tool" || text(msg["tool_call_id"]) != "")
+}
+
+func validArguments(raw json.RawMessage) bool {
+	return len(raw) == 0 || raw[0] == '"' || raw[0] == '{' || string(raw) == "null"
 }
 
 func validSearchArguments(raw []byte) bool {
+	// Manager's MAX_SEARCH_ARGUMENT_BYTES applies only to serialized
+	// strings. History can also contain an already decoded JSON object.
+	if len(raw) > 64*1024 {
+		return false
+	}
 	raw = bytes.TrimSpace(raw)
-	return len(raw) > 0 && len(raw) <= 64*1024 && raw[0] == '{' && strictJSON(raw, nil)
+	return len(raw) > 0 && raw[0] == '{' && strictJSON(raw, nil)
 }
 
 func validResponseInput(item object) bool {
+	if kind := item["type"]; len(kind) > 0 && kind[0] != '"' && string(kind) != "null" {
+		return false
+	}
 	switch text(item["type"]) {
 	case "", "message":
-		return slices.Contains([]string{"system", "developer", "user", "assistant"}, text(item["role"])) && validMessage(item, Responses)
+		if role := item["role"]; len(role) > 0 && role[0] != '"' && string(role) != "null" {
+			return false
+		}
+		return member(text(item["role"]), "", "system", "developer", "user", "assistant") && validMessage(item, Responses)
 	case "function_call":
-		return text(item["call_id"]) != "" && text(item["name"]) != "" && text(item["arguments"]) != ""
+		return text(item["name"]) != "" && validArguments(item["arguments"])
 	case "custom_tool_call":
-		return text(item["call_id"]) != "" && text(item["name"]) != "" && len(item["input"]) > 0 && item["input"][0] == '"'
+		return text(item["name"]) != "" && len(item["input"]) > 0 && item["input"][0] == '"'
 	case "tool_search_call":
 		args := item["arguments"]
+		valid := len(args) > 0 && args[0] == '{' // strictJSON already checked the whole request
 		if len(args) > 0 && args[0] == '"' {
-			args = []byte(text(args))
+			valid = validSearchArguments([]byte(text(args)))
 		}
-		return text(item["call_id"]) != "" && member(text(item["execution"]), "", "client") && validSearchArguments(args)
+		return text(item["call_id"]) != "" && member(text(item["execution"]), "", "client") && valid
 	case "tool_search_output":
 		return text(item["call_id"]) != "" && member(text(item["execution"]), "", "client")
 	case "additional_tools":

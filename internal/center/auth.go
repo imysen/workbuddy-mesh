@@ -12,6 +12,7 @@ import (
 	"log"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +42,7 @@ type active struct {
 	cancel    context.CancelFunc
 }
 type server struct {
+	checkinWake    chan struct{}
 	modelRefresh   sync.Mutex
 	catalogCache   catalogView
 	catalogAttempt time.Time
@@ -69,6 +71,7 @@ type server struct {
 func newServer(c Config, db *sql.DB, pin string) *server {
 	s := &server{cfg: c, db: db, pin: pin, sessions: map[string]session{}, tickets: map[string]ticket{}, terminals: map[string]active{}, upgrading: map[string]bool{}}
 	s.loadRuntimeSettings()
+	s.checkinWake = make(chan struct{}, 1)
 	s.loadAssetSettings()
 	return s
 }
@@ -95,11 +98,22 @@ func decodeLimited(w http.ResponseWriter, r *http.Request, body any, limit int64
 	typ, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	d.DisallowUnknownFields()
-	if typ != "application/json" || d.Decode(body) != nil || d.Decode(new(any)) != io.EOF {
-		fail(w, 400, "invalid_body", "请检查请求格式和字段")
-		return false
+	if typ == "application/json" {
+		err := d.Decode(body)
+		if err == nil {
+			err = d.Decode(new(any))
+			if err == io.EOF {
+				return true
+			}
+		}
+		var large *http.MaxBytesError
+		if errors.As(err, &large) {
+			fail(w, 413, "admin_body_too_large", "管理请求的 JSON 总大小超过 "+strconv.FormatInt(limit/1024, 10)+" KiB")
+			return false
+		}
 	}
-	return true
+	fail(w, 400, "invalid_body", "请检查请求格式和字段")
+	return false
 }
 func token() string {
 	var b [32]byte

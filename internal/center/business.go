@@ -32,6 +32,15 @@ CREATE TABLE IF NOT EXISTS accounts(
  present INTEGER NOT NULL DEFAULT 0, observed INTEGER NOT NULL DEFAULT 0, generated INTEGER NOT NULL,
  info TEXT NOT NULL, blocked TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS account_nodes ON accounts(node);
+CREATE TABLE IF NOT EXISTS checkin_plan(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL,login INTEGER NOT NULL,hours TEXT NOT NULL);
+INSERT OR IGNORE INTO checkin_plan VALUES(1,1,1,'[9,21]');
+CREATE TABLE IF NOT EXISTS checkins(
+ id INTEGER PRIMARY KEY, day TEXT NOT NULL, ref TEXT NOT NULL, source TEXT NOT NULL, state TEXT NOT NULL,
+ at INTEGER NOT NULL, due INTEGER NOT NULL, attempt INTEGER NOT NULL, verify INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS checkin_history ON checkins(day,ref,id);
+CREATE UNIQUE INDEX IF NOT EXISTS checkin_once ON checkins(day,ref) WHERE state IN ('pending','running','success','already');
+CREATE INDEX IF NOT EXISTS checkin_due ON checkins(state,due);
+CREATE INDEX IF NOT EXISTS checkin_blocked ON checkins(ref,due) WHERE state='limited';
 CREATE TABLE IF NOT EXISTS account_labels(ref TEXT PRIMARY KEY, label TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS remove_runtime AFTER DELETE ON nodes BEGIN
  DELETE FROM runtime WHERE node=old.id; DELETE FROM boots WHERE node=old.id;
@@ -153,6 +162,9 @@ func (s *server) management(api *http.ServeMux) {
 	api.HandleFunc("GET /api/v1/authorizations/{id}", s.readAuth)
 	api.HandleFunc("DELETE /api/v1/authorizations/{id}", s.cancelAuth)
 	api.HandleFunc("GET /api/v1/accounts", s.accounts)
+	api.HandleFunc("GET /api/v1/checkins", s.getCheckins)
+	api.HandleFunc("POST /api/v1/checkins", s.manualCheckins)
+	api.HandleFunc("PUT /api/v1/settings/checkin", s.putCheckinPlan)
 	api.HandleFunc("DELETE /api/v1/accounts/{id}", s.removeAccount)
 	api.HandleFunc("POST /api/v1/nodes/{id}/retire", s.retireNode)
 	api.HandleFunc("PATCH /api/v1/accounts/{id}", s.toggleAccount)

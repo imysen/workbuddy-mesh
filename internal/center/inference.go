@@ -64,20 +64,29 @@ func (s *server) infer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, field := range []string{"Idempotency-Key", "X-Session-ID", "X-Conversation-ID"} {
-		if vals := r.Header.Values(field); len(vals) > 1 || len(vals) == 1 && (len(vals[0]) > 128 || strings.TrimSpace(vals[0]) == "") {
+		if vals := r.Header.Values(field); len(vals) > 1 || len(vals) == 1 && strings.TrimSpace(vals[0]) == "" {
 			inferError(w, 400, "invalid_header", "会话或幂等标识无效")
 			return
 		}
 	}
-	typ, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(pol.Advanced.BodyMB)<<20))
+	// Match the upstream JSON handlers: the body determines the format.
+	// The API and console may share a server with shorter admin deadlines.
+	controller := http.NewResponseController(w)
+	_ = controller.SetReadDeadline(time.Now().Add(5 * time.Minute))
+	_ = controller.SetWriteDeadline(time.Time{})
+	var body io.Reader = r.Body
+	limit := pol.Advanced.BodyMB << 20
+	if limit > 0 {
+		body = http.MaxBytesReader(w, r.Body, limit)
+	}
+	raw, err := io.ReadAll(body)
 	var large *http.MaxBytesError
 	if errors.As(err, &large) {
-		inferError(w, 413, "request_too_large", "请求正文超过限制")
+		inferError(w, 413, "request_too_large", "请求正文超过 Mesh 中控设置的 "+strconv.FormatInt(pol.Advanced.BodyMB, 10)+" MiB 上限")
 		return
 	}
-	if err != nil || typ != "application/json" {
-		inferError(w, 400, "invalid_body", "请求需要 JSON 正文")
+	if err != nil {
+		inferError(w, 400, "invalid_body", "无法读取请求正文")
 		return
 	}
 	op := p.ChatCompletions
@@ -116,8 +125,8 @@ func (s *server) infer(w http.ResponseWriter, r *http.Request) {
 		raw = []byte(jsonText(body))
 	}
 	raw, err = rules.apply(op, raw)
-	if errors.Is(err, p.ErrTooLarge) || len(raw) > pol.Advanced.BodyMB<<20 {
-		inferError(w, 413, "request_too_large", "应用系统提示词后请求过大")
+	if limit > 0 && int64(len(raw)) > limit {
+		inferError(w, 413, "request_too_large", "应用提示词后请求正文超过 Mesh 中控设置的 "+strconv.FormatInt(pol.Advanced.BodyMB, 10)+" MiB 上限")
 		return
 	}
 	if err != nil {
@@ -128,7 +137,7 @@ func (s *server) infer(w http.ResponseWriter, r *http.Request) {
 	reserve := func() (node, error) { return s.reserveVersion(r, key.ID, req.Model, &in, pol.Version, rules.Version) }
 	n, err := reserve()
 	var unavailable *problem
-	if errors.As(err, &unavailable) && unavailable.code == "unavailable" && s.checkBalance(r.Context(), req.Model) {
+	if errors.As(err, &unavailable) && unavailable.code == "unavailable" && s.checkBalance(r.Context(), req.Model, len(in.Payload)) {
 		// No dispatch has taken place. Recheck the API key, ownership, lease and quota in a new transaction.
 		n, err = reserve()
 	}
@@ -144,7 +153,12 @@ func (s *server) infer(w http.ResponseWriter, r *http.Request) {
 	}
 	s.dispatch(w, r, n, in, req.Stream)
 }
-func (s *server) checkBalance(ctx context.Context, model string) bool {
+
+// Only legacy Workers enforce a 4 MiB ceiling on the execution payload.
+// Filter before ranking, including sticky sessions, during rolling upgrades.
+const legacyWorkerBytes = 4 << 20
+
+func (s *server) checkBalance(ctx context.Context, model string, size int) bool {
 	pol, err := readPolicy(s.db)
 	if err != nil {
 		return false
@@ -154,7 +168,10 @@ func (s *server) checkBalance(ctx context.Context, model string) bool {
 		return false
 	}
 	for _, a := range rows {
-		if a.Availability != "unknown_quota" || a.Account.State != "ready" || a.busy > 0 || a.nodeBusy >= a.capacity || !slices.Contains(a.models, model) {
+		if size > legacyWorkerBytes && !a.largeRequests {
+			continue
+		}
+		if a.Availability != "unknown_quota" || a.Account.State != "ready" || a.busy > 0 || a.nodeFull() || !slices.Contains(a.models, model) {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
@@ -219,6 +236,22 @@ func (s *server) reserveVersion(r *http.Request, keyID, model string, in *p.Exec
 		if err != nil {
 			return err
 		}
+		if len(in.Payload) > legacyWorkerBytes {
+			var legacy, capable bool
+			list = slices.DeleteFunc(list, func(a accountView) bool {
+				if slices.Contains(a.models, model) {
+					switch a.Availability {
+					case "ready", "busy", "unknown_quota", "queued":
+						legacy = legacy || !a.largeRequests
+						capable = capable || a.largeRequests
+					}
+				}
+				return !a.largeRequests
+			})
+			if legacy && !capable {
+				return &problem{503, "worker_upgrade_required", "该模型在线的 Worker 仅支持 4 MiB 请求，请升级 Worker 后重试"}
+			}
+		}
 		if err = rankCandidates(tx, list, model, pol.Advanced, now); err != nil {
 			return err
 		}
@@ -234,7 +267,9 @@ func (s *server) reserveVersion(r *http.Request, keyID, model string, in *p.Exec
 		in.Epoch = a.epoch
 		in.AccountRef = a.Account.AccountRef
 		in.OwnerEpoch = a.Account.OwnerEpoch
-		in.Options = &pol.Advanced.ExecutionOptions
+		opts := pol.Advanced.ExecutionOptions
+		opts.Concurrency = workerConcurrency(opts.Concurrency, a.capacity)
+		in.Options = &opts
 		if in.Options.ForwardIP {
 			if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && net.ParseIP(host) != nil {
 				in.ClientIP = host
@@ -251,11 +286,38 @@ func (s *server) reserveVersion(r *http.Request, keyID, model string, in *p.Exec
 	})
 	return n, err
 }
+func writeExecutionError(w http.ResponseWriter, res *http.Response) {
+	code, status := "execution_failed", 502
+	var reason p.WorkerError
+	if data, err := io.ReadAll(io.LimitReader(res.Body, 8192)); err == nil && p.Decode(data, &reason) == nil {
+		code = reason.ErrorCode
+		if reason.RetryAfterSeconds > 0 && res.StatusCode != http.StatusRequestEntityTooLarge {
+			w.Header().Set("Retry-After", strconv.Itoa(reason.RetryAfterSeconds))
+		}
+	}
+	switch res.StatusCode {
+	case 400, 409, 413, 429, 503, 504:
+		status = res.StatusCode
+	}
+	messages := map[string]string{
+		"upstreamRequestTooLarge": "WorkBuddy 上游拒绝了过大的请求体（HTTP 413）",
+		"requestTooLarge":         "请求体超过 Worker 的接收上限（HTTP 413）",
+		"promptTooLong":           "上下文过长，请缩短历史记录", "invalidImage": "上游无法处理图片，请检查格式及模型是否支持图片",
+		"toolMismatch": "工具调用与结果不匹配", "emptyContent": "消息内容为空", "badParams": "上游不接受请求参数或工具定义",
+		"upstreamBusy": "上游服务繁忙，请稍后重试", "modelBusy": "模型繁忙，请稍后重试", "modelMissing": "上游没有此模型，请核对模型 ID 及大小写", "modelUnavailable": "当前账号类型无权使用此模型", "emptyReasoningOnly": "上游只返回思考内容，没有正文或工具调用",
+	}
+	message := messages[code]
+	if message == "" {
+		message = "执行失败，请按请求 ID 查看记录"
+	}
+	inferError(w, status, code, message)
+}
+
 func (s *server) dispatch(w http.ResponseWriter, r *http.Request, n node, in p.ExecutionRequest, stream bool) {
-	ctx, cancel := context.WithDeadline(r.Context(), in.Deadline)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(r.Context())
+	defer cancel(nil)
+	go s.watchExecution(ctx, cancel, n, in.ExecutionID, in.Deadline)
 	controller := http.NewResponseController(w)
-	_ = controller.SetWriteDeadline(in.Deadline.Add(5 * time.Second))
 	complete := false
 	defer func() {
 		if !complete {
@@ -264,7 +326,7 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, n node, in p.E
 	}()
 	res, err := s.call(ctx, n, "executions", in)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
 			inferError(w, 504, "deadline_exceeded", "已超时，请按原请求 ID 核对")
 		} else {
 			inferError(w, 502, "worker_unreachable", "节点连接中断，请按原请求 ID 核对")
@@ -273,28 +335,7 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, n node, in p.E
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
-		code, status := "execution_failed", 502
-		var reason p.WorkerError
-		if data, err := io.ReadAll(io.LimitReader(res.Body, 8192)); err == nil && p.Decode(data, &reason) == nil {
-			code = reason.ErrorCode
-			if reason.RetryAfterSeconds > 0 {
-				w.Header().Set("Retry-After", strconv.Itoa(reason.RetryAfterSeconds))
-			}
-		}
-		switch res.StatusCode {
-		case 400, 409, 413, 429, 503, 504:
-			status = res.StatusCode
-		}
-		messages := map[string]string{
-			"promptTooLong": "上下文过长，请缩短历史记录", "invalidImage": "上游无法处理图片，请检查格式及模型是否支持图片",
-			"toolMismatch": "工具调用与结果不匹配", "emptyContent": "消息内容为空", "badParams": "上游不接受请求参数或工具定义",
-			"upstreamBusy": "上游服务繁忙，请稍后重试", "modelBusy": "模型繁忙，请稍后重试", "modelMissing": "上游没有此模型，请核对模型 ID 及大小写", "modelUnavailable": "当前账号类型无权使用此模型", "emptyReasoningOnly": "上游只返回思考内容，没有正文或工具调用",
-		}
-		message := messages[code]
-		if message == "" {
-			message = "执行失败，请按请求 ID 查看记录"
-		}
-		inferError(w, status, code, message)
+		writeExecutionError(w, res)
 		return
 	}
 	_, _ = s.db.Exec(`UPDATE executions SET state='running' WHERE id=? AND receipt IS NULL`, in.ExecutionID)
@@ -307,12 +348,12 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, n node, in p.E
 				w.Header().Set("X-Accel-Buffering", "no")
 				started = true
 			}
-			_ = controller.SetWriteDeadline(time.Now().Add(30 * time.Second))
+			_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Minute))
 			if _, err := w.Write(frame); err != nil {
 				return err
 			}
 			err := controller.Flush()
-			_ = controller.SetWriteDeadline(in.Deadline.Add(5 * time.Second))
+			_ = controller.SetWriteDeadline(time.Time{})
 			return err
 		})
 		if errors.Is(err, p.ErrEmptyReasoning) {
@@ -331,12 +372,13 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, n node, in p.E
 		return
 	}
 	if !stream && typ == "application/json" {
-		data, err := io.ReadAll(io.LimitReader(res.Body, p.MaxResponseBytes+1))
+		data, err := io.ReadAll(res.Body)
 		if err == nil {
 			_, err = p.ParseResponse(in.Operation, data)
 		}
 		if err == nil {
 			w.Header().Set("Content-Type", "application/json")
+			_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Minute))
 			_, err = w.Write(data)
 			complete = err == nil
 			return

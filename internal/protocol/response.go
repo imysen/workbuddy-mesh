@@ -41,9 +41,6 @@ func failed(body object) bool {
 
 // ParseResponse 校验非流式推理结果。HTTP 200 和合法 JSON 均不足以判定成功。
 func ParseResponse(operation string, payload []byte) (*Usage, error) {
-	if len(payload) > MaxResponseBytes {
-		return nil, ErrTooLarge
-	}
 	if !member(operation, ChatCompletions, Responses) {
 		return nil, ErrInvalidRequest
 	}

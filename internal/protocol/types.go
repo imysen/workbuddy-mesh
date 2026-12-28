@@ -7,11 +7,8 @@ import (
 )
 
 const (
-	ChatCompletions  = "chat.completions"
-	Responses        = "responses"
-	MaxRequestBytes  = 4 << 20
-	MaxEventBytes    = 1 << 20
-	MaxResponseBytes = 16 << 20
+	ChatCompletions = "chat.completions"
+	Responses       = "responses"
 )
 
 type NodeSessionRequest struct {
@@ -65,11 +62,17 @@ type CatalogResult struct {
 	Partial bool     `json:"partial"`
 }
 
+type LimitInfo struct {
+	StartedAt time.Time `json:"startedAt"`
+	Reason    string    `json:"reason"`
+}
+
 type Account struct {
 	Nickname            string               `json:"nickname,omitempty"`
 	ReviewResult        string               `json:"reviewResult,omitempty"`
 	ReviewAt            *time.Time           `json:"reviewAt,omitempty"`
 	Limited             map[string]time.Time `json:"modelLimits,omitempty"`
+	LimitInfo           map[string]LimitInfo `json:"modelLimitInfo,omitempty"`
 	CredentialExpiresAt *time.Time           `json:"credentialExpiresAt,omitempty"`
 	AccountRef          string               `json:"accountRef"`
 	OwnerEpoch          int64                `json:"ownerEpoch"`

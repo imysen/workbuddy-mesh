@@ -80,7 +80,7 @@ func (a *localAccount) finishChat(model, outcome string, f *failure, o *p.Execut
 		delete(a.BlockHits, model)
 		return
 	}
-	if f.code == "" || f.code == "clientDisconnected" || (f.status == 400 && f.code != "modelUnavailable") || f.code == "upstreamBusy" || f.code == "emptyReasoningOnly" {
+	if f.code == "" || f.code == "clientDisconnected" || (f.status == 400 && f.code != "modelUnavailable") || f.status == 413 || f.code == "upstreamBusy" || f.code == "emptyReasoningOnly" {
 		return
 	}
 	a.previewWait(model, f, o, now)
@@ -95,7 +95,17 @@ func (a *localAccount) finishChat(model, outcome string, f *failure, o *p.Execut
 		if a.Limited == nil {
 			a.Limited = map[string]time.Time{}
 		}
-		if until.After(a.Limited[model]) {
+		for id, end := range a.Limited {
+			if !end.After(now) {
+				delete(a.Limited, id)
+				delete(a.LimitInfo, id)
+			}
+		}
+		if until.After(now) && until.After(a.Limited[model]) {
+			if a.LimitInfo == nil {
+				a.LimitInfo = map[string]p.LimitInfo{}
+			}
+			a.LimitInfo[model] = p.LimitInfo{StartedAt: now.UTC(), Reason: f.code}
 			a.Limited[model] = until
 		}
 		return

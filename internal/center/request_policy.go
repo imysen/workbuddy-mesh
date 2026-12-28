@@ -25,21 +25,24 @@ func domesticID(name string) string {
 }
 
 func (v *requestPolicy) validate() error {
-	if v.Version < 1 || (v.Mode != "passthrough" && v.Mode != "append" && v.Mode != "replace") || v.History < 0 || v.History > 1000 {
-		return invalid("请检查提示词模式和历史轮数（0–1000）")
+	if v.Version < 1 || (v.Mode != "passthrough" && v.Mode != "append" && v.Mode != "replace") || v.History < 0 {
+		return invalid("请检查提示词模式，历史轮数须为非负整数")
 	}
-	if len(v.Prompt) > 16384 || strings.ContainsRune(v.Prompt, 0) || (v.Mode != "passthrough" && strings.TrimSpace(v.Prompt) == "") {
-		return invalid("追加或替换模式需填写系统提示词，最长 16 KiB")
+	if strings.ContainsRune(v.Prompt, 0) {
+		return invalid("系统提示词不能包含空字符")
+	}
+	if v.Mode != "passthrough" && strings.TrimSpace(v.Prompt) == "" {
+		return invalid("追加或替换模式需填写系统提示词")
 	}
 	if v.Mode == "replace" {
 		v.ReplaceIdentity = false
 	}
 	v.Identity = strings.TrimSpace(v.Identity)
-	if len(v.Identity) > 1024 || strings.ContainsAny(v.Identity, "\r\n\x00") || v.ReplaceIdentity && v.Identity == "" {
-		return invalid("请填写单行身份首句，最长 1024 字节")
+	if strings.ContainsAny(v.Identity, "\r\n\x00") || v.ReplaceIdentity && v.Identity == "" {
+		return invalid("请填写单行身份首句")
 	}
-	if v.Blocked == nil || len(v.Blocked) > 256 {
-		return invalid("模型黑名单最多 256 项")
+	if v.Blocked == nil {
+		return invalid("模型黑名单必须是数组")
 	}
 	ids := []string{}
 	seen := map[string]bool{}

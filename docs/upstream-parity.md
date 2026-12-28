@@ -23,7 +23,9 @@
 | 账号资料与余额 | Manager 有强制刷新积分，2API 手动刷新可同步多账号昵称；Mesh 的刷新快照只读取中控。 | 本次仅增加单账号名称同步，不新增定时或全量上游请求。 |
 | 模型 | Manager `server/services/modelcatalog.py` 还展示上下文、推理档位、图像能力等。Mesh 以模型 ID 为主，有复制、关联账号和签发密钥，没有能力详情、逐账号探测和交互测试台。 | 能力展示未移植；“一次只选一个账号合并两路目录”是明确要求，不能改回多账号轮询。 |
 | 用量与日志 | 对照 Manager `web/app/(main)/stats/page.tsx`，Mesh 有日期范围、趋势、费用、模型、密钥、节点、账号 × 模型和账号每日明细；按 Mesh 回执和派单时价目统计。日志支持分钟、模型、密钥、账号、节点等过滤。 | 数据来源和组件有差异；未移植会话正文追踪。 |
-| 按钮和菜单 | Manager 的 tasks、red-packets、playground 有独立路由。Mesh 的 `web/src/lib/pages.tsx` 和管理 API 未注册对应完整功能。 | 缺项，不是加载完成后仅被 CSS 隐藏。没有引入自动签到、红包或补偿领取。 |
+| 每日签到 | Manager 的账号行、按当前范围签到、扫码授权后签到及签到记录；2API 国内个人账号的每日计划、幂等判断、暂时失败补签和余额更新。 | Mesh 账号池进入「签到记录与计划」；中控按北京时间去重，归属 Worker 执行。结果不明先只读核实。 |
+| 模型限制 | 按账号与模型显示限流、繁忙、无权限，区别于账号排队。 | 首页合并快照和回执；账号行和详情直接列出模型、时长、倒计时与预计恢复时间。历史快照无起点时不估算总时长。 |
+| 按钮和菜单 | Manager 的 tasks、red-packets、playground 有独立路由。 | 签到相关操作已接入账号池；完整任务中心、红包、补偿领取及测试台仍是缺项。 |
 | 登录范围、接入与运维 | 国内扫码、单一授权归属、分离中控和节点；SSH 连宿主机，Worker 无需提权。节点 IP 查询由 Mesh 自行实现。 | 明确需求，不复制其他登录入口或集中保管授权文件。 |
 | 设置 | 上游配置、模型映射与估价已接入；独立关于页、定时更新窗口、管理用户分级、CORS 面板等未移植。 | 见[逐项设置核对](manager-settings.md)。仅要求对比的项目未默认开启。 |
 
@@ -53,3 +55,17 @@
 | 12 | 普通聊天 401 先暂停，15 分钟后只复核一次余额，分别展示余额正常、再次拒绝或无法确认。余额正常不证明聊天授权有效，不重放请求。 | `TestBoundedReviewAndErasure` |
 
 升级时先暂停派单、排空在途请求，更新 Worker 与中控再恢复。未验证真实模型的视觉能力；兼容图片输入不代表实现托管图片生成。
+
+## 推理链路限制核对
+
+对照 2API v1.28.18、Manager v2.12.3。两者行为有差异，按下表注明取舍。测试使用本地合成请求或模拟上游，不代表平台能接受任意大小的请求。
+
+| 链路 | 本版行为与依据 | 回归用例 |
+|---|---|---|
+| 客户端 → 中控 → Worker | 移除两层 4 MiB 硬上限；仅执行管理员配置的正数 bodyMiB。上游 413 原样保留状态码。旧节点不接超过旧阈值的请求。 | TestInferenceBodyPolicy、TestLargeRequestRollingUpgrade、TestLargeExecutionReachesProviderIntact |
+| 请求解析 | 删除标识 128 字节、模型名 160 字符、嵌套 64 层、停止词 4 个和单项 4096 字节等额外校验。JSON 解析器、HTTP 服务器本身仍有格式和资源边界。 | TestLongClientIdentifiersAndNestedTool、TestChatExtensionsAndStopSequences |
+| 参数转换 | Manager server/routers/gateway.py 的输出预算上限为 100 万；2API 对 GPT 系列小于 16 的预算调至 16。Manager server/routers/responses.py 只对字符串形式的 tool_search 参数设 64 KiB，不套用到对象或普通工具。 | TestTokenBudgetCompatibility、TestToolSearchObjectHistory |
+| 节点调度 | 按 Manager 的单账号 0–64 配置调度，取消 Mesh 的节点总并发 8。旧 Worker 只接收其支持的 0–32，并继续遵循快照容量。 | TestWorkerConcurrencyLimits、TestConcurrencyRollingUpgrade |
+| 持续输出 | 参考 2API internal/upstream/idle.go，按上游读空闲计时。中控通过原执行的 202 进度续期，核对节点、账号、请求和代次；不重发请求，不续已释放或过期的记录。 | TestRenewOnlyMatchingActiveExecution、TestProviderIdleExcludesDownstreamTime |
+| 响应转换 | 采用 2API internal/upstream/sse.go 的逐行读取方式；不采用 Manager 对未拆分缓冲区的 1 MiB 检查。取消 Mesh 的 16 MiB 结果、128 个并行调用限制。仍检查终止事件及工具参数是否完整。 | TestLargeEventsReachTerminalWithUsage、TestAggregatePastFormerResponseLimit、TestParallelCallsWithSparseAndMissingIndexes |
+| 管理设置 | 移除模型数量、提示词、身份首句和历史轮数的单项限制；策略、请求配置、创建密钥各自整份管理 JSON 上限 128 KiB，与推理请求无关。 | TestLargeModelAndPromptSettings |

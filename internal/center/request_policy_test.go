@@ -54,7 +54,7 @@ func TestPromptRulesThroughWorkerConversion(t *testing.T) {
 			t.Fatal("system replacement")
 		}
 	}
-	for _, body := range []string{`{"model":"m","input":"a","instructions":null}`, `{"model":"m","input":"a","instructions":"a","instructions":"b"}`, `{"model":"m","input":"a","instructions":"a","nodeId":"x"}`, `{"model":"m","input":"","instructions":"a"}`} {
+	for _, body := range []string{`{"model":"m","input":"a","instructions":42}`, `{"model":"m","input":"a","instructions":"a","instructions":"b"}`, `{"model":"m","input":"a","instructions":"a","nodeId":"x"}`, `{"model":"m","input":"","instructions":"a"}`} {
 		if _, _, err := parseClientRequest(p.Responses, []byte(body)); err == nil {
 			t.Fatal("invalid instructions accepted")
 		}
@@ -71,6 +71,25 @@ func TestPromptRulesThroughWorkerConversion(t *testing.T) {
 	sent, err := p.ChatPayload(p.Responses, cut)
 	if err != nil || bytes.Contains(sent, []byte("result")) || !bytes.Contains(sent, []byte("new")) {
 		t.Fatal("orphaned output forwarded or valid history lost", err)
+	}
+}
+
+func TestResponsesInstructionsAndSingleInput(t *testing.T) {
+	for instructions, want := range map[string]bool{
+		`null`: false, `[{"type":"input_text","text":"Be "},{"text":"brief."}]`: true,
+	} {
+		_, raw, err := parseClientRequest(p.Responses, []byte(`{"model":"m","input":{"content":"hello"},"instructions":`+instructions+`}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err = (requestPolicy{Mode: "append", Prompt: "extra"}).apply(p.Responses, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sent, err := p.ChatPayload(p.Responses, raw)
+		if err != nil || strings.Contains(string(sent), "Be brief.") != want || !strings.Contains(string(sent), "extra") || !strings.Contains(string(sent), "hello") {
+			t.Fatal("lost prompt or single Responses item", string(sent), err)
+		}
 	}
 }
 
