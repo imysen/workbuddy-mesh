@@ -24,5 +24,6 @@ jobs:
       - name: Mirror source and stable tags, publish download links only
         env:
           GH_TOKEN: ${{ github.token }}
+          MIRROR_COMMIT_EMAIL: ${{ secrets.MIRROR_COMMIT_EMAIL }}
           GIT_TERMINAL_PROMPT: '0'
         run: python3 -I -B scripts/github-mirror.py

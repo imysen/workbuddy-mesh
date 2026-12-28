@@ -43,10 +43,14 @@ def safe_tree(tree):
     return git('mktree', '-z', data=entries).strip()
 
 
-def history():
+def history(commit_email):
     rows = git('rev-list', '--topo-order', '--reverse', '--parents', 'refs/cnb/main').splitlines()
     if not rows or rows[0] != ROOT.encode():
         raise ValueError('Unexpected CNB history root')
+    # The pinned root identifies the maintainer without matching display names.
+    source_email = git('show', '-s', '--format=%ae', ROOT).rstrip(b'\n')
+    old_address = b' <' + source_email + b'> '
+    new_address = b' <' + commit_email.encode('ascii') + b'> '
     public, releases = {}, {}
     for row in rows:
         src, *parents = row.split()
@@ -55,7 +59,10 @@ def history():
         tree = header.splitlines()[0].split()[1]
         # Rebuild only public commit objects. Original signatures cannot attest to new parent IDs.
         fields = [line for line in header.splitlines() if line.startswith((b'author ', b'committer ', b'encoding '))]
-        lines = [b'tree ' + safe_tree(tree)] + [b'parent ' + public[p] for p in parents] + fields
+        # Use the original CNB fields below to authenticate release commits.
+        mapped = [line.replace(old_address, new_address, 1) if line.startswith((b'author ', b'committer '))
+                  else line for line in fields]
+        lines = [b'tree ' + safe_tree(tree)] + [b'parent ' + public[p] for p in parents] + mapped
         public[src] = store('commit', b'\n'.join(lines) + b'\n\n' + message)
         subject = message.split(b'\n', 1)[0].decode('utf8', 'replace')
         tag = subject.removeprefix('release: ')
@@ -132,7 +139,9 @@ def release_notices(tags, token):
         previous = sha
 
 
-def mirror(source, target, token=None):
+def mirror(source, target, token=None, *, commit_email):
+    if not re.fullmatch(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}', commit_email):
+        raise ValueError('Missing or invalid MIRROR_COMMIT_EMAIL')
     with tempfile.TemporaryDirectory() as tmp:
         previous = os.getcwd()
         try:
@@ -140,7 +149,7 @@ def mirror(source, target, token=None):
             git('init','-q','--bare')
             git('fetch','--quiet','--no-tags',source,'refs/heads/main:refs/cnb/main',
                 'refs/tags/c*:refs/cnb/tags/c*')
-            head, tags = history()
+            head, tags = history(commit_email)
             env = os.environ.copy()
             if token:
                 auth = base64.b64encode(('x-access-token:'+token).encode()).decode()
@@ -157,18 +166,19 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--preview',type=Path,help='Write an isolated local bare repository for inspection')
     args = parser.parse_args()
+    email = os.environ.pop('MIRROR_COMMIT_EMAIL', '')
     if args.preview:
         target = args.preview.resolve()
         target.mkdir()
         git('init','-q','--bare','-b','main',str(target))
-        mirror(str(Path.cwd()), str(target))
+        mirror(str(Path.cwd()), str(target), commit_email=email)
     else:
         if os.environ.get('GITHUB_REPOSITORY') != REPO or os.environ.get('GITHUB_REF') != 'refs/heads/main':
             raise SystemExit('Run in the official main workflow or use --preview')
         token = os.environ.pop('GH_TOKEN')
         for attempt in range(4):
             try:
-                mirror(SOURCE,TARGET,token)
+                mirror(SOURCE,TARGET,token,commit_email=email)
                 break
             except (subprocess.SubprocessError, OSError):
                 if attempt == 3:
