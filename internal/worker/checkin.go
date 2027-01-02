@@ -106,7 +106,7 @@ func (e *engine) runCheckin(ctx context.Context, req p.CheckinRequest) (p.Checki
 	a := e.state.Accounts[in.AccountRef]
 	now := time.Now()
 	if e.adapter == nil || !e.activeLocked() || a == nil || a.Owner != in.OwnerEpoch || e.state.Epoch != in.Epoch ||
-		!a.leased(now) || p.CheckinDay(now) != req.Day || a.refreshing || a.inFlight > 0 ||
+		!a.leased(now) || p.CheckinDay(now) != req.Day || a.maintenance != maintenanceIdle ||
 		(a.State != "ready" && a.State != "exhausted") || a.State != "exhausted" && now.Before(a.RetryAt) ||
 		a.Secret.ExpiresAt == nil || !a.Secret.ExpiresAt.After(now.Add(45*time.Second)) ||
 		a.Secret.RefreshToken == "" || a.Secret.AccessToken == "" {
@@ -125,7 +125,8 @@ func (e *engine) runCheckin(ctx context.Context, req p.CheckinRequest) (p.Checki
 			return p.CheckinResult{}, failure{"storage", 503, 0}
 		}
 	}
-	a.refreshing = true
+	initialState := a.State
+	a.maintenance = maintenanceShared
 	secret, deadline := a.Secret, a.lease.Add(-leaseMargin)
 	e.mu.Unlock()
 
@@ -134,14 +135,16 @@ func (e *engine) runCheckin(ctx context.Context, req p.CheckinRequest) (p.Checki
 	result, f := e.adapter.Checkin(call, secret, verify)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	a.refreshing = false
+	a.maintenance = maintenanceIdle
 	if e.state.Accounts[in.AccountRef] != a || a.Owner != in.OwnerEpoch || e.state.Epoch != in.Epoch ||
 		!e.activeLocked() || !a.leased(time.Now()) {
 		return p.CheckinResult{State: "unknown"}, failure{}
 	}
 	switch {
 	case terminalAuth(f.code) || f.code == "authorizationRequired":
-		a.failAt(f, "quota")
+		if a.acceptMaintenance(initialState, f) {
+			a.failAt(f, "quota")
+		}
 		result.State = "auth"
 		if f.code == "accountRestricted" {
 			result.State = "restricted"

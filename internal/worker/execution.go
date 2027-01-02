@@ -200,8 +200,11 @@ func (e *engine) take(in p.ExecutionRequest, model string, v *p.ExecutionProgres
 	if !e.activeLocked() || in.Epoch != e.state.Epoch || a == nil || a.Ref != in.AccountRef || in.OwnerEpoch != a.Owner || !a.leased(now) {
 		return fail("staleOwner", 409)
 	}
+	if a.maintenance == maintenanceExclusive {
+		return fail("credentialBusy", 503)
+	}
 	// Protect the snapshot counters from overflow, even on 32-bit Workers.
-	if e.total == math.MaxInt || a.inFlight == math.MaxInt || (limit > 0 && a.inFlight >= limit) || a.refreshing {
+	if e.total == math.MaxInt || a.inFlight == math.MaxInt || (limit > 0 && a.inFlight >= limit) {
 		return fail("capacity", 429)
 	}
 	if a.Limited[model].After(now) || a.Limited["cn:"+model].After(now) {

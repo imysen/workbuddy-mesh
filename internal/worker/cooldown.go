@@ -73,6 +73,7 @@ func (a *localAccount) finishChat(model, outcome string, f *failure, o *p.Execut
 		return
 	}
 	if outcome == "succeeded" {
+		a.balanceSeq++
 		a.NeedsBalance = true
 		a.Failures = 0
 		a.Queues = 0

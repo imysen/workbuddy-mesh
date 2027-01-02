@@ -14,7 +14,7 @@ func (e *engine) purgeAccount(w http.ResponseWriter, r *http.Request) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	a := e.state.Accounts[in.AccountRef]
-	if e.broken || in.Epoch != e.state.Epoch || a != nil && (a.Owner != in.OwnerEpoch || a.refreshing || a.inFlight != 0 || a.RefreshStarted) {
+	if e.broken || in.Epoch != e.state.Epoch || a != nil && (a.Owner != in.OwnerEpoch || a.maintenance != maintenanceIdle || a.inFlight != 0 || a.RefreshStarted) {
 		bad(w, 409, "busy")
 		return
 	}

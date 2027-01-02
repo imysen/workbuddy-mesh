@@ -300,6 +300,8 @@ func writeExecutionError(w http.ResponseWriter, res *http.Response) {
 		status = res.StatusCode
 	}
 	messages := map[string]string{
+		"credentialBusy":          "账号正在更新授权，请稍后重试",
+		"capacity":                "Worker 当前没有可用的执行名额",
 		"upstreamRequestTooLarge": "WorkBuddy 上游拒绝了过大的请求体（HTTP 413）",
 		"requestTooLarge":         "请求体超过 Worker 的接收上限（HTTP 413）",
 		"promptTooLong":           "上下文过长，请缩短历史记录", "invalidImage": "上游无法处理图片，请检查格式及模型是否支持图片",

@@ -111,7 +111,7 @@ func (e *engine) updateProfile(ctx context.Context, in p.CatalogRequest) failure
 	now := time.Now()
 	if a == nil || !e.reportNames || e.adapter == nil || !e.activeLocked() || !a.leased(now) ||
 		a.Owner != in.OwnerEpoch || e.state.Epoch != in.Epoch || a.State != "ready" || now.Before(a.RetryAt) ||
-		a.refreshing || a.inFlight > 0 || a.Secret.ExpiresAt == nil || !a.Secret.ExpiresAt.After(now.Add(45*time.Second)) {
+		a.maintenance != maintenanceIdle || a.Secret.ExpiresAt == nil || !a.Secret.ExpiresAt.After(now.Add(45*time.Second)) {
 		e.mu.Unlock()
 		return failure{"notReady", 409, 0}
 	}
@@ -119,7 +119,7 @@ func (e *engine) updateProfile(ctx context.Context, in p.CatalogRequest) failure
 		e.mu.Unlock()
 		return failure{"profileCooldown", 429, 30}
 	}
-	a.profileChecked, a.refreshing = now, true
+	a.profileChecked, a.maintenance = now, maintenanceShared
 	secret, deadline := a.Secret, a.lease.Add(-leaseMargin)
 	e.mu.Unlock()
 
@@ -128,7 +128,7 @@ func (e *engine) updateProfile(ctx context.Context, in p.CatalogRequest) failure
 	name := e.adapter.Profile(call, secret)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	a.refreshing = false
+	a.maintenance = maintenanceIdle
 	if e.state.Accounts[in.AccountRef] != a || a.Owner != in.OwnerEpoch || in.Epoch != e.state.Epoch || !e.activeLocked() || !a.leased(time.Now()) {
 		return failure{"staleOwner", 409, 0}
 	}

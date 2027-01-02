@@ -54,6 +54,13 @@ func (a *localAccount) held() bool {
 	return false
 }
 func (a *localAccount) fail(f failure) { a.failAt(f, "chat") }
+
+// Preserve newer chat failures, including the scope of a pending auth review.
+func (a *localAccount) acceptMaintenance(initialState string, f failure) bool {
+	return a.State == initialState || terminalAuth(f.code) ||
+		(f.code == "authorizationRequired" && !a.held() && a.State != "auth_pending")
+}
+
 func (a *localAccount) failAt(f failure, scope string) {
 	if a.held() {
 		return

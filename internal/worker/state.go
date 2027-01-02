@@ -37,6 +37,16 @@ COMMIT;`
 
 const leaseMargin = 5 * time.Second
 
+// Maintenance jobs remain serialized per account. Only changing the credential
+// or its owner requires exclusive access against inference.
+type maintenanceMode uint8
+
+const (
+	maintenanceIdle maintenanceMode = iota
+	maintenanceShared
+	maintenanceExclusive
+)
+
 type localAccount struct {
 	Ref            string
 	Owner          int64
@@ -62,7 +72,8 @@ type localAccount struct {
 	// 只在当前进程有效。重启绝不借用旧租约。
 	lease          time.Time
 	inFlight       int
-	refreshing     bool
+	maintenance    maintenanceMode
+	balanceSeq     uint64 // successful chats since startup, guarded by engine.mu
 	checked        time.Time
 	profileChecked time.Time
 }

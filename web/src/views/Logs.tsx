@@ -19,6 +19,7 @@ const reasons: Record<string,[string,string]> = {
   upstreamBusy:['waiting','上游繁忙'], modelBusy:['waiting','模型繁忙'], modelMissing:['review','模型不存在'], modelUnavailable:['review','账号无此模型权限'],
   modelLimited:['waiting','模型限流'], upstreamQueued:['waiting','请求限流'], quotaExhausted:['neutral','积分耗尽'],
   staleOwner:['node','租约或归属已变化'], authorizationExpired:['critical','授权已过期'],
+  credentialBusy:['waiting','账号正在更新授权'], capacity:['waiting','Worker 暂无执行名额'],
 };
 function ResultTag({row}: {row: Execution}) {
   const code = row.receipt?.errorCode;

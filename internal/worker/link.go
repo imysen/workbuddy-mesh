@@ -187,13 +187,13 @@ func (e *engine) claim(ctx context.Context, id string) {
 	}
 	req := t.Request
 	if old := e.state.Accounts[req.AccountRef]; old != nil {
-		if old.inFlight != 0 || old.refreshing {
+		if old.inFlight != 0 || old.maintenance != maintenanceIdle {
 			e.mu.Unlock()
 			return
 		}
 		// Block new dispatches for this generation during the ownership transaction.
-		old.refreshing = true
-		defer func() { e.mu.Lock(); old.refreshing = false; e.mu.Unlock() }()
+		old.maintenance = maintenanceExclusive
+		defer func() { e.mu.Lock(); old.maintenance = maintenanceIdle; e.mu.Unlock() }()
 	}
 	in := p.OwnershipRequest{NodeID: req.NodeID, Epoch: req.Epoch, AccountRef: req.AccountRef, OwnerEpoch: req.OwnerEpoch, AuthorizationID: id, IdentityTag: t.Tag}
 	e.mu.Unlock()
@@ -302,11 +302,15 @@ func (e *engine) maintainFor(ctx context.Context, ref string, demand *p.CatalogR
 	e.mu.Lock()
 	a := e.state.Accounts[ref]
 	now := time.Now()
-	if e.adapter == nil || !e.activeLocked() || a == nil || !a.leased(now) || a.inFlight > 0 || a.refreshing || a.held() || now.Before(a.RetryAt) {
+	if e.adapter == nil || !e.activeLocked() || a == nil || !a.leased(now) || a.maintenance != maintenanceIdle || a.held() || now.Before(a.RetryAt) {
 		e.mu.Unlock()
 		return
 	}
 	refreshing := a.Secret.ExpiresAt != nil && !a.Secret.ExpiresAt.After(now.Add(45*time.Second))
+	if a.inFlight > 0 && (refreshing || a.State != "ready") {
+		e.mu.Unlock()
+		return
+	}
 	review := a.State == "auth_pending"
 	if demand != nil && (a.Owner != demand.OwnerEpoch || e.state.Epoch != demand.Epoch || a.State != "ready" || refreshing || now.Sub(a.checked) < 10*time.Second) {
 		e.mu.Unlock()
@@ -329,13 +333,15 @@ func (e *engine) maintainFor(ctx context.Context, ref string, demand *p.CatalogR
 	models := a.Models
 	modelsOnly := review && a.CheckScope == "models"
 	packages, observed := a.Packages, a.Observed
-	a.refreshing = true
+	initialState, balanceSeq := a.State, a.balanceSeq
+	a.maintenance = maintenanceShared
 	secret := a.Secret
 	deadline := a.lease.Add(-leaseMargin)
 	if refreshing {
+		a.maintenance = maintenanceExclusive
 		a.RefreshStarted = true
 		if e.saveLocked() != nil {
-			a.refreshing = false
+			a.maintenance = maintenanceIdle
 			e.mu.Unlock()
 			return
 		}
@@ -343,7 +349,7 @@ func (e *engine) maintainFor(ctx context.Context, ref string, demand *p.CatalogR
 	e.mu.Unlock()
 	call, cancel := context.WithDeadline(ctx, minTime(deadline, time.Now().Add(10*time.Second)))
 	defer cancel()
-	defer func() { e.mu.Lock(); a.refreshing = false; e.mu.Unlock() }()
+	defer func() { e.mu.Lock(); a.maintenance = maintenanceIdle; e.mu.Unlock() }()
 	if refreshing {
 		fresh, f := e.adapter.Refresh(call, secret)
 		e.mu.Lock()
@@ -369,6 +375,9 @@ func (e *engine) maintainFor(ctx context.Context, ref string, demand *p.CatalogR
 			e.mu.Unlock()
 			return
 		}
+		// The new credential is durable. Directory and billing reads no
+		// longer need to exclude requests made with that credential.
+		a.maintenance = maintenanceShared
 		e.mu.Unlock()
 	}
 	if call.Err() != nil {
@@ -394,6 +403,11 @@ func (e *engine) maintainFor(ctx context.Context, ref string, demand *p.CatalogR
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.state.Accounts[ref] != a || !e.activeLocked() || !a.leased(time.Now()) || ctx.Err() != nil {
+		return
+	}
+	// A chat may have exhausted the account or triggered an auth review while
+	// billing was in flight. A late observation must not make it ready again.
+	if !a.acceptMaintenance(initialState, f) {
 		return
 	}
 	view := p.Account{AccountRef: a.Ref, OwnerEpoch: a.Owner, State: "ready", Models: models, Capacity: 1, Packages: packages, QuotaObservedAt: observed}
@@ -423,7 +437,8 @@ func (e *engine) maintainFor(ctx context.Context, ref string, demand *p.CatalogR
 		a.failAt(f, scope)
 	} else {
 		if !modelsOnly {
-			a.NeedsBalance = false
+			// A chat completed after the query started. Its debit may be missing.
+			a.NeedsBalance = a.balanceSeq != balanceSeq
 			a.checked = time.Now()
 		}
 		a.State = "ready"
@@ -464,8 +479,8 @@ func (e *engine) snapshot() p.Snapshot {
 		state := a.State
 		// Slot use is reported separately. The Center compares it against the
 		// latest policy, so raising the limit does not leave a stale busy flag.
-		if a.refreshing && state == "ready" {
-			state = "busy"
+		if a.maintenance == maintenanceExclusive && state == "ready" {
+			state = "unavailable"
 		}
 		if e.adapter == nil {
 			state = "unavailable"

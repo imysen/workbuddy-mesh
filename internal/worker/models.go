@@ -61,11 +61,11 @@ func (e *engine) queryModels(ctx context.Context, in p.CatalogRequest) (p.Catalo
 	e.mu.Lock()
 	a := e.state.Accounts[in.AccountRef]
 	now := time.Now()
-	if a == nil || in.Epoch != e.state.Epoch || a.Owner != in.OwnerEpoch || !e.activeLocked() || !a.leased(now) || e.adapter == nil || a.inFlight != 0 || a.refreshing || a.State != "ready" || now.Before(a.RetryAt) || a.Secret.ExpiresAt == nil || !a.Secret.ExpiresAt.After(now.Add(45*time.Second)) {
+	if a == nil || in.Epoch != e.state.Epoch || a.Owner != in.OwnerEpoch || !e.activeLocked() || !a.leased(now) || e.adapter == nil || a.maintenance != maintenanceIdle || a.State != "ready" || now.Before(a.RetryAt) || a.Secret.ExpiresAt == nil || !a.Secret.ExpiresAt.After(now.Add(45*time.Second)) {
 		e.mu.Unlock()
 		return p.CatalogResult{}, failure{"notReady", 409, 0}
 	}
-	a.refreshing = true
+	a.maintenance = maintenanceShared
 	secret, deadline := a.Secret, a.lease.Add(-leaseMargin)
 	e.mu.Unlock()
 	call, cancel := context.WithDeadline(ctx, minTime(deadline, time.Now().Add(5*time.Second)))
@@ -73,12 +73,12 @@ func (e *engine) queryModels(ctx context.Context, in p.CatalogRequest) (p.Catalo
 	out, f := e.adapter.Models(call, secret)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	a.refreshing = false
+	a.maintenance = maintenanceIdle
 	if e.state.Accounts[in.AccountRef] != a || a.Owner != in.OwnerEpoch || in.Epoch != e.state.Epoch || !e.activeLocked() || !a.leased(time.Now()) {
 		return p.CatalogResult{}, failure{"staleOwner", 409, 0}
 	}
 	if f.code != "" {
-		if terminalAuth(f.code) || f.code == "authorizationRequired" || f.code == "upstreamQueued" || f.code == "gatewayAuth" {
+		if a.acceptMaintenance("ready", f) && (terminalAuth(f.code) || f.code == "authorizationRequired" || f.code == "upstreamQueued" || f.code == "gatewayAuth") {
 			a.failAt(f, "models")
 			signal(e.updates)
 			_ = e.saveLocked()

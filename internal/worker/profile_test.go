@@ -73,7 +73,7 @@ func TestManualNameSync(t *testing.T) {
 		e.reportNames = true
 		in := p.CatalogRequest{AccountRef: "A", Epoch: 1, OwnerEpoch: 1}
 		f := e.updateProfile(t.Context(), in)
-		if (f.code == "") != (tc.want != "") || a.State != "ready" || a.refreshing {
+		if (f.code == "") != (tc.want != "") || a.State != "ready" || a.maintenance != maintenanceIdle {
 			t.Fatal("bad sync state")
 		}
 		if tc.want == "" {
